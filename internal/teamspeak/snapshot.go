@@ -44,6 +44,7 @@ type ServerSnapshot struct {
 	HasRoundTrip    bool
 	MicrophoneMuted bool
 	SpeakerMuted    bool
+	Speaking        map[ts.ClientID]bool
 	Messages        []ChatMessage
 	LastError       string
 }

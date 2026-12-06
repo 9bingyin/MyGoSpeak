@@ -8,9 +8,11 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/desktop"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/internal/voice"
 )
 
 func main() {
@@ -22,7 +24,16 @@ func main() {
 
 		bookmarks := storage.NewBookmarkStore(dataDir)
 		identities := storage.NewIdentityStore(dataDir)
-		session := teamspeak.NewSession(identities, nil)
+
+		var voiceCtrl teamspeak.VoiceController
+		engine, err := audioengine.NewEngine()
+		if err != nil {
+			log.Printf("audio engine unavailable (continuing without voice): %v", err)
+		} else {
+			voiceCtrl = voice.NewPipeline(engine)
+		}
+
+		session := teamspeak.NewSession(identities, voiceCtrl)
 
 		var win *mygo.Window
 		view := desktop.NewWindow(session, bookmarks, func(fn func()) {

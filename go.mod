@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/egoist/mygo v0.11.1
 	github.com/honeybbq/teamspeak-go v1.0.0-beta.27
+	github.com/pion/opus v0.1.1-0.20261127151121-8a2ac076b6e3
 )
 
 require (

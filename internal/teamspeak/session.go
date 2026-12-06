@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type Session struct {
 	reconnecting    bool
 	microphoneMuted bool
 	speakerMuted    bool
+	speaking        map[ts.ClientID]bool
 	lastError       string
 	nextMessageID   uint64
 	messages        []ChatMessage
@@ -45,11 +47,30 @@ func NewSession(identities *storage.IdentityStore, voice VoiceController) *Sessi
 	if voice == nil {
 		voice = noopVoiceController{}
 	}
-	return &Session{
+	s := &Session{
 		identities: identities,
 		voice:      voice,
 		listeners:  make(map[uint64]func(ServerSnapshot)),
 	}
+	voice.SetCallbacks(
+		func(active map[ts.ClientID]bool) {
+			s.mu.Lock()
+			s.speaking = maps.Clone(active)
+			s.mu.Unlock()
+			s.notify()
+		},
+		func(err error) {
+			if err == nil {
+				return
+			}
+			s.mu.Lock()
+			s.lastError = err.Error()
+			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("语音设备提示：%v", err))
+			s.mu.Unlock()
+			s.notify()
+		},
+	)
+	return s
 }
 
 // OnChange subscribes to session snapshot updates and returns an unsubscribe function.
@@ -83,6 +104,7 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		Reconnecting:    s.reconnecting,
 		MicrophoneMuted: s.microphoneMuted,
 		SpeakerMuted:    s.speakerMuted,
+		Speaking:        maps.Clone(s.speaking),
 		Messages:        slices.Clone(s.messages),
 		LastError:       s.lastError,
 	}
@@ -176,16 +198,20 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	}
 
 	s.syncInitialClientState(cli)
+	s.voice.AttachClient(cli)
 	s.notify()
 	return nil
 }
 
 // Disconnect closes the active TeamSpeak connection, if any.
 func (s *Session) Disconnect(ctx context.Context) error {
+	s.voice.DetachClient()
+
 	s.mu.Lock()
 	cli := s.client
 	s.client = nil
 	s.reconnecting = false
+	s.speaking = nil
 	s.lastError = ""
 	s.mu.Unlock()
 
@@ -366,6 +392,9 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 			s.appendSystemLocked(ts.TextMessageTargetServer, "已断开连接")
 		}
 		s.mu.Unlock()
+		if !ev.WillReconnect {
+			s.voice.DetachClient()
+		}
 		s.notify()
 	})
 

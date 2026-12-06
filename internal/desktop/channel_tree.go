@@ -167,6 +167,7 @@ func (w *Window) renderChannelRow(c *ui.Context, ch ts.Channel, p palette, t *ui
 
 func (w *Window) renderMemberRow(c *ui.Context, member ts.ClientEntry, t *ui.Theme) {
 	isSelf := member.ID == w.snapshot.SelfID
+	isSpeaking := w.snapshot.Speaking[member.ID]
 	inputMuted := member.IsInputMuted != nil && *member.IsInputMuted
 	outputMuted := member.IsOutputMuted != nil && *member.IsOutputMuted
 
@@ -177,13 +178,21 @@ func (w *Window) renderMemberRow(c *ui.Context, member ts.ClientEntry, t *ui.The
 		AlignItems(ui.Center).
 		Gap(8).
 		Children(func() {
-			ui.Avatar(c, member.Nickname, nil).FontSize(10).Shrink(0)
+			avatar := ui.Avatar(c, member.Nickname, nil).FontSize(10).Shrink(0)
+			if isSpeaking {
+				avatar.Border(2, t.Success)
+			}
 
 			name := ui.Text(c, member.Nickname).FontSize(13).MaxLines(1).Grow(1)
 			if isSelf {
 				name.TextColor(t.Accent).Bold()
+			} else if isSpeaking {
+				name.Bold()
 			}
 
+			if isSpeaking {
+				ui.Box(c).Size(7, 7).Radius(4).Background(t.Success).Shrink(0)
+			}
 			if outputMuted {
 				ui.Icon(c, iconHeadphonesOff).FontSize(13).TextColor(t.Danger).Shrink(0)
 			} else if inputMuted {
