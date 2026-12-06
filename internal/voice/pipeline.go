@@ -12,19 +12,12 @@ import (
 	"github.com/egoist/mygo/native"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-	"github.com/pion/opus"
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 )
 
-const (
-	defaultVoiceBitrate  = 48000
-	defaultVADThreshold  = -42.0 // dBFS
-	vadHangoverFrames    = 15    // 15 * 20ms = 300ms tail
-	speakerExpiryWindow  = 450 * time.Millisecond
-	maxDecodedFrameCount = 5760 // max 120ms Opus frame at 48kHz
-)
+const speakerExpiryWindow = 450 * time.Millisecond
 
 // Transport is the narrow subset of teamspeak-go's Client needed by Pipeline.
 type Transport interface {
@@ -33,7 +26,8 @@ type Transport interface {
 	SendVoice(data []byte, codec ts.Codec, opts tsclient.VoiceOptions) error
 }
 
-// Pipeline bridges teamspeak-go voice packets, pion/opus codec, and the Rust audioengine.
+// Pipeline bridges compressed TeamSpeak Opus packets with the Rust audioengine,
+// keeping all PCM DSP, RNNoise VAD, libopus coding, and mixing inside Rust.
 type Pipeline struct {
 	engine audioengine.Engine
 
@@ -265,11 +259,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport, outputD
 		_ = p.engine.StopPlayback()
 	}()
 
-	decoders := make(map[ts.ClientID]*opus.Decoder)
-	pcmOut := make([]float32, maxDecodedFrameCount)
-	var pcmBytes []byte
 	var pkt tsclient.VoicePacket
-
 	for {
 		if err := rx.Read(ctx, &pkt); err != nil {
 			return
@@ -277,25 +267,10 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport, outputD
 
 		if len(pkt.Data) == 0 {
 			p.markRemoteStopped(pkt.ClientID)
+			_ = p.engine.WriteSpeakerOpus(uint64(pkt.ClientID), pkt.Seq, nil)
 			continue
 		}
 		if pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
-			continue
-		}
-
-		dec, ok := decoders[pkt.ClientID]
-		if !ok {
-			d, err := opus.NewDecoderWithOutput(audioengine.SampleRate, 1)
-			if err != nil {
-				p.emitError(fmt.Errorf("init opus decoder: %w", err))
-				continue
-			}
-			dec = &d
-			decoders[pkt.ClientID] = dec
-		}
-
-		n, err := dec.DecodeToFloat32(pkt.Data, pcmOut)
-		if err != nil || n <= 0 {
 			continue
 		}
 
@@ -303,9 +278,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport, outputD
 		if p.speakerMuted.Load() {
 			continue
 		}
-
-		pcmBytes = float32SliceToLEBytes(pcmOut[:n], pcmBytes)
-		_ = p.engine.WriteSpeakerFrame(uint64(pkt.ClientID), pcmBytes)
+		_ = p.engine.WriteSpeakerOpus(uint64(pkt.ClientID), pkt.Seq, pkt.Data)
 	}
 }
 
@@ -318,64 +291,30 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport, inputDev
 		_ = p.engine.StopCapture()
 	}()
 
-	enc, err := opus.NewEncoder(
-		opus.WithSampleRate(audioengine.SampleRate),
-		opus.WithChannels(1),
-		opus.WithApplication(opus.ApplicationVoIP),
-		opus.WithBitrate(defaultVoiceBitrate),
-		opus.WithConstrainedVBR(true),
-	)
-	if err != nil {
-		p.emitError(fmt.Errorf("init opus encoder: %w", err))
-		return
-	}
-
-	sharedBuf := native.NewBuffer(audioengine.FrameBytes)
-
-	pcm := make([]float32, audioengine.FrameSamples)
-	encoded := make([]byte, tsclient.MaxVoiceFrameSize)
-
+	sharedBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
 	var speaking bool
-	var hangover int
 
 	stopSpeech := func() {
 		if !speaking {
 			return
 		}
 		speaking = false
-		hangover = 0
 		p.setSelfSpeaking(false)
 		_ = transport.SendVoice(nil, ts.CodecOpusVoice, tsclient.VoiceOptions{})
 	}
 	defer stopSpeech()
 
 	for {
-		nBytes, err := p.engine.ReadCaptureFrame(ctx, sharedBuf)
+		nBytes, err := p.engine.ReadCaptureOpus(ctx, sharedBuf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
-			p.emitError(fmt.Errorf("read microphone frame: %w", err))
+			p.emitError(fmt.Errorf("read capture opus frame: %w", err))
 			return
 		}
-		if nBytes < audioengine.FrameBytes {
-			continue
-		}
 
-		if p.micMuted.Load() {
-			stopSpeech()
-			continue
-		}
-
-		pcm = leBytesToFloat32Slice(sharedBuf.Bytes()[:audioengine.FrameBytes], pcm)
-		level := rmsDBFS(pcm)
-		if level >= defaultVADThreshold {
-			hangover = vadHangoverFrames
-		} else if hangover > 0 {
-			hangover--
-		}
-
-		if hangover == 0 {
+		if nBytes <= 0 {
 			stopSpeech()
 			continue
 		}
@@ -385,11 +324,8 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport, inputDev
 			p.setSelfSpeaking(true)
 		}
 
-		n, err := enc.EncodeFloat32(pcm, encoded)
-		if err != nil || n <= 0 || n > tsclient.MaxVoiceFrameSize {
-			continue
-		}
-		if err := transport.SendVoice(encoded[:n], ts.CodecOpusVoice, tsclient.VoiceOptions{}); err != nil {
+		frame := sharedBuf.Bytes()[:min(nBytes, audioengine.MaxOpusFrameBytes)]
+		if err := transport.SendVoice(frame, ts.CodecOpusVoice, tsclient.VoiceOptions{}); err != nil {
 			if errors.Is(err, ts.ErrNotConnected) {
 				stopSpeech()
 			}

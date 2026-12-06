@@ -36,6 +36,7 @@
             harfbuzz
             libayatana-appindicator
             libepoxy
+            libopus
             libpulseaudio
             pango
           ];
@@ -66,6 +67,7 @@
 
             buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.alsa-lib
+              pkgs.libopus
             ];
 
             packages = with pkgs; [

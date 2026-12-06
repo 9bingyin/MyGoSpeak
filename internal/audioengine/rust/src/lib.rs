@@ -4,49 +4,66 @@
 #[allow(unsafe_code, clippy::all, clippy::unwrap_used, clippy::expect_used)]
 mod mygo;
 
+mod codec;
 mod denoise;
+mod error;
 mod leveler;
 mod mixer;
 mod resampler;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
-    SupportedStreamConfig,
+    BufferSize, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    SupportedBufferSize, SupportedStreamConfig,
 };
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
 use denoise::NoiseSuppressor;
+use error::AudioError;
 use mixer::{FRAME_SAMPLES, SpeakerMixer, TARGET_SAMPLE_RATE};
 use mygo::{Buffer, Context, Device, Engine, Error};
 use resampler::MonoResampler;
 
-const CAPTURE_QUEUE_FRAMES: usize = 16;
+const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 16; // 320ms lock-free SPSC ring
+const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms at 48kHz
 const DEFAULT_TARGET_LUFS_X10: i32 = -180;
+const NEURAL_VAD_THRESHOLD: f32 = 0.50;
+const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
+const ENERGY_VAD_THRESHOLD_DBFS: f64 = -42.0;
+const VAD_HANGOVER_FRAMES: usize = 15; // 15 * 20ms = 300ms tail
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
 }
 
+impl From<AudioError> for Error {
+    fn from(err: AudioError) -> Self {
+        Error::other(err.to_string())
+    }
+}
+
 enum Command {
-    InputDevices(Sender<Result<Vec<Device>, String>>),
-    OutputDevices(Sender<Result<Vec<Device>, String>>),
+    InputDevices(Sender<Result<Vec<Device>, AudioError>>),
+    OutputDevices(Sender<Result<Vec<Device>, AudioError>>),
     StartPlayback {
         device_id: String,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<(), AudioError>>,
     },
-    StopPlayback(Sender<Result<(), String>>),
+    StopPlayback(Sender<Result<(), AudioError>>),
     StartCapture {
         device_id: String,
-        reply: Sender<Result<(), String>>,
+        reply: Sender<Result<HeapCons<f32>, AudioError>>,
     },
-    StopCapture(Sender<Result<(), String>>),
+    StopCapture(Sender<Result<(), AudioError>>),
 }
 
 struct SharedState {
@@ -58,11 +75,78 @@ struct SharedState {
     target_lufs_x10: AtomicI32,
 }
 
+struct CapturePipeline {
+    consumer: Option<HeapCons<f32>>,
+    denoiser: NoiseSuppressor,
+    last_denoise_on: bool,
+    encoder: VoiceEncoder,
+    frame_scratch: [f32; FRAME_SAMPLES],
+    speaking: bool,
+    hangover: usize,
+}
+
+impl CapturePipeline {
+    fn new() -> Result<Self, AudioError> {
+        Ok(Self {
+            consumer: None,
+            denoiser: NoiseSuppressor::new(),
+            last_denoise_on: true,
+            encoder: VoiceEncoder::new()?,
+            frame_scratch: [0.0; FRAME_SAMPLES],
+            speaking: false,
+            hangover: 0,
+        })
+    }
+
+    fn attach_consumer(&mut self, consumer: HeapCons<f32>) {
+        self.consumer = Some(consumer);
+        self.denoiser.reset();
+        self.encoder.reset();
+        self.speaking = false;
+        self.hangover = 0;
+    }
+
+    fn detach_consumer(&mut self) {
+        self.consumer = None;
+        self.speaking = false;
+        self.hangover = 0;
+    }
+
+    fn pop_frame(&mut self) -> bool {
+        let Some(cons) = self.consumer.as_mut() else {
+            return false;
+        };
+        if cons.occupied_len() < FRAME_SAMPLES {
+            return false;
+        }
+        cons.pop_slice(&mut self.frame_scratch) == FRAME_SAMPLES
+    }
+
+    fn process_denoise(&mut self, denoise_on: bool, input_muted: bool) -> (f32, f64) {
+        if input_muted {
+            self.frame_scratch.fill(0.0);
+            return (0.0, -120.0);
+        }
+        if denoise_on && !self.last_denoise_on {
+            self.denoiser.reset();
+        }
+        self.last_denoise_on = denoise_on;
+
+        let vad_prob = if denoise_on {
+            self.denoiser.process_in_place(&mut self.frame_scratch)
+        } else {
+            0.0
+        };
+        let level_db = rms_dbfs(&self.frame_scratch);
+        (vad_prob, level_db)
+    }
+}
+
 struct NativeAudioEngine {
     cmd_tx: Mutex<Sender<Command>>,
     shared: Arc<SharedState>,
-    capture_rx: Mutex<Receiver<Vec<f32>>>,
-    denoiser: Mutex<(bool, NoiseSuppressor)>,
+    capture: Mutex<CapturePipeline>,
+    pcm_write_scratch: Mutex<Vec<f32>>,
 }
 
 impl NativeAudioEngine {
@@ -76,40 +160,37 @@ impl NativeAudioEngine {
             target_lufs_x10: AtomicI32::new(DEFAULT_TARGET_LUFS_X10),
         });
 
+        let capture = CapturePipeline::new()?;
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let (capture_tx, capture_rx) = mpsc::sync_channel::<Vec<f32>>(CAPTURE_QUEUE_FRAMES);
 
         let worker_shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("audioengine-ctl".to_string())
-            .spawn(move || run_controller(cmd_rx, worker_shared, capture_tx))
-            .map_err(|err| Error::other(format!("spawn audio controller thread: {err}")))?;
+            .spawn(move || run_controller(cmd_rx, worker_shared))
+            .map_err(|err| AudioError::Backend(format!("spawn audio controller thread: {err}")))?;
 
         Ok(Self {
             cmd_tx: Mutex::new(cmd_tx),
             shared,
-            capture_rx: Mutex::new(capture_rx),
-            denoiser: Mutex::new((true, NoiseSuppressor::new())),
+            capture: Mutex::new(capture),
+            pcm_write_scratch: Mutex::new(Vec::with_capacity(FRAME_SAMPLES)),
         })
     }
 
     fn send_command<T>(
         &self,
-        build: impl FnOnce(Sender<Result<T, String>>) -> Command,
+        build: impl FnOnce(Sender<Result<T, AudioError>>) -> Command,
     ) -> Result<T, Error> {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
-            let tx = self
-                .cmd_tx
-                .lock()
-                .map_err(|_| Error::other("audio controller lock poisoned"))?;
+            let tx = self.cmd_tx.lock().map_err(|_| AudioError::LockPoisoned)?;
             tx.send(build(reply_tx))
-                .map_err(|_| Error::other("audio controller stopped"))?;
+                .map_err(|_| AudioError::ControllerStopped)?;
         }
         reply_rx
             .recv()
-            .map_err(|_| Error::other("audio controller dropped reply"))?
-            .map_err(Error::other)
+            .map_err(|_| AudioError::ControllerStopped)?
+            .map_err(Into::into)
     }
 }
 
@@ -131,11 +212,17 @@ impl Engine for NativeAudioEngine {
     }
 
     fn start_capture(&self, device_id: String) -> Result<(), Error> {
-        self.send_command(|reply| Command::StartCapture { device_id, reply })
+        let consumer = self.send_command(|reply| Command::StartCapture { device_id, reply })?;
+        let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+        cap.attach_consumer(consumer);
+        Ok(())
     }
 
     fn stop_capture(&self) -> Result<(), Error> {
-        self.send_command(Command::StopCapture)
+        self.send_command(Command::StopCapture)?;
+        let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+        cap.detach_consumer();
+        Ok(())
     }
 
     fn set_output_muted(&self, muted: bool) -> Result<(), Error> {
@@ -164,16 +251,45 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
-    fn write_speaker_frame(&self, speaker_id: u64, pcm: Vec<u8>) -> Result<(), Error> {
-        if !pcm.len().is_multiple_of(4) {
-            return Err(Error::other("pcm byte length must be a multiple of 4"));
+    fn write_speaker_opus(
+        &self,
+        speaker_id: u64,
+        seq: u16,
+        opus_packet: Vec<u8>,
+    ) -> Result<(), Error> {
+        let auto_leveling = self.shared.auto_leveling.load(Ordering::Relaxed);
+        let target_lufs = f64::from(self.shared.target_lufs_x10.load(Ordering::Relaxed)) / 10.0;
+
+        let mut mixer = self
+            .shared
+            .mixer
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        mixer
+            .push_opus(speaker_id, seq, &opus_packet, auto_leveling, target_lufs)
+            .map_err(Into::into)
+    }
+
+    fn write_speaker_pcm(&self, speaker_id: u64, buf: Buffer, byte_len: i64) -> Result<(), Error> {
+        let len = usize::try_from(byte_len)
+            .map_err(|_| AudioError::InvalidBuffer(format!("negative byte_len: {byte_len}")))?;
+        let raw = buf.bytes();
+        if len > raw.len() || !len.is_multiple_of(4) {
+            return Err(AudioError::InvalidBuffer(format!(
+                "invalid pcm byte_len={len} for buffer len={}",
+                raw.len()
+            ))
+            .into());
         }
-        let mut samples: Vec<f32> = pcm
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| f32::from_le_bytes(b))
-            .collect();
+
+        let mut scratch = self
+            .pcm_write_scratch
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        scratch.clear();
+        for &chunk in raw[..len].as_chunks::<4>().0 {
+            scratch.push(f32::from_le_bytes(chunk));
+        }
 
         let auto_leveling = self.shared.auto_leveling.load(Ordering::Relaxed);
         let target_lufs = f64::from(self.shared.target_lufs_x10.load(Ordering::Relaxed)) / 10.0;
@@ -182,8 +298,8 @@ impl Engine for NativeAudioEngine {
             .shared
             .mixer
             .lock()
-            .map_err(|_| Error::other("mixer lock poisoned"))?;
-        mixer.push_frame(speaker_id, &mut samples, auto_leveling, target_lufs);
+            .map_err(|_| AudioError::LockPoisoned)?;
+        mixer.push_pcm(speaker_id, &mut scratch, auto_leveling, target_lufs);
         Ok(())
     }
 
@@ -192,60 +308,125 @@ impl Engine for NativeAudioEngine {
             .shared
             .mixer
             .lock()
-            .map_err(|_| Error::other("mixer lock poisoned"))?;
+            .map_err(|_| AudioError::LockPoisoned)?;
         mixer.remove_speaker(speaker_id);
         Ok(())
     }
 
-    fn read_capture_frame(&self, ctx: &Context, mut buf: Buffer) -> Result<i64, Error> {
-        let required_bytes = FRAME_SAMPLES * 4;
-        if buf.len() < required_bytes {
-            return Err(Error::other(format!(
-                "capture buffer too small: {} < {required_bytes}",
+    fn read_capture_opus(&self, ctx: &Context, mut buf: Buffer) -> Result<i64, Error> {
+        if buf.len() < MAX_OPUS_FRAME_BYTES {
+            return Err(AudioError::InvalidBuffer(format!(
+                "opus capture buffer too small: {} < {MAX_OPUS_FRAME_BYTES}",
                 buf.len()
-            )));
+            ))
+            .into());
         }
 
         loop {
             ctx.check()?;
-            let recv_result = {
-                let rx = self
-                    .capture_rx
-                    .lock()
-                    .map_err(|_| Error::other("capture receiver lock poisoned"))?;
-                rx.recv_timeout(Duration::from_millis(20))
+
+            let denoise_on = self.shared.noise_suppression.load(Ordering::Relaxed);
+            let input_muted = self.shared.input_muted.load(Ordering::Relaxed);
+
+            let frame_result = {
+                let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                if !cap.pop_frame() {
+                    None
+                } else if input_muted {
+                    if cap.speaking {
+                        cap.speaking = false;
+                        cap.hangover = 0;
+                        cap.encoder.reset();
+                        Some(Ok(0))
+                    } else {
+                        None
+                    }
+                } else {
+                    let (vad_prob, level_db) = cap.process_denoise(denoise_on, false);
+                    let voice_active = if denoise_on {
+                        vad_prob >= NEURAL_VAD_THRESHOLD && level_db >= NEURAL_VAD_MIN_DBFS
+                    } else {
+                        level_db >= ENERGY_VAD_THRESHOLD_DBFS
+                    };
+
+                    if voice_active {
+                        cap.hangover = VAD_HANGOVER_FRAMES;
+                    } else if cap.hangover > 0 {
+                        cap.hangover -= 1;
+                    }
+
+                    if cap.hangover == 0 {
+                        if cap.speaking {
+                            cap.speaking = false;
+                            cap.encoder.reset();
+                            Some(Ok(0))
+                        } else {
+                            None
+                        }
+                    } else {
+                        cap.speaking = true;
+                        let pcm = cap.frame_scratch;
+                        Some(cap.encoder.encode_frame(&pcm, buf.bytes_mut()))
+                    }
+                }
             };
 
-            match recv_result {
-                Ok(mut frame) => {
-                    let denoise_on = self.shared.noise_suppression.load(Ordering::Relaxed);
-                    let input_muted = self.shared.input_muted.load(Ordering::Relaxed);
-                    if let Ok(mut guard) = self.denoiser.lock() {
-                        if denoise_on && !guard.0 {
-                            guard.1.reset();
-                        }
-                        guard.0 = denoise_on;
-                        if denoise_on && !input_muted {
-                            guard.1.process_in_place(&mut frame);
-                        }
-                    }
-
-                    let dst = buf.bytes_mut();
-                    let count = frame.len().min(dst.len() / 4);
-                    for (i, sample) in frame.iter().take(count).enumerate() {
-                        let bytes = sample.to_le_bytes();
-                        let off = i * 4;
-                        dst[off..off + 4].copy_from_slice(&bytes);
-                    }
-                    return Ok((count * 4) as i64);
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Error::other("capture channel closed"));
-                }
+            match frame_result {
+                Some(Ok(n)) => return Ok(n as i64),
+                Some(Err(err)) => return Err(err.into()),
+                None => thread::sleep(Duration::from_millis(2)),
             }
         }
     }
+
+    fn read_capture_pcm(&self, ctx: &Context, mut buf: Buffer) -> Result<i64, Error> {
+        let required_bytes = FRAME_SAMPLES * 4;
+        if buf.len() < required_bytes {
+            return Err(AudioError::InvalidBuffer(format!(
+                "pcm capture buffer too small: {} < {required_bytes}",
+                buf.len()
+            ))
+            .into());
+        }
+
+        loop {
+            ctx.check()?;
+            let denoise_on = self.shared.noise_suppression.load(Ordering::Relaxed);
+            let input_muted = self.shared.input_muted.load(Ordering::Relaxed);
+
+            let got_frame = {
+                let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                if cap.pop_frame() {
+                    let _ = cap.process_denoise(denoise_on, input_muted);
+                    let dst = buf.bytes_mut();
+                    for (i, sample) in cap.frame_scratch.iter().enumerate() {
+                        let off = i * 4;
+                        dst[off..off + 4].copy_from_slice(&sample.to_le_bytes());
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if got_frame {
+                return Ok(required_bytes as i64);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+fn rms_dbfs(samples: &[f32]) -> f64 {
+    if samples.is_empty() {
+        return -120.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let rms = (sum / samples.len() as f64).sqrt();
+    if rms <= 1e-6 {
+        return -120.0;
+    }
+    20.0 * rms.log10()
 }
 
 fn select_host() -> Host {
@@ -260,11 +441,7 @@ fn select_host() -> Host {
     cpal::default_host()
 }
 
-fn run_controller(
-    cmd_rx: Receiver<Command>,
-    shared: Arc<SharedState>,
-    capture_tx: SyncSender<Vec<f32>>,
-) {
+fn run_controller(cmd_rx: Receiver<Command>, shared: Arc<SharedState>) {
     let host = select_host();
     let mut playback_stream: Option<Stream> = None;
     let mut capture_stream: Option<Stream> = None;
@@ -293,11 +470,13 @@ fn run_controller(
             }
             Command::StartCapture { device_id, reply } => {
                 drop(capture_stream.take());
+                let rb = HeapRb::<f32>::new(CAPTURE_RING_SAMPLES);
+                let (prod, cons) = rb.split();
                 let res =
-                    open_capture_stream(&host, &device_id, Arc::clone(&shared), capture_tx.clone())
-                        .map(|s| {
-                            capture_stream = Some(s);
-                        });
+                    open_capture_stream(&host, &device_id, Arc::clone(&shared), prod).map(|s| {
+                        capture_stream = Some(s);
+                        cons
+                    });
                 let _ = reply.send(res);
             }
             Command::StopCapture(reply) => {
@@ -325,39 +504,39 @@ fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Device {
     }
 }
 
-fn list_input_devices(host: &Host) -> Result<Vec<Device>, String> {
+fn list_input_devices(host: &Host) -> Result<Vec<Device>, AudioError> {
     let default_id = host
         .default_input_device()
         .and_then(|d| d.id().ok().map(|id| id.to_string()));
     let iter = host
         .input_devices()
-        .map_err(|err| format!("enumerate input devices: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("enumerate input devices: {err}")))?;
     Ok(iter
         .map(|d| device_to_dto(&d, default_id.as_deref()))
         .collect())
 }
 
-fn list_output_devices(host: &Host) -> Result<Vec<Device>, String> {
+fn list_output_devices(host: &Host) -> Result<Vec<Device>, AudioError> {
     let default_id = host
         .default_output_device()
         .and_then(|d| d.id().ok().map(|id| id.to_string()));
     let iter = host
         .output_devices()
-        .map_err(|err| format!("enumerate output devices: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("enumerate output devices: {err}")))?;
     Ok(iter
         .map(|d| device_to_dto(&d, default_id.as_deref()))
         .collect())
 }
 
-fn find_input_device(host: &Host, device_id: &str) -> Result<cpal::Device, String> {
+fn find_input_device(host: &Host, device_id: &str) -> Result<cpal::Device, AudioError> {
     if device_id.is_empty() {
         return host
             .default_input_device()
-            .ok_or_else(|| "no default input device available".to_string());
+            .ok_or(AudioError::NoDefaultDevice);
     }
     let devices = host
         .input_devices()
-        .map_err(|err| format!("enumerate input devices: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("enumerate input devices: {err}")))?;
     for dev in devices {
         if let Ok(id) = dev.id() {
             if id.to_string() == device_id {
@@ -365,18 +544,18 @@ fn find_input_device(host: &Host, device_id: &str) -> Result<cpal::Device, Strin
             }
         }
     }
-    Err(format!("input device not found: {device_id}"))
+    Err(AudioError::DeviceNotFound(device_id.to_string()))
 }
 
-fn find_output_device(host: &Host, device_id: &str) -> Result<cpal::Device, String> {
+fn find_output_device(host: &Host, device_id: &str) -> Result<cpal::Device, AudioError> {
     if device_id.is_empty() {
         return host
             .default_output_device()
-            .ok_or_else(|| "no default output device available".to_string());
+            .ok_or(AudioError::NoDefaultDevice);
     }
     let devices = host
         .output_devices()
-        .map_err(|err| format!("enumerate output devices: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("enumerate output devices: {err}")))?;
     for dev in devices {
         if let Ok(id) = dev.id() {
             if id.to_string() == device_id {
@@ -384,14 +563,14 @@ fn find_output_device(host: &Host, device_id: &str) -> Result<cpal::Device, Stri
             }
         }
     }
-    Err(format!("output device not found: {device_id}"))
+    Err(AudioError::DeviceNotFound(device_id.to_string()))
 }
 
 fn choose_preferred_config<I>(
     ranges: Result<I, cpal::Error>,
     fallback: Result<SupportedStreamConfig, cpal::Error>,
     prefer_mono: bool,
-) -> Result<SupportedStreamConfig, String>
+) -> Result<SupportedStreamConfig, AudioError>
 where
     I: Iterator<Item = cpal::SupportedStreamConfigRange>,
 {
@@ -433,14 +612,27 @@ where
             return Ok(cfg);
         }
     }
-    fallback.map_err(|err| format!("default stream config: {err}"))
+    fallback.map_err(|err| AudioError::Backend(format!("default stream config: {err}")))
+}
+
+fn to_low_latency_config(supported: &SupportedStreamConfig) -> StreamConfig {
+    let mut config: StreamConfig = supported.config();
+    if let SupportedBufferSize::Range { min, max } = supported.buffer_size() {
+        let target = ((u64::from(config.sample_rate) * u64::from(LOW_LATENCY_BUFFER_FRAMES))
+            / u64::from(TARGET_SAMPLE_RATE)) as u32;
+        let clamped = target.clamp(*min, *max);
+        if clamped > 0 {
+            config.buffer_size = BufferSize::Fixed(clamped);
+        }
+    }
+    config
 }
 
 fn open_playback_stream(
     host: &Host,
     device_id: &str,
     shared: Arc<SharedState>,
-) -> Result<Stream, String> {
+) -> Result<Stream, AudioError> {
     let device = find_output_device(host, device_id)?;
     let supported = choose_preferred_config(
         device.supported_output_configs(),
@@ -448,18 +640,18 @@ fn open_playback_stream(
         false,
     )?;
     let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let config = to_low_latency_config(&supported);
 
     let stream = match sample_format {
         SampleFormat::F32 => build_playback_typed::<f32>(&device, &config, shared)?,
         SampleFormat::I16 => build_playback_typed::<i16>(&device, &config, shared)?,
         SampleFormat::I32 => build_playback_typed::<i32>(&device, &config, shared)?,
         SampleFormat::U16 => build_playback_typed::<u16>(&device, &config, shared)?,
-        other => return Err(format!("unsupported playback sample format: {other:?}")),
+        other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
     };
     stream
         .play()
-        .map_err(|err| format!("start playback stream: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("start playback stream: {err}")))?;
     Ok(stream)
 }
 
@@ -467,7 +659,7 @@ fn build_playback_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     shared: Arc<SharedState>,
-) -> Result<Stream, String>
+) -> Result<Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
 {
@@ -475,7 +667,7 @@ where
     let out_rate = config.sample_rate;
     let mut resampler = MonoResampler::new(TARGET_SAMPLE_RATE, out_rate)?;
     let mut mix_scratch = vec![0.0f32; FRAME_SAMPLES];
-    let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut out_queue: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES * 4);
 
     device
@@ -501,7 +693,6 @@ where
                     resampled.clear();
                     resampler.process(slice, &mut resampled);
                     if resampled.is_empty() {
-                        // Resampler needs another input chunk before producing output.
                         continue;
                     }
                     out_queue.extend(resampled.iter().copied());
@@ -516,15 +707,15 @@ where
             |_err| {},
             None,
         )
-        .map_err(|err| format!("build playback stream: {err}"))
+        .map_err(|err| AudioError::Backend(format!("build playback stream: {err}")))
 }
 
 fn open_capture_stream(
     host: &Host,
     device_id: &str,
     shared: Arc<SharedState>,
-    capture_tx: SyncSender<Vec<f32>>,
-) -> Result<Stream, String> {
+    producer: HeapProd<f32>,
+) -> Result<Stream, AudioError> {
     let device = find_input_device(host, device_id)?;
     let supported = choose_preferred_config(
         device.supported_input_configs(),
@@ -532,18 +723,18 @@ fn open_capture_stream(
         true,
     )?;
     let sample_format = supported.sample_format();
-    let config: StreamConfig = supported.into();
+    let config = to_low_latency_config(&supported);
 
     let stream = match sample_format {
-        SampleFormat::F32 => build_capture_typed::<f32>(&device, &config, shared, capture_tx)?,
-        SampleFormat::I16 => build_capture_typed::<i16>(&device, &config, shared, capture_tx)?,
-        SampleFormat::I32 => build_capture_typed::<i32>(&device, &config, shared, capture_tx)?,
-        SampleFormat::U16 => build_capture_typed::<u16>(&device, &config, shared, capture_tx)?,
-        other => return Err(format!("unsupported capture sample format: {other:?}")),
+        SampleFormat::F32 => build_capture_typed::<f32>(&device, &config, shared, producer)?,
+        SampleFormat::I16 => build_capture_typed::<i16>(&device, &config, shared, producer)?,
+        SampleFormat::I32 => build_capture_typed::<i32>(&device, &config, shared, producer)?,
+        SampleFormat::U16 => build_capture_typed::<u16>(&device, &config, shared, producer)?,
+        other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
     };
     stream
         .play()
-        .map_err(|err| format!("start capture stream: {err}"))?;
+        .map_err(|err| AudioError::Backend(format!("start capture stream: {err}")))?;
     Ok(stream)
 }
 
@@ -551,8 +742,8 @@ fn build_capture_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     shared: Arc<SharedState>,
-    capture_tx: SyncSender<Vec<f32>>,
-) -> Result<Stream, String>
+    mut producer: HeapProd<f32>,
+) -> Result<Stream, AudioError>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -560,19 +751,19 @@ where
     let channels = usize::from(config.channels.max(1));
     let in_rate = config.sample_rate;
     let mut resampler = MonoResampler::new(in_rate, TARGET_SAMPLE_RATE)?;
-    let mut mono_scratch = Vec::with_capacity(FRAME_SAMPLES);
-    let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 2);
-    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut mono_scratch = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 4);
 
     device
         .build_input_stream(
             *config,
             move |data: &[T], _| {
                 let muted = shared.input_muted.load(Ordering::Relaxed);
+                let frame_count = data.len() / channels;
                 mono_scratch.clear();
 
                 if muted {
-                    mono_scratch.resize(data.len() / channels, 0.0);
+                    mono_scratch.resize(frame_count, 0.0);
                 } else {
                     let inv = 1.0 / (channels as f32);
                     for frame in data.chunks_exact(channels) {
@@ -583,15 +774,134 @@ where
 
                 resampled.clear();
                 resampler.process(&mono_scratch, &mut resampled);
-                pending.extend_from_slice(&resampled);
-
-                while pending.len() >= FRAME_SAMPLES {
-                    let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES).collect();
-                    let _ = capture_tx.try_send(frame);
-                }
+                // Lock-free, allocation-free write into the SPSC capture ring.
+                let _ = producer.push_slice(&resampled);
             },
             |_err| {},
             None,
         )
-        .map_err(|err| format!("build capture stream: {err}"))
+        .map_err(|err| AudioError::Backend(format!("build capture stream: {err}")))
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use std::time::Instant;
+
+    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
+    use crate::denoise::NoiseSuppressor;
+    use crate::leveler::SpeakerLeveler;
+    use crate::mixer::{FRAME_SAMPLES, SpeakerMixer, TARGET_SAMPLE_RATE};
+    use crate::resampler::MonoResampler;
+
+    fn make_speech_frame(idx: usize, amp: f32) -> Vec<f32> {
+        let base = idx * FRAME_SAMPLES;
+        (0..FRAME_SAMPLES)
+            .map(|i| {
+                let t = (base + i) as f32 / TARGET_SAMPLE_RATE as f32;
+                amp * (2.0 * std::f32::consts::PI * 240.0 * t).sin()
+                    + (amp * 0.4) * (2.0 * std::f32::consts::PI * 620.0 * t).sin()
+            })
+            .collect()
+    }
+
+    fn summarize_us(name: &str, mut samples_us: Vec<f64>) {
+        samples_us.sort_by(|a, b| a.total_cmp(b));
+        let n = samples_us.len();
+        let p50 = samples_us[n * 50 / 100];
+        let p95 = samples_us[n * 95 / 100];
+        let p99 = samples_us[(n * 99 / 100).min(n - 1)];
+        let max = samples_us[n - 1];
+        println!("{name:<40} p50={p50:7.1}us  p95={p95:7.1}us  p99={p99:7.1}us  max={max:7.1}us");
+    }
+
+    #[test]
+    fn rust_dsp_frame_latency_report() {
+        const WARMUP: usize = 25;
+        const ITERS: usize = 300;
+
+        let mut ns = NoiseSuppressor::new();
+        let mut ns_times = Vec::with_capacity(ITERS);
+        for i in 0..(WARMUP + ITERS) {
+            let mut frame = make_speech_frame(i, 0.25);
+            let t0 = Instant::now();
+            ns.process_in_place(&mut frame);
+            if i >= WARMUP {
+                ns_times.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+
+        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
+        let mut dec = VoiceDecoder::new().unwrap_or_else(|e| panic!("{e}"));
+        let mut enc_times = Vec::with_capacity(ITERS);
+        let mut dec_times = Vec::with_capacity(ITERS);
+        let mut full_times = Vec::with_capacity(ITERS);
+        let mut pkt = [0u8; MAX_OPUS_FRAME_BYTES];
+        let mut lvl = SpeakerLeveler::new();
+        let mut lvl_times = Vec::with_capacity(ITERS);
+
+        for i in 0..(WARMUP + ITERS) {
+            let mut frame = make_speech_frame(i, 0.25);
+            let t0 = Instant::now();
+            ns.process_in_place(&mut frame);
+            let t1 = Instant::now();
+            let n = enc
+                .encode_frame(&frame, &mut pkt)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t2 = Instant::now();
+            let decoded = dec
+                .decode_packet(i as u16, &pkt[..n])
+                .unwrap_or_else(|e| panic!("{e}"));
+            let t3 = Instant::now();
+            lvl.process_in_place(decoded, -18.0);
+            let t4 = Instant::now();
+
+            if i >= WARMUP {
+                enc_times.push((t2 - t1).as_secs_f64() * 1e6);
+                dec_times.push((t3 - t2).as_secs_f64() * 1e6);
+                lvl_times.push((t4 - t3).as_secs_f64() * 1e6);
+                full_times.push((t4 - t0).as_secs_f64() * 1e6);
+            }
+        }
+
+        let mut mixer_lvl = SpeakerMixer::new();
+        let mut mix_lvl_times = Vec::with_capacity(ITERS);
+        let mut out = vec![0.0f32; FRAME_SAMPLES];
+        for i in 0..(WARMUP + ITERS) {
+            let mut f1 = make_speech_frame(i, 0.2);
+            let mut f2 = make_speech_frame(i, 0.15);
+            let mut f3 = make_speech_frame(i, 0.3);
+            let mut f4 = make_speech_frame(i, 0.1);
+            let t0 = Instant::now();
+            mixer_lvl.push_pcm(1, &mut f1, true, -18.0);
+            mixer_lvl.push_pcm(2, &mut f2, true, -18.0);
+            mixer_lvl.push_pcm(3, &mut f3, true, -18.0);
+            mixer_lvl.push_pcm(4, &mut f4, true, -18.0);
+            mixer_lvl.mix_into(&mut out, false);
+            if i >= WARMUP {
+                mix_lvl_times.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+
+        let mut resamp = MonoResampler::new(44_100, 48_000).unwrap_or_else(|e| panic!("{e}"));
+        let mut resamp_times = Vec::with_capacity(ITERS);
+        let mut resamp_out = Vec::with_capacity(FRAME_SAMPLES * 2);
+        for i in 0..(WARMUP + ITERS) {
+            let frame = make_speech_frame(i, 0.2);
+            resamp_out.clear();
+            let t0 = Instant::now();
+            resamp.process(&frame[..882], &mut resamp_out);
+            if i >= WARMUP {
+                resamp_times.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+
+        println!("--- Pure Rust Full Audio Pipeline (per 20ms frame) ---");
+        summarize_us("RNNoise (nnnoiseless, 2x10ms)", ns_times);
+        summarize_us("libopus 1.6.1 Encode (VoIP 48k mono)", enc_times);
+        summarize_us("libopus 1.6.1 Decode (VoIP 48k mono)", dec_times);
+        summarize_us("EBU R128 Leveler (1 speaker)", lvl_times);
+        summarize_us("Full Rust Chain (NS+Enc+Dec+Leveler)", full_times);
+        summarize_us("Mixer (4 speakers + EBU R128)", mix_lvl_times);
+        summarize_us("Resampler (44.1k -> 48k, 20ms)", resamp_times);
+    }
 }

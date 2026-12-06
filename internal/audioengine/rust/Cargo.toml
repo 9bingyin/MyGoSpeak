@@ -11,7 +11,10 @@ crate-type = ["cdylib"]
 cpal = "0.18"
 ebur128 = "0.1"
 nnnoiseless = { version = "0.5", default-features = false }
+opus2 = { version = "0.4", default-features = false, features = ["backend-libopus", "dynamic"] }
+ringbuf = "0.4"
 rubato = "0.16"
+thiserror = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
