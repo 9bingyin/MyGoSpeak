@@ -1,0 +1,5 @@
+.direnv/
+.mygo/
+build/
+dist/
+node_modules/
