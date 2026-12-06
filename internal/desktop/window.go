@@ -109,6 +109,7 @@ type audioSettingsModalState struct {
 	selectedInputLabel  string
 	selectedOutputLabel string
 	noiseSuppression    bool
+	echoCancellation    bool
 	autoLeveling        bool
 	stats               audioengine.Stats
 	hasStats            bool
@@ -996,6 +997,7 @@ func (w *Window) openAudioSettings() {
 		selectedInputLabel:  selectedIn,
 		selectedOutputLabel: selectedOut,
 		noiseSuppression:    settings.NoiseSuppression,
+		echoCancellation:    settings.EchoCancellation,
 		autoLeveling:        settings.AutoLeveling,
 	}
 
@@ -1060,6 +1062,7 @@ func (w *Window) applyAudioModalSettings() {
 		InputDeviceID:    resolveDeviceID(w.audioModal.inputOptions, w.audioModal.selectedInputLabel),
 		OutputDeviceID:   resolveDeviceID(w.audioModal.outputOptions, w.audioModal.selectedOutputLabel),
 		NoiseSuppression: w.audioModal.noiseSuppression,
+		EchoCancellation: w.audioModal.echoCancellation,
 		AutoLeveling:     w.audioModal.autoLeveling,
 	}
 
@@ -1081,6 +1084,7 @@ func (w *Window) applyAudioModalSettings() {
 			w.dispatch(func() {
 				if w.audioModal.open && w.audioModal.loadGen == gen {
 					w.audioModal.noiseSuppression = actual.NoiseSuppression
+					w.audioModal.echoCancellation = actual.EchoCancellation
 					w.audioModal.autoLeveling = actual.AutoLeveling
 					w.audioModal.selectedInputLabel = labelForDeviceID(w.audioModal.inputOptions, actual.InputDeviceID)
 					w.audioModal.selectedOutputLabel = labelForDeviceID(w.audioModal.outputOptions, actual.OutputDeviceID)

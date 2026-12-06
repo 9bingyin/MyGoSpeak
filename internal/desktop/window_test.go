@@ -480,6 +480,9 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if _, ok := tester.Find("自动平衡成员音量"); !ok {
 		t.Fatalf("expected auto leveling toggle label")
 	}
+	if _, ok := tester.Find("回声消除"); !ok {
+		t.Fatalf("expected echo cancellation toggle label")
+	}
 	if _, ok := tester.Find("语音引擎诊断"); !ok {
 		t.Fatalf("expected audio diagnostics section")
 	}
@@ -491,6 +494,9 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	case got := <-audioSvc.appliedCh:
 		if got.NoiseSuppression {
 			t.Fatalf("expected NoiseSuppression=false after toggle")
+		}
+		if !got.EchoCancellation {
+			t.Fatalf("expected EchoCancellation to stay true")
 		}
 		if !got.AutoLeveling {
 			t.Fatalf("expected AutoLeveling to stay true")

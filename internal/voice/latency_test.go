@@ -237,6 +237,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	_ = engine.SetOutputMuted(false)
 
 	measurePCM := func(name string, denoise bool, leveling bool) {
+		_ = engine.SetEchoCancellation(false)
 		_ = engine.SetNoiseSuppression(denoise)
 		_ = engine.SetAutoLeveling(leveling)
 
@@ -307,6 +308,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	}
 
 	measureOpusLoopback := func(name string) {
+		_ = engine.SetEchoCancellation(false)
 		_ = engine.SetNoiseSuppression(true)
 		_ = engine.SetAutoLeveling(true)
 

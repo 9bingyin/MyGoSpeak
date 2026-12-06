@@ -12,6 +12,7 @@ type AudioSettings struct {
 	InputDeviceID    string `json:"input_device_id,omitempty"`
 	OutputDeviceID   string `json:"output_device_id,omitempty"`
 	NoiseSuppression bool   `json:"noise_suppression"`
+	EchoCancellation bool   `json:"echo_cancellation"`
 	AutoLeveling     bool   `json:"auto_leveling"`
 }
 
@@ -19,6 +20,7 @@ type AudioSettings struct {
 func DefaultAudioSettings() AudioSettings {
 	return AudioSettings{
 		NoiseSuppression: true,
+		EchoCancellation: true,
 		AutoLeveling:     true,
 	}
 }

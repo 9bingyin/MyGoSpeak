@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -16,35 +16,41 @@ use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::mixer::SpeakerMixer;
-use crate::mygo::Device;
+use crate::mygo::{Device, SpeakerLevel};
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK};
 use crate::stats::AtomicStats;
 
 const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC capture ring
 const PLAYBACK_RING_SAMPLES: usize = FRAME_SAMPLES * 4; // 80ms lock-free SPSC playback ring
+const RENDER_REF_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC AEC far-end reference ring
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const PLAYBACK_TARGET_RING_SAMPLES: usize = PLAYBACK_CHUNK_SAMPLES * 2; // keep <= 20ms buffered ahead
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
 const CALLBACK_CHUNK_FRAMES: usize = 480; // bounded chunk size inside CPAL callbacks
+const LEVEL_PUBLISH_INTERVAL: Duration = Duration::from_millis(60);
 
 pub struct SharedState {
     pub stats: AtomicStats,
     pub output_muted: AtomicBool,
     pub input_muted: AtomicBool,
     pub noise_suppression: AtomicBool,
+    pub echo_cancellation: AtomicBool,
     pub auto_leveling: AtomicBool,
     pub playback_active: AtomicBool,
+    pub speaker_levels: Mutex<Vec<SpeakerLevel>>,
 }
 
 impl SharedState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             stats: AtomicStats::new(),
             output_muted: AtomicBool::new(false),
             input_muted: AtomicBool::new(false),
             noise_suppression: AtomicBool::new(true),
+            echo_cancellation: AtomicBool::new(true),
             auto_leveling: AtomicBool::new(true),
             playback_active: AtomicBool::new(false),
+            speaker_levels: Mutex::new(Vec::new()),
         }
     }
 }
@@ -89,6 +95,26 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
     let mut mixer = SpeakerMixer::new();
     let mut sink: Option<HeapProd<f32>> = None;
     let mut mix_buf = [0.0f32; PLAYBACK_CHUNK_SAMPLES];
+    let mut last_level_publish = Instant::now() - LEVEL_PUBLISH_INTERVAL;
+
+    let publish_levels = |mixer: &SpeakerMixer| {
+        let levels: Vec<SpeakerLevel> = mixer
+            .speaker_debug_snapshots()
+            .into_iter()
+            .map(|(speaker_key, snap)| SpeakerLevel {
+                speaker_key,
+                input_lufs: snap.input_lufs,
+                output_lufs: snap.output_lufs,
+                gain_db: snap.gain_db,
+                noise_dbfs: snap.noise_dbfs,
+                speech_prob: snap.speech_prob,
+                limit_reason: snap.limit_reason.as_str().to_string(),
+            })
+            .collect();
+        if let Ok(mut guard) = shared.speaker_levels.lock() {
+            *guard = levels;
+        }
+    };
 
     let apply_event =
         |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<f32>>| -> bool {
@@ -108,8 +134,14 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
                     let _ = mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
                 }
-                MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
-                MixerEvent::ResetAll => mixer.clear(),
+                MixerEvent::RemoveSpeaker(key) => {
+                    mixer.remove_speaker(key);
+                    publish_levels(mixer);
+                }
+                MixerEvent::ResetAll => {
+                    mixer.clear();
+                    publish_levels(mixer);
+                }
                 MixerEvent::AttachSink(prod) => {
                     *sink = Some(prod);
                     shared.playback_active.store(false, Ordering::Relaxed);
@@ -117,6 +149,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 MixerEvent::DetachSink => {
                     *sink = None;
                     mixer.clear();
+                    publish_levels(mixer);
                     shared.playback_active.store(false, Ordering::Relaxed);
                     shared.stats.set_jitter_buffer_ms(0);
                 }
@@ -133,6 +166,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
         }
 
         if let Some(prod) = sink.as_mut() {
+            let mut produced_any = false;
             while !mixer.is_idle()
                 && prod.occupied_len() < PLAYBACK_TARGET_RING_SAMPLES
                 && prod.vacant_len() >= PLAYBACK_CHUNK_SAMPLES
@@ -141,10 +175,15 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
                 let produced = mixer.mix_into(&mut mix_buf, muted, auto_leveling, &shared.stats);
                 if produced {
+                    produced_any = true;
                     let _ = prod.push_slice(&mix_buf);
                 } else {
                     break;
                 }
+            }
+            if produced_any && last_level_publish.elapsed() >= LEVEL_PUBLISH_INTERVAL {
+                publish_levels(&mixer);
+                last_level_publish = Instant::now();
             }
             shared
                 .playback_active
@@ -196,18 +235,26 @@ pub fn run_controller(
             Command::StartPlayback { device_id, reply } => {
                 let rb = HeapRb::<f32>::new(PLAYBACK_RING_SAMPLES);
                 let (prod, cons) = rb.split();
+                let ref_rb = HeapRb::<f32>::new(RENDER_REF_RING_SAMPLES);
+                let (ref_prod, ref_cons) = ref_rb.split();
                 // Open the replacement stream before dropping the existing one so a bad device
                 // never kills an active working stream.
-                let res = open_playback_stream(&host, &device_id, Arc::clone(&shared), cons).map(
-                    |new_stream| {
-                        let _ = mixer_tx.send(MixerEvent::AttachSink(prod));
-                        playback_stream = Some(new_stream);
-                    },
-                );
+                let res =
+                    open_playback_stream(&host, &device_id, Arc::clone(&shared), cons, ref_prod)
+                        .map(|new_stream| {
+                            if let Ok(mut cap) = capture.lock() {
+                                cap.attach_render_ref(ref_cons);
+                            }
+                            let _ = mixer_tx.send(MixerEvent::AttachSink(prod));
+                            playback_stream = Some(new_stream);
+                        });
                 let _ = reply.send(res);
             }
             Command::StopPlayback(reply) => {
                 drop(playback_stream.take());
+                if let Ok(mut cap) = capture.lock() {
+                    cap.detach_render_ref();
+                }
                 let _ = mixer_tx.send(MixerEvent::DetachSink);
                 let _ = reply.send(Ok(()));
             }
@@ -235,6 +282,7 @@ pub fn run_controller(
                 drop(playback_stream.take());
                 if let Ok(mut cap) = capture.lock() {
                     cap.detach_consumer();
+                    cap.detach_render_ref();
                 }
                 let _ = mixer_tx.send(MixerEvent::DetachSink);
                 break;
@@ -376,6 +424,7 @@ fn open_playback_stream(
     device_id: &str,
     shared: Arc<SharedState>,
     consumer: HeapCons<f32>,
+    render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError> {
     let device = find_output_device(host, device_id)?;
     let supported = choose_preferred_config(
@@ -387,10 +436,18 @@ fn open_playback_stream(
     let config = to_low_latency_config(&supported);
 
     let stream = match sample_format {
-        SampleFormat::F32 => build_playback_typed::<f32>(&device, &config, shared, consumer)?,
-        SampleFormat::I16 => build_playback_typed::<i16>(&device, &config, shared, consumer)?,
-        SampleFormat::I32 => build_playback_typed::<i32>(&device, &config, shared, consumer)?,
-        SampleFormat::U16 => build_playback_typed::<u16>(&device, &config, shared, consumer)?,
+        SampleFormat::F32 => {
+            build_playback_typed::<f32>(&device, &config, shared, consumer, render_ref)?
+        }
+        SampleFormat::I16 => {
+            build_playback_typed::<i16>(&device, &config, shared, consumer, render_ref)?
+        }
+        SampleFormat::I32 => {
+            build_playback_typed::<i32>(&device, &config, shared, consumer, render_ref)?
+        }
+        SampleFormat::U16 => {
+            build_playback_typed::<u16>(&device, &config, shared, consumer, render_ref)?
+        }
         other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
     };
     stream.play()?;
@@ -402,6 +459,7 @@ fn build_playback_typed<T>(
     config: &StreamConfig,
     shared: Arc<SharedState>,
     mut consumer: HeapCons<f32>,
+    mut render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError>
 where
     T: SizedSample + FromSample<f32>,
@@ -436,6 +494,8 @@ where
                             err_flag.stats.inc_playback_underrun();
                         }
                     }
+                    // Mirror exact hardware-clocked playback samples (including silence) to AEC3.
+                    let _ = render_ref.push_slice(&pull_scratch[..chunk_frames]);
                     for (frame, &sample) in chunk
                         .chunks_exact_mut(channels)
                         .zip(pull_scratch[..chunk_frames].iter())
@@ -459,6 +519,7 @@ where
                             err_flag.stats.inc_playback_underrun();
                         }
                     }
+                    let _ = render_ref.push_slice(&pull_scratch[..RESAMPLE_CHUNK]);
                     resampled.clear();
                     if resampler
                         .process(&pull_scratch[..RESAMPLE_CHUNK], &mut resampled)

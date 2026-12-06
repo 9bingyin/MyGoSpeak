@@ -5,6 +5,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+
+	"teamspeak-client/internal/audioengine"
 )
 
 func (w *Window) renderSidebar(c *ui.Context, p palette) {
@@ -266,6 +268,7 @@ func (w *Window) renderMemberRow(c *ui.Context, member ts.ClientEntry, t *ui.The
 	isSpeaking := w.snapshot.Speaking[member.ID]
 	inputMuted := member.IsInputMuted != nil && *member.IsInputMuted
 	outputMuted := member.IsOutputMuted != nil && *member.IsOutputMuted
+	lv, hasLevel := w.snapshot.SpeakerLevels[member.ID]
 
 	row := ui.Row(c).
 		FillWidth().
@@ -288,6 +291,27 @@ func (w *Window) renderMemberRow(c *ui.Context, member ts.ClientEntry, t *ui.The
 			}
 			if name.Truncated() {
 				name.Tooltip(member.Nickname)
+			}
+
+			if !isSelf && hasLevel {
+				badgeText := formatSpeakerLevelCompact(lv)
+				badgeColor := t.TextMuted
+				if !isSpeaking {
+					badgeColor = t.TextMuted.Alpha(0.6)
+				}
+				if lv.LimitReason == "noise" || lv.LimitReason == "peak" || lv.LimitReason == "max" {
+					badgeColor = t.Warning
+					if !isSpeaking {
+						badgeColor = t.Warning.Alpha(0.7)
+					}
+				}
+				ui.Text(c, badgeText).
+					Font("monospace").
+					FontSize(10).
+					FontFeatures("tnum").
+					TextColor(badgeColor).
+					Tooltip(formatSpeakerLevelTooltip(lv)).
+					Shrink(0)
 			}
 
 			if isSpeaking {
@@ -405,4 +429,33 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 		out = append(out, treeNodeKey{kind: treeNodeChannel, channelID: sub.ID})
 	}
 	return out
+}
+
+func formatSpeakerLevelCompact(lv audioengine.SpeakerLevel) string {
+	if lv.InputLUFS <= -89.0 {
+		return fmt.Sprintf("vad %.2f", lv.SpeechProb)
+	}
+	base := fmt.Sprintf("%.0f %+.0fdB", lv.InputLUFS, lv.GainDB)
+	if lv.LimitReason != "" {
+		return base + "[" + lv.LimitReason + "]"
+	}
+	return base
+}
+
+func formatSpeakerLevelTooltip(lv audioengine.SpeakerLevel) string {
+	limit := lv.LimitReason
+	if limit == "" {
+		limit = "none"
+	}
+	noise := "n/a"
+	if lv.NoiseDBFS > -89.0 {
+		noise = fmt.Sprintf("%.1f dBFS", lv.NoiseDBFS)
+	}
+	if lv.InputLUFS <= -89.0 {
+		return fmt.Sprintf("等待有效语音 · 噪声底 %s · VAD %.2f · 限制 %s", noise, lv.SpeechProb, limit)
+	}
+	return fmt.Sprintf(
+		"输入 %.1f LUFS → 输出 %.1f LUFS · 增益 %+.1f dB · 噪声底 %s · VAD %.2f · 限制 %s",
+		lv.InputLUFS, lv.OutputLUFS, lv.GainDB, noise, lv.SpeechProb, limit,
+	)
 }

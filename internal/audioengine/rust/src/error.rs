@@ -12,8 +12,6 @@ pub enum AudioError {
     #[error(transparent)]
     Resample(#[from] rubato::ResampleError),
     #[error(transparent)]
-    EbuR128(#[from] ebur128::Error),
-    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("audio engine closed")]
     Closed,

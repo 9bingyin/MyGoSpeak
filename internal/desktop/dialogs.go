@@ -250,13 +250,21 @@ func (w *Window) renderAudioSettingsModal(c *ui.Context) {
 						}
 					}).Description("使用 RNNoise 实时抑制环境底噪与键盘声")
 
+					ui.Field(c, "回声消除", func() {
+						sw := ui.Switch(c.Key("audio-echo-cancellation"), &w.audioModal.echoCancellation).
+							Label("启用回声消除")
+						if sw.Changed() {
+							changed = true
+						}
+					}).Description("使用 WebRTC AEC3 消除扬声器外放回声")
+
 					ui.Field(c, "自动平衡成员音量", func() {
 						sw := ui.Switch(c.Key("audio-auto-leveling"), &w.audioModal.autoLeveling).
 							Label("启用自动平衡成员音量")
 						if sw.Changed() {
 							changed = true
 						}
-					}).Description("按 EBU R128 自动平衡各发言人响度")
+					}).Description("基于 BS.1770 K 加权与语音/噪声估计自适应平衡各发言人响度")
 				})
 			})
 

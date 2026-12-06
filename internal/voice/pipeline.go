@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,7 +18,10 @@ import (
 	"teamspeak-client/internal/storage"
 )
 
-const speakerExpiryWindow = 450 * time.Millisecond
+const (
+	speakerExpiryWindow = 450 * time.Millisecond
+	speakerPollInterval = 150 * time.Millisecond
+)
 
 // VoiceStream is the minimal receive interface implemented by *tsclient.VoiceReceiver.
 type VoiceStream interface {
@@ -70,10 +74,11 @@ type Pipeline struct {
 	mu              sync.Mutex
 	settings        storage.AudioSettings
 	run             *activeRun
-	onSpeaking      func(map[ts.ClientID]bool)
+	onSpeaking      func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel)
 	onError         func(error)
 	speakingLastAt  map[ts.ClientID]time.Time
 	publishedActive map[ts.ClientID]bool
+	publishedLevels map[ts.ClientID]audioengine.SpeakerLevel
 	selfSpeaking    bool
 	selfID          ts.ClientID
 }
@@ -88,6 +93,7 @@ func NewPipeline(engine audioengine.Engine) *Pipeline {
 		settings:        storage.DefaultAudioSettings(),
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
+		publishedLevels: make(map[ts.ClientID]audioengine.SpeakerLevel),
 	}
 	return p
 }
@@ -120,6 +126,9 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 	if err := p.engine.SetNoiseSuppression(next.NoiseSuppression); err != nil {
 		return err
 	}
+	if err := p.engine.SetEchoCancellation(next.EchoCancellation); err != nil {
+		return err
+	}
 	if err := p.engine.SetAutoLeveling(next.AutoLeveling); err != nil {
 		return err
 	}
@@ -143,8 +152,11 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 	return nil
 }
 
-// SetCallbacks registers optional notifications for active speaker changes and audio errors.
-func (p *Pipeline) SetCallbacks(onSpeaking func(map[ts.ClientID]bool), onError func(error)) {
+// SetCallbacks registers optional notifications for active speaker changes, per-speaker audio levels, and errors.
+func (p *Pipeline) SetCallbacks(
+	onSpeaking func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel),
+	onError func(error),
+) {
 	p.mu.Lock()
 	p.onSpeaking = onSpeaking
 	p.onError = onError
@@ -231,6 +243,7 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 	p.selfSpeaking = false
 	clear(p.speakingLastAt)
 	clear(p.publishedActive)
+	clear(p.publishedLevels)
 	settings := p.settings
 	p.mu.Unlock()
 
@@ -241,6 +254,9 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 		p.emitError(err)
 	}
 	if err := p.engine.SetNoiseSuppression(settings.NoiseSuppression); err != nil {
+		p.emitError(err)
+	}
+	if err := p.engine.SetEchoCancellation(settings.EchoCancellation); err != nil {
 		p.emitError(err)
 	}
 	if err := p.engine.SetAutoLeveling(settings.AutoLeveling); err != nil {
@@ -293,14 +309,15 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	p.mu.Lock()
 	p.selfSpeaking = false
 	clear(p.speakingLastAt)
-	changed := len(p.publishedActive) > 0
+	changed := len(p.publishedActive) > 0 || len(p.publishedLevels) > 0
 	clear(p.publishedActive)
+	clear(p.publishedLevels)
 	cb := p.onSpeaking
 	p.mu.Unlock()
 
 	if changed && cb != nil {
 		p.speakingPubMu.Lock()
-		cb(nil)
+		cb(nil, nil)
 		p.speakingPubMu.Unlock()
 	}
 }
@@ -323,6 +340,10 @@ func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
 		key |= 1
 	}
 	return key
+}
+
+func speakerIDFromTrackKey(key uint64) ts.ClientID {
+	return ts.ClientID(key >> 1)
 }
 
 func (p *Pipeline) runPlayback(ctx context.Context, transport Transport, outputDeviceID string) {
@@ -435,7 +456,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport, inputDev
 }
 
 func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
-	ticker := time.NewTicker(speakerExpiryWindow / 2)
+	ticker := time.NewTicker(speakerPollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -443,9 +464,48 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			p.pruneExpiredSpeakers(now)
+			p.pruneAndRefreshSpeakers(now)
 		}
 	}
+}
+
+func (p *Pipeline) collectSpeakerLevels() map[ts.ClientID]audioengine.SpeakerLevel {
+	raw, err := p.engine.SpeakerLevels()
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	out := make(map[ts.ClientID]audioengine.SpeakerLevel, len(raw))
+	for _, lv := range raw {
+		cid := speakerIDFromTrackKey(lv.SpeakerKey)
+		if cid == 0 {
+			continue
+		}
+		if prev, exists := out[cid]; !exists || lv.SpeechProb >= prev.SpeechProb {
+			out[cid] = lv
+		}
+	}
+	return out
+}
+
+func speakerLevelsEqual(a, b map[ts.ClientID]audioengine.SpeakerLevel) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, va := range a {
+		vb, ok := b[id]
+		if !ok {
+			return false
+		}
+		if va.LimitReason != vb.LimitReason ||
+			math.Abs(va.InputLUFS-vb.InputLUFS) >= 0.2 ||
+			math.Abs(va.OutputLUFS-vb.OutputLUFS) >= 0.2 ||
+			math.Abs(va.GainDB-vb.GainDB) >= 0.2 ||
+			math.Abs(va.NoiseDBFS-vb.NoiseDBFS) >= 0.5 ||
+			math.Abs(va.SpeechProb-vb.SpeechProb) >= 0.05 {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Pipeline) refreshSelfID(id ts.ClientID) {
@@ -460,17 +520,18 @@ func (p *Pipeline) refreshSelfID(id ts.ClientID) {
 func (p *Pipeline) markRemoteSpeaking(id ts.ClientID) {
 	p.mu.Lock()
 	p.speakingLastAt[id] = time.Now()
-	cb, snap := p.nextSpeakingSnapshotLocked()
+	cb, snap, levels := p.nextSpeakingSnapshotLocked(p.publishedLevels)
 	p.mu.Unlock()
-	p.deliverSpeaking(cb, snap)
+	p.deliverSpeaking(cb, snap, levels)
 }
 
 func (p *Pipeline) markRemoteStopped(id ts.ClientID) {
+	levels := p.collectSpeakerLevels()
 	p.mu.Lock()
 	delete(p.speakingLastAt, id)
-	cb, snap := p.nextSpeakingSnapshotLocked()
+	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(levels)
 	p.mu.Unlock()
-	p.deliverSpeaking(cb, snap)
+	p.deliverSpeaking(cb, snap, outLevels)
 }
 
 func (p *Pipeline) setSelfSpeaking(speaking bool) {
@@ -480,24 +541,31 @@ func (p *Pipeline) setSelfSpeaking(speaking bool) {
 		return
 	}
 	p.selfSpeaking = speaking
-	cb, snap := p.nextSpeakingSnapshotLocked()
+	cb, snap, levels := p.nextSpeakingSnapshotLocked(p.publishedLevels)
 	p.mu.Unlock()
-	p.deliverSpeaking(cb, snap)
+	p.deliverSpeaking(cb, snap, levels)
 }
 
-func (p *Pipeline) pruneExpiredSpeakers(now time.Time) {
+func (p *Pipeline) pruneAndRefreshSpeakers(now time.Time) {
+	levels := p.collectSpeakerLevels()
 	p.mu.Lock()
 	for id, last := range p.speakingLastAt {
 		if now.Sub(last) > speakerExpiryWindow {
 			delete(p.speakingLastAt, id)
 		}
 	}
-	cb, snap := p.nextSpeakingSnapshotLocked()
+	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(levels)
 	p.mu.Unlock()
-	p.deliverSpeaking(cb, snap)
+	p.deliverSpeaking(cb, snap, outLevels)
 }
 
-func (p *Pipeline) nextSpeakingSnapshotLocked() (func(map[ts.ClientID]bool), map[ts.ClientID]bool) {
+func (p *Pipeline) nextSpeakingSnapshotLocked(
+	levels map[ts.ClientID]audioengine.SpeakerLevel,
+) (
+	func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel),
+	map[ts.ClientID]bool,
+	map[ts.ClientID]audioengine.SpeakerLevel,
+) {
 	next := make(map[ts.ClientID]bool, len(p.speakingLastAt)+1)
 	for id := range p.speakingLastAt {
 		next[id] = true
@@ -505,21 +573,28 @@ func (p *Pipeline) nextSpeakingSnapshotLocked() (func(map[ts.ClientID]bool), map
 	if p.selfSpeaking && p.selfID != 0 {
 		next[p.selfID] = true
 	}
-	if maps.Equal(next, p.publishedActive) {
-		return nil, nil
+	activeChanged := !maps.Equal(next, p.publishedActive)
+	levelsChanged := !speakerLevelsEqual(levels, p.publishedLevels)
+	if !activeChanged && !levelsChanged {
+		return nil, nil, nil
 	}
 	p.publishedActive = next
+	p.publishedLevels = maps.Clone(levels)
 	if p.onSpeaking == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return p.onSpeaking, maps.Clone(next)
+	return p.onSpeaking, maps.Clone(next), maps.Clone(levels)
 }
 
-func (p *Pipeline) deliverSpeaking(cb func(map[ts.ClientID]bool), snap map[ts.ClientID]bool) {
+func (p *Pipeline) deliverSpeaking(
+	cb func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel),
+	snap map[ts.ClientID]bool,
+	levels map[ts.ClientID]audioengine.SpeakerLevel,
+) {
 	if cb == nil {
 		return
 	}
 	p.speakingPubMu.Lock()
 	defer p.speakingPubMu.Unlock()
-	cb(snap)
+	cb(snap, levels)
 }

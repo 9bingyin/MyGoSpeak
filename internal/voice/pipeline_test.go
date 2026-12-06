@@ -30,6 +30,7 @@ type fakeAudioEngine struct {
 	resetCount       int
 	resetCh          chan struct{}
 	noiseSuppression bool
+	echoCancellation bool
 	autoLeveling     bool
 	inputMuted       bool
 	outputMuted      bool
@@ -91,6 +92,12 @@ func (f *fakeAudioEngine) SetNoiseSuppression(enabled bool) error {
 	f.mu.Unlock()
 	return nil
 }
+func (f *fakeAudioEngine) SetEchoCancellation(enabled bool) error {
+	f.mu.Lock()
+	f.echoCancellation = enabled
+	f.mu.Unlock()
+	return nil
+}
 func (f *fakeAudioEngine) SetAutoLeveling(enabled bool) error {
 	f.mu.Lock()
 	f.autoLeveling = enabled
@@ -126,6 +133,9 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 	return nil
 }
 func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
+func (f *fakeAudioEngine) SpeakerLevels() ([]audioengine.SpeakerLevel, error) {
+	return nil, nil
+}
 
 func (f *fakeAudioEngine) ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error) {
 	select {

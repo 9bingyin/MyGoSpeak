@@ -10,6 +10,7 @@
 )]
 mod mygo;
 
+mod aec;
 mod capture;
 mod codec;
 mod denoise;
@@ -32,7 +33,7 @@ use codec::MAX_OPUS_FRAME_BYTES;
 use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
-use mygo::{Buffer, Context, Device, Engine, Error, Stats};
+use mygo::{Buffer, Context, Device, Engine, Error, SpeakerLevel, Stats};
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
@@ -194,6 +195,13 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn set_echo_cancellation(&self, enabled: bool) -> Result<(), Error> {
+        self.shared
+            .echo_cancellation
+            .store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn set_auto_leveling(&self, enabled: bool) -> Result<(), Error> {
         self.shared.auto_leveling.store(enabled, Ordering::Relaxed);
         Ok(())
@@ -275,16 +283,26 @@ impl Engine for NativeAudioEngine {
     fn stats(&self) -> Result<Stats, Error> {
         Ok(self.shared.stats.snapshot())
     }
+
+    fn speaker_levels(&self) -> Result<Vec<SpeakerLevel>, Error> {
+        let guard = self
+            .shared
+            .speaker_levels
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        Ok(guard.clone())
+    }
 }
 
 #[cfg(test)]
 mod latency_tests {
     use std::time::Instant;
 
+    use crate::aec::{AEC_FRAME_SAMPLES, EchoCanceller3};
     use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
     use crate::denoise::NoiseSuppressor;
     use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
-    use crate::leveler::SpeakerLeveler;
+    use crate::leveler::{FrameKind, SpeakerLeveler};
     use crate::mixer::SpeakerMixer;
     use crate::resampler::MonoResampler;
     use crate::stats::AtomicStats;
@@ -316,11 +334,38 @@ mod latency_tests {
         const WARMUP: usize = 25;
         const ITERS: usize = 300;
 
+        let mut aec = EchoCanceller3::new();
+        let mut aec_times = Vec::with_capacity(ITERS);
+        let far_zero = [0.0f32; AEC_FRAME_SAMPLES];
+        for i in 0..(WARMUP + ITERS) {
+            let mut frame = make_speech_frame(i, 0.25);
+            let t0 = Instant::now();
+            for chunk_idx in 0..2 {
+                let start = chunk_idx * AEC_FRAME_SAMPLES;
+                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
+                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
+                aec.analyze_render(&far_zero);
+                aec.process_capture_in_place(&mut cap);
+                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
+            }
+            if i >= WARMUP {
+                aec_times.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+
         let mut ns = NoiseSuppressor::new();
         let mut ns_times = Vec::with_capacity(ITERS);
         for i in 0..(WARMUP + ITERS) {
             let mut frame = make_speech_frame(i, 0.25);
             let t0 = Instant::now();
+            for chunk_idx in 0..2 {
+                let start = chunk_idx * AEC_FRAME_SAMPLES;
+                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
+                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
+                aec.analyze_render(&far_zero);
+                aec.process_capture_in_place(&mut cap);
+                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
+            }
             ns.process_in_place(&mut frame);
             if i >= WARMUP {
                 ns_times.push(t0.elapsed().as_secs_f64() * 1e6);
@@ -333,12 +378,20 @@ mod latency_tests {
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
         let mut pkt = [0u8; MAX_OPUS_FRAME_BYTES];
-        let mut lvl = SpeakerLeveler::new().unwrap_or_else(|e| panic!("{e}"));
+        let mut lvl = SpeakerLeveler::new();
         let mut lvl_times = Vec::with_capacity(ITERS);
 
         for i in 0..(WARMUP + ITERS) {
             let mut frame = make_speech_frame(i, 0.25);
             let t0 = Instant::now();
+            for chunk_idx in 0..2 {
+                let start = chunk_idx * AEC_FRAME_SAMPLES;
+                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
+                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
+                aec.analyze_render(&far_zero);
+                aec.process_capture_in_place(&mut cap);
+                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
+            }
             ns.process_in_place(&mut frame);
             let t1 = Instant::now();
             let n = enc
@@ -349,7 +402,7 @@ mod latency_tests {
                 .decode_packet(&pkt[..n])
                 .unwrap_or_else(|e| panic!("{e}"));
             let t3 = Instant::now();
-            lvl.process_in_place(decoded);
+            lvl.process_in_place(decoded, FrameKind::Normal);
             let t4 = Instant::now();
 
             if i >= WARMUP {
@@ -396,12 +449,13 @@ mod latency_tests {
         }
 
         println!("--- Pure Rust Full Audio Pipeline (per 20ms frame) ---");
+        summarize_us("AEC3 (sonora, 2x10ms)", aec_times);
         summarize_us("RNNoise (nnnoiseless, 2x10ms)", ns_times);
         summarize_us("libopus Encode (VoIP 48k mono)", enc_times);
         summarize_us("libopus Decode (VoIP 48k mono)", dec_times);
-        summarize_us("EBU R128 Leveler (1 speaker)", lvl_times);
-        summarize_us("Full Rust Chain (NS+Enc+Dec+Leveler)", full_times);
-        summarize_us("Mixer (4 speakers + EBU R128)", mix_lvl_times);
+        summarize_us("AGC2/BS.1770 Leveler (1 speaker)", lvl_times);
+        summarize_us("Full Rust Chain (AEC3+NS+Opus+AGC2)", full_times);
+        summarize_us("Mixer (4 speakers + AGC2 + Limiter)", mix_lvl_times);
         summarize_us("Resampler (44.1k -> 48k, 20ms)", resamp_times);
     }
 }

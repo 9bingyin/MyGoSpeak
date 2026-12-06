@@ -46,6 +46,18 @@ type Stats struct {
 	JitterBufferMs       uint64
 }
 
+// SpeakerLevel reports real-time loudness, gain, and active limiter diagnostics
+// for a single speaker track inside the audio mixer.
+type SpeakerLevel struct {
+	SpeakerKey  uint64
+	InputLUFS   float64
+	OutputLUFS  float64
+	GainDB      float64
+	NoiseDBFS   float64
+	SpeechProb  float64
+	LimitReason string
+}
+
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
 //
 //mygo:native
@@ -69,7 +81,9 @@ type Engine interface {
 	SetInputMuted(muted bool) error
 	// SetNoiseSuppression toggles RNNoise microphone denoising and neural VAD.
 	SetNoiseSuppression(enabled bool) error
-	// SetAutoLeveling toggles per-speaker EBU R128 loudness normalization.
+	// SetEchoCancellation toggles WebRTC AEC3 acoustic echo cancellation on the capture path.
+	SetEchoCancellation(enabled bool) error
+	// SetAutoLeveling toggles per-speaker loudness normalization.
 	SetAutoLeveling(enabled bool) error
 	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerKey's adaptive
 	// jitter buffer for sequence reordering, FEC/PLC, EBU R128 leveling, and mixing.
@@ -90,4 +104,6 @@ type Engine interface {
 	ReadCapturePCM(ctx context.Context, buf *native.Buffer) (int, error)
 	// Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 	Stats() (Stats, error)
+	// SpeakerLevels returns real-time per-speaker loudness and gain telemetry for diagnostics.
+	SpeakerLevels() ([]SpeakerLevel, error)
 }

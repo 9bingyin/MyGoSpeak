@@ -14,6 +14,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 )
 
@@ -50,6 +51,7 @@ type Session struct {
 	microphoneMuted bool
 	speakerMuted    bool
 	speaking        map[ts.ClientID]bool
+	speakerLevels   map[ts.ClientID]audioengine.SpeakerLevel
 	lastError       string
 	connectLogs     []string
 	nextMessageID   uint64
@@ -69,9 +71,10 @@ func NewSession(identities *storage.IdentityStore, voice VoiceController) *Sessi
 		listeners:  make(map[uint64]func(ServerSnapshot)),
 	}
 	voice.SetCallbacks(
-		func(active map[ts.ClientID]bool) {
+		func(active map[ts.ClientID]bool, levels map[ts.ClientID]audioengine.SpeakerLevel) {
 			s.mu.Lock()
 			s.speaking = maps.Clone(active)
+			s.speakerLevels = maps.Clone(levels)
 			s.mu.Unlock()
 			s.notify()
 		},
@@ -123,6 +126,7 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		MicrophoneMuted: s.microphoneMuted,
 		SpeakerMuted:    s.speakerMuted,
 		Speaking:        maps.Clone(s.speaking),
+		SpeakerLevels:   maps.Clone(s.speakerLevels),
 		Messages:        slices.Clone(s.messages),
 		ConnectLogs:     slices.Clone(s.connectLogs),
 		LastError:       s.lastError,
@@ -206,6 +210,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.connecting = true
 	s.reconnecting = false
 	s.speaking = nil
+	s.speakerLevels = nil
 	s.lastError = ""
 	s.messages = nil
 	s.connectLogs = nil
@@ -327,6 +332,7 @@ func (s *Session) disconnectLocked(ctx context.Context) error {
 	s.bookmarkID = ""
 	s.address = ""
 	s.speaking = nil
+	s.speakerLevels = nil
 	s.messages = nil
 	s.connectLogs = nil
 	s.lastError = ""
@@ -488,6 +494,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 		s.reconnecting = ev.WillReconnect
 		if !ev.WillReconnect {
 			s.speaking = nil
+			s.speakerLevels = nil
 		}
 		if ev.Err != nil {
 			s.lastError = ev.Err.Error()

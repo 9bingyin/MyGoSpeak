@@ -290,6 +290,9 @@ func (w *Window) renderInspectorMember(c *ui.Context, _ palette, t *ui.Theme) {
 			states = append(states, "正常")
 		}
 		renderInspectorField(c, t, "语音状态", strings.Join(states, " · "), false)
+		if lv, ok := w.snapshot.SpeakerLevels[member.ID]; ok {
+			renderInspectorField(c, t, "响度平衡 (DEBUG)", formatSpeakerLevelTooltip(lv), true)
+		}
 	})
 }
 

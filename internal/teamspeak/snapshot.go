@@ -5,6 +5,8 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+
+	"teamspeak-client/internal/audioengine"
 )
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.
@@ -47,6 +49,7 @@ type ServerSnapshot struct {
 	MicrophoneMuted bool
 	SpeakerMuted    bool
 	Speaking        map[ts.ClientID]bool
+	SpeakerLevels   map[ts.ClientID]audioengine.SpeakerLevel
 	Messages        []ChatMessage
 	ConnectLogs     []string
 	LastError       string

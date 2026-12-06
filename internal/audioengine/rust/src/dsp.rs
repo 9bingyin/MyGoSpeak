@@ -3,7 +3,9 @@ pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 /// One 20ms mono frame at 48kHz.
 pub const FRAME_SAMPLES: usize = 960;
 
-const LIMITER_KNEE: f32 = 0.85;
+/// -1.0 dBFS ceiling used by the master bus envelope limiter.
+const BUS_LIMITER_CEILING: f32 = 0.891_250_9;
+const BUS_LIMITER_RELEASE_TAU_SECS: f32 = 0.050;
 
 /// Computes RMS level in dBFS for a slice of mono f32 samples.
 pub fn rms_dbfs(samples: &[f32]) -> f64 {
@@ -18,16 +20,49 @@ pub fn rms_dbfs(samples: &[f32]) -> f64 {
     20.0 * rms.log10()
 }
 
-/// C1-continuous soft limiter that passes `|x| <= LIMITER_KNEE` unchanged and
-/// smoothly compresses peaks into `(-1.0, 1.0)` without step discontinuities.
-pub fn soft_limit(x: f32) -> f32 {
-    let ax = x.abs();
-    if ax <= LIMITER_KNEE {
-        return x;
+/// Computes peak absolute amplitude in dBFS for a slice of mono f32 samples.
+pub fn peak_dbfs(samples: &[f32]) -> f64 {
+    let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    if peak <= 1e-6 {
+        return -120.0;
     }
-    let headroom = 1.0 - LIMITER_KNEE;
-    let excess = (ax - LIMITER_KNEE) / headroom;
-    x.signum() * (LIMITER_KNEE + headroom * excess.tanh())
+    20.0 * f64::from(peak).log10()
+}
+
+/// Zero-latency peak envelope limiter protecting the summed playback bus from clipping
+/// without harsh instantaneous waveshaping distortion.
+pub struct BusLimiter {
+    gain: f32,
+    release_coeff: f32,
+}
+
+impl BusLimiter {
+    pub fn new() -> Self {
+        let release_coeff =
+            (-1.0 / (TARGET_SAMPLE_RATE as f32 * BUS_LIMITER_RELEASE_TAU_SECS)).exp();
+        Self {
+            gain: 1.0,
+            release_coeff,
+        }
+    }
+
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for sample in samples.iter_mut() {
+            let abs = sample.abs();
+            let desired = if abs > BUS_LIMITER_CEILING {
+                BUS_LIMITER_CEILING / abs
+            } else {
+                1.0
+            };
+            if desired <= self.gain {
+                // Instant attack prevents peaks from exceeding the ceiling.
+                self.gain = desired;
+            } else {
+                self.gain = (1.0 - (1.0 - self.gain) * self.release_coeff).min(desired);
+            }
+            *sample = (*sample * self.gain).clamp(-1.0, 1.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -35,13 +70,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn soft_limit_is_continuous_and_bounded() {
-        let below = soft_limit(LIMITER_KNEE - 1e-4);
-        let at = soft_limit(LIMITER_KNEE);
-        let above = soft_limit(LIMITER_KNEE + 1e-4);
-        assert!((at - below).abs() < 2e-4);
-        assert!((above - at).abs() < 2e-4);
-        assert!(soft_limit(10.0) <= 1.0 && soft_limit(10.0) > LIMITER_KNEE);
-        assert!(soft_limit(-10.0) >= -1.0 && soft_limit(-10.0) < -LIMITER_KNEE);
+    fn bus_limiter_keeps_peaks_within_ceiling_and_recovers() {
+        let mut limiter = BusLimiter::new();
+        let mut loud = [2.5f32; FRAME_SAMPLES];
+        limiter.process_in_place(&mut loud);
+        for &s in &loud {
+            assert!(
+                s.abs() <= BUS_LIMITER_CEILING + 1e-4,
+                "expected peak <= {BUS_LIMITER_CEILING}, got {s}"
+            );
+        }
+
+        // After silence, limiter gain recovers smoothly toward unity.
+        let mut quiet = [0.0f32; FRAME_SAMPLES * 20];
+        limiter.process_in_place(&mut quiet);
+        assert!(
+            limiter.gain > 0.99,
+            "expected limiter gain recovery, got {}",
+            limiter.gain
+        );
     }
 }
