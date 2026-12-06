@@ -1,6 +1,7 @@
 // Package audioengine provides low-latency cross-platform audio capture,
-// RNNoise denoising with neural VAD, official libopus encoding/decoding with PLC,
-// and per-speaker EBU R128 loudness-balanced mixing via a MyGo Rust native module.
+// RNNoise denoising with neural VAD, official libopus encoding/decoding with
+// adaptive jitter buffering (FEC + PLC), and per-speaker EBU R128 loudness-balanced
+// mixing via a MyGo Rust native module.
 package audioengine
 
 import (
@@ -29,6 +30,21 @@ type Device struct {
 	IsDefault bool
 }
 
+// Stats reports real-time audio engine diagnostics to separate OS xruns,
+// mixer lock contention, and network jitter/loss.
+type Stats struct {
+	PlaybackXruns    uint64
+	CaptureXruns     uint64
+	MixerLockMisses  uint64
+	PacketsReceived  uint64
+	PacketsLate      uint64
+	PacketsDuplicate uint64
+	PacketsReordered uint64
+	FramesFEC        uint64
+	FramesPLC        uint64
+	JitterBufferMs   uint64
+}
+
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
 //
 //mygo:native
@@ -53,13 +69,13 @@ type Engine interface {
 	SetNoiseSuppression(enabled bool) error
 	// SetAutoLeveling toggles per-speaker EBU R128 loudness normalization toward targetLUFS.
 	SetAutoLeveling(enabled bool, targetLUFS float64) error
-	// WriteSpeakerOpus decodes a compressed Opus packet (with PLC on sequence gaps),
-	// applies optional EBU R128 leveling, and queues it into speakerID's playback track.
+	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerID's adaptive
+	// jitter buffer for sequence reordering, FEC/PLC, EBU R128 leveling, and mixing.
 	// An empty opusPacket signals end-of-speech for speakerID.
 	WriteSpeakerOpus(speakerID uint64, seq uint16, opusPacket []byte) error
 	// WriteSpeakerPCM queues a 48kHz mono float32 LE frame from shared memory without copying.
 	WriteSpeakerPCM(speakerID uint64, buf *native.Buffer, byteLen int) error
-	// RemoveSpeaker drops decoder and buffered audio for speakerID.
+	// RemoveSpeaker drops jitter buffer, decoder, and buffered audio for speakerID.
 	RemoveSpeaker(speakerID uint64) error
 	// ReadCaptureOpus blocks until the microphone produces a voiced Opus packet
 	// (returned byte count > 0) or an end-of-speech transition (returned byte count == 0).
@@ -67,4 +83,6 @@ type Engine interface {
 	ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error)
 	// ReadCapturePCM writes the next captured 20ms 48kHz mono float32 LE frame into buf.
 	ReadCapturePCM(ctx context.Context, buf *native.Buffer) (int, error)
+	// Stats returns a snapshot of real-time xrun, lock-miss, jitter, FEC, and PLC counters.
+	Stats() (Stats, error)
 }

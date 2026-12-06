@@ -350,6 +350,7 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 type fakeAudioSettingsService struct {
 	mu        sync.Mutex
 	settings  storage.AudioSettings
+	stats     audioengine.Stats
 	appliedCh chan storage.AudioSettings
 }
 
@@ -378,10 +379,21 @@ func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error 
 	return nil
 }
 
+func (f *fakeAudioSettingsService) Stats() (audioengine.Stats, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.stats, nil
+}
+
 func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Alice"})
 	audioSvc := &fakeAudioSettingsService{
-		settings:  storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioSettings(),
+		stats: audioengine.Stats{
+			JitterBufferMs:  40,
+			PacketsReceived: 120,
+			FramesFEC:       2,
+		},
 		appliedCh: make(chan storage.AudioSettings, 4),
 	}
 	audioStore := storage.NewAudioSettingsStore(t.TempDir())
@@ -399,6 +411,9 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 	if _, ok := tester.Find("自动平衡成员音量"); !ok {
 		t.Fatalf("expected auto leveling toggle label")
+	}
+	if _, ok := tester.Find("语音引擎诊断"); !ok {
+		t.Fatalf("expected audio diagnostics section")
 	}
 
 	if err := tester.Click("启用麦克风降噪"); err != nil {

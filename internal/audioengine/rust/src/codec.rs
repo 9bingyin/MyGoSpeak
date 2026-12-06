@@ -1,11 +1,19 @@
-use opus2::{Application, Bitrate, Channels, Decoder, Encoder};
+use opus2::{Application, Bitrate, Channels, Decoder, Encoder, packet};
 
 use crate::error::AudioError;
 use crate::mixer::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 
 pub const MAX_OPUS_FRAME_BYTES: usize = 484;
 const DEFAULT_BITRATE_BPS: i32 = 48_000;
-const MAX_DECODED_SAMPLES: usize = 5_760; // max 120ms Opus frame at 48kHz
+pub const MAX_DECODED_SAMPLES: usize = 5_760; // max 120ms Opus frame at 48kHz
+
+/// Reads the decoded sample count of an Opus packet at 48kHz without decoding it.
+pub fn packet_sample_count(packet_bytes: &[u8]) -> usize {
+    packet::get_nb_samples(packet_bytes, TARGET_SAMPLE_RATE)
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_DECODED_SAMPLES)
+        .unwrap_or(FRAME_SAMPLES)
+}
 
 /// Wraps official libopus VoIP mono encoder tuned for TeamSpeak's 484-byte wire budget.
 pub struct VoiceEncoder {
@@ -50,11 +58,10 @@ impl VoiceEncoder {
     }
 }
 
-/// Per-speaker official libopus mono decoder with built-in packet-loss concealment (PLC).
+/// Per-speaker official libopus mono decoder supporting normal decode, in-band FEC, and PLC.
 pub struct VoiceDecoder {
     inner: Decoder,
     scratch: Vec<f32>,
-    last_seq: Option<u16>,
 }
 
 impl VoiceDecoder {
@@ -64,43 +71,45 @@ impl VoiceDecoder {
         Ok(Self {
             inner,
             scratch: vec![0.0; MAX_DECODED_SAMPLES],
-            last_seq: None,
         })
     }
 
-    pub fn reset_sequence(&mut self) {
-        self.last_seq = None;
-    }
-
-    /// Computes how many packets were lost between `last_seq` and `seq` (capped at 3 frames = 60ms).
-    pub fn lost_frame_count(&self, seq: u16) -> usize {
-        let Some(prev) = self.last_seq else {
-            return 0;
-        };
-        let delta = seq.wrapping_sub(prev) as i16;
-        if delta <= 1 {
-            return 0;
-        }
-        usize::from((delta - 1).min(3) as u16)
-    }
-
-    /// Synthesizes one concealed 20ms frame via libopus PLC into an internal scratch buffer.
-    pub fn decode_plc(&mut self) -> Result<&mut [f32], AudioError> {
-        let n = self
-            .inner
-            .decode_float(&[], &mut self.scratch[..FRAME_SAMPLES], false)
-            .map_err(|e| AudioError::Codec(format!("opus plc decode: {e}")))?;
-        Ok(&mut self.scratch[..n])
-    }
-
-    /// Decodes a real Opus packet (mono or stereo downmixed to mono by libopus) and advances `last_seq`.
-    pub fn decode_packet(&mut self, seq: u16, packet: &[u8]) -> Result<&mut [f32], AudioError> {
-        self.last_seq = Some(seq);
+    /// Decodes a real Opus packet (mono or stereo downmixed to mono by libopus).
+    pub fn decode_packet(&mut self, packet: &[u8]) -> Result<&mut [f32], AudioError> {
         let n = self
             .inner
             .decode_float(packet, &mut self.scratch, false)
             .map_err(|e| AudioError::Codec(format!("opus decode: {e}")))?;
         Ok(&mut self.scratch[..n])
+    }
+
+    /// Recovers a missing frame using in-band FEC carried inside the subsequent packet.
+    /// Falls back internally in libopus to PLC if `next_packet` carries no LBRR data.
+    pub fn decode_fec(
+        &mut self,
+        next_packet: &[u8],
+        expected_samples: usize,
+    ) -> Result<&mut [f32], AudioError> {
+        let target = expected_samples.clamp(120, MAX_DECODED_SAMPLES);
+        let n = self
+            .inner
+            .decode_float(next_packet, &mut self.scratch[..target], true)
+            .map_err(|e| AudioError::Codec(format!("opus fec decode: {e}")))?;
+        Ok(&mut self.scratch[..n])
+    }
+
+    /// Synthesizes one concealed frame of `expected_samples` via libopus PLC.
+    pub fn decode_plc(&mut self, expected_samples: usize) -> Result<&mut [f32], AudioError> {
+        let target = expected_samples.clamp(120, MAX_DECODED_SAMPLES);
+        let n = self
+            .inner
+            .decode_float(&[], &mut self.scratch[..target], false)
+            .map_err(|e| AudioError::Codec(format!("opus plc decode: {e}")))?;
+        Ok(&mut self.scratch[..n])
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.inner.reset_state();
     }
 }
 
@@ -109,7 +118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn opus_roundtrip_and_plc_produce_valid_audio() {
+    fn opus_roundtrip_fec_and_plc_produce_valid_audio() {
         let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
         let mut dec = VoiceDecoder::new().unwrap_or_else(|e| panic!("{e}"));
 
@@ -120,21 +129,33 @@ mod tests {
             })
             .collect();
 
-        let mut pkt = [0u8; MAX_OPUS_FRAME_BYTES];
-        let len = enc
-            .encode_frame(&pcm, &mut pkt)
+        let mut pkt1 = [0u8; MAX_OPUS_FRAME_BYTES];
+        let n1 = enc
+            .encode_frame(&pcm, &mut pkt1)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(len > 0 && len <= MAX_OPUS_FRAME_BYTES);
+        assert!(n1 > 0 && n1 <= MAX_OPUS_FRAME_BYTES);
+        assert_eq!(packet_sample_count(&pkt1[..n1]), FRAME_SAMPLES);
+
+        let mut pkt2 = [0u8; MAX_OPUS_FRAME_BYTES];
+        let n2 = enc
+            .encode_frame(&pcm, &mut pkt2)
+            .unwrap_or_else(|e| panic!("{e}"));
 
         let decoded = dec
-            .decode_packet(10, &pkt[..len])
+            .decode_packet(&pkt1[..n1])
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(decoded.len(), FRAME_SAMPLES);
         assert!(decoded.iter().all(|s| s.is_finite()));
 
-        // Verify sequence gap detection and PLC synthesis.
-        assert_eq!(dec.lost_frame_count(13), 2);
-        let plc = dec.decode_plc().unwrap_or_else(|e| panic!("{e}"));
+        let fec = dec
+            .decode_fec(&pkt2[..n2], FRAME_SAMPLES)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(fec.len(), FRAME_SAMPLES);
+        assert!(fec.iter().all(|s| s.is_finite()));
+
+        let plc = dec
+            .decode_plc(FRAME_SAMPLES)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(plc.len(), FRAME_SAMPLES);
         assert!(plc.iter().all(|s| s.is_finite()));
     }

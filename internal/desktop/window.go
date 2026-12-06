@@ -66,6 +66,7 @@ type AudioSettingsService interface {
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioSettings
 	ApplySettings(settings storage.AudioSettings) error
+	Stats() (audioengine.Stats, error)
 }
 
 type audioSettingsModalState struct {
@@ -79,6 +80,8 @@ type audioSettingsModalState struct {
 	noiseSuppression    bool
 	autoLeveling        bool
 	targetLUFS          float64
+	stats               audioengine.Stats
+	hasStats            bool
 }
 
 type detailDialogState struct {
@@ -457,6 +460,8 @@ func (w *Window) openServerDetail() {
 func (w *Window) openAudioSettings() {
 	settings := storage.DefaultAudioSettings()
 	var inputs, outputs []audioengine.Device
+	var stats audioengine.Stats
+	var hasStats bool
 
 	if w.audioService != nil {
 		settings = w.audioService.Settings()
@@ -465,6 +470,10 @@ func (w *Window) openAudioSettings() {
 		}
 		if list, err := w.audioService.OutputDevices(); err == nil {
 			outputs = list
+		}
+		if st, err := w.audioService.Stats(); err == nil {
+			stats = st
+			hasStats = true
 		}
 	}
 
@@ -482,6 +491,18 @@ func (w *Window) openAudioSettings() {
 		noiseSuppression:    settings.NoiseSuppression,
 		autoLeveling:        settings.AutoLeveling,
 		targetLUFS:          settings.TargetLUFS,
+		stats:               stats,
+		hasStats:            hasStats,
+	}
+}
+
+func (w *Window) refreshAudioStats() {
+	if w.audioService == nil {
+		return
+	}
+	if st, err := w.audioService.Stats(); err == nil {
+		w.audioModal.stats = st
+		w.audioModal.hasStats = true
 	}
 }
 

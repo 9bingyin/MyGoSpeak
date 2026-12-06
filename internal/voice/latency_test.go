@@ -354,4 +354,8 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	measurePCM("HW Loopback: Raw OS I/O (10ms + ringbuf)", false, false)
 	measurePCM("HW Loopback: + RNNoise + EBU R128", true, true)
 	measureOpusLoopback("HW Loopback: Full Rust (RNNoise+VAD+libopus)")
+
+	if stats, err := engine.Stats(); err == nil {
+		t.Logf("Engine stats: %+v", stats)
+	}
 }

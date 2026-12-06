@@ -113,6 +113,9 @@ func (f *fakeAudioEngine) ReadCapturePCM(ctx context.Context, _ *native.Buffer) 
 	<-ctx.Done()
 	return 0, ctx.Err()
 }
+func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) {
+	return audioengine.Stats{}, nil
+}
 
 type fakeTransport struct {
 	mu     sync.Mutex

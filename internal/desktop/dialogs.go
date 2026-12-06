@@ -345,6 +345,28 @@ func (w *Window) renderAudioSettingsModal(c *ui.Context) {
 				w.applyAudioModalSettings()
 			}
 
+			if w.audioModal.hasStats {
+				ui.Divider(c)
+				s := w.audioModal.stats
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+						ui.Text(c, "语音引擎诊断").FontSize(12).Bold()
+						ui.Spacer(c)
+						if ui.Button(c, "刷新").FontSize(11).Padding(3, 8).Clicked() {
+							w.refreshAudioStats()
+						}
+					})
+					ui.Text(c, fmt.Sprintf(
+						"抖动缓冲 %d ms · 收包 %d（乱序 %d / 迟到 %d / 重复 %d）",
+						s.JitterBufferMs, s.PacketsReceived, s.PacketsReordered, s.PacketsLate, s.PacketsDuplicate,
+					)).FontSize(11).TextColor(t.TextMuted)
+					ui.Text(c, fmt.Sprintf(
+						"丢包恢复 FEC %d / PLC %d · Xrun 播 %d / 采 %d · 锁冲突 %d",
+						s.FramesFEC, s.FramesPLC, s.PlaybackXruns, s.CaptureXruns, s.MixerLockMisses,
+					)).FontSize(11).TextColor(t.TextMuted)
+				})
+			}
+
 			ui.Row(c).FillWidth().Children(func() {
 				ui.Spacer(c)
 				if ui.Button(c, "完成").Clicked() {

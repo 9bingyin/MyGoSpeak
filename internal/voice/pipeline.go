@@ -131,6 +131,14 @@ func (p *Pipeline) OutputDevices() ([]audioengine.Device, error) {
 	return p.engine.OutputDevices()
 }
 
+// Stats returns a snapshot of real-time xrun, lock contention, jitter, FEC, and PLC counters.
+func (p *Pipeline) Stats() (audioengine.Stats, error) {
+	if p.engine == nil {
+		return audioengine.Stats{}, errors.New("audio engine unavailable")
+	}
+	return p.engine.Stats()
+}
+
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
 func (p *Pipeline) SetMicrophoneMuted(muted bool) {
 	p.micMuted.Store(muted)

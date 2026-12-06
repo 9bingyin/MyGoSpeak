@@ -7,16 +7,18 @@ mod mygo;
 mod codec;
 mod denoise;
 mod error;
+mod jitter;
 mod leveler;
 mod mixer;
 mod resampler;
+mod stats;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -30,8 +32,9 @@ use codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
 use denoise::NoiseSuppressor;
 use error::AudioError;
 use mixer::{FRAME_SAMPLES, SpeakerMixer, TARGET_SAMPLE_RATE};
-use mygo::{Buffer, Context, Device, Engine, Error};
+use mygo::{Buffer, Context, Device, Engine, Error, Stats};
 use resampler::MonoResampler;
+use stats::AtomicStats;
 
 const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 16; // 320ms lock-free SPSC ring
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms at 48kHz
@@ -68,6 +71,7 @@ enum Command {
 
 struct SharedState {
     mixer: Mutex<SpeakerMixer>,
+    stats: AtomicStats,
     output_muted: AtomicBool,
     input_muted: AtomicBool,
     noise_suppression: AtomicBool,
@@ -153,6 +157,7 @@ impl NativeAudioEngine {
     fn new() -> Result<Self, Error> {
         let shared = Arc::new(SharedState {
             mixer: Mutex::new(SpeakerMixer::new()),
+            stats: AtomicStats::new(),
             output_muted: AtomicBool::new(false),
             input_muted: AtomicBool::new(false),
             noise_suppression: AtomicBool::new(true),
@@ -251,22 +256,30 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn stats(&self) -> Result<Stats, Error> {
+        Ok(self.shared.stats.snapshot())
+    }
+
     fn write_speaker_opus(
         &self,
         speaker_id: u64,
         seq: u16,
         opus_packet: Vec<u8>,
     ) -> Result<(), Error> {
-        let auto_leveling = self.shared.auto_leveling.load(Ordering::Relaxed);
-        let target_lufs = f64::from(self.shared.target_lufs_x10.load(Ordering::Relaxed)) / 10.0;
-
         let mut mixer = self
             .shared
             .mixer
             .lock()
             .map_err(|_| AudioError::LockPoisoned)?;
         mixer
-            .push_opus(speaker_id, seq, &opus_packet, auto_leveling, target_lufs)
+            .push_opus(
+                speaker_id,
+                seq,
+                &opus_packet,
+                Instant::now(),
+                &self.shared.stats,
+            )
+            .map(|_| ())
             .map_err(Into::into)
     }
 
@@ -669,6 +682,7 @@ where
     let mut mix_scratch = vec![0.0f32; FRAME_SAMPLES];
     let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut out_queue: VecDeque<f32> = VecDeque::with_capacity(FRAME_SAMPLES * 4);
+    let err_shared = Arc::clone(&shared);
 
     device
         .build_output_stream(
@@ -676,6 +690,8 @@ where
             move |data: &mut [T], _| {
                 let needed_frames = data.len() / channels;
                 let muted = shared.output_muted.load(Ordering::Relaxed);
+                let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
+                let target_lufs = f64::from(shared.target_lufs_x10.load(Ordering::Relaxed)) / 10.0;
 
                 while out_queue.len() < needed_frames {
                     let pull = if out_rate == TARGET_SAMPLE_RATE {
@@ -685,8 +701,9 @@ where
                     };
                     let slice = &mut mix_scratch[..pull];
                     if let Ok(mut mixer) = shared.mixer.try_lock() {
-                        mixer.mix_into(slice, muted);
+                        mixer.mix_into(slice, muted, auto_leveling, target_lufs, &shared.stats);
                     } else {
+                        shared.stats.inc_mixer_lock_miss();
                         slice.fill(0.0);
                     }
 
@@ -704,7 +721,9 @@ where
                     frame.fill(converted);
                 }
             },
-            |_err| {},
+            move |_err| {
+                err_shared.stats.inc_playback_xrun();
+            },
             None,
         )
         .map_err(|err| AudioError::Backend(format!("build playback stream: {err}")))
@@ -753,6 +772,7 @@ where
     let mut resampler = MonoResampler::new(in_rate, TARGET_SAMPLE_RATE)?;
     let mut mono_scratch = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut resampled = Vec::with_capacity(FRAME_SAMPLES * 4);
+    let err_shared = Arc::clone(&shared);
 
     device
         .build_input_stream(
@@ -775,9 +795,14 @@ where
                 resampled.clear();
                 resampler.process(&mono_scratch, &mut resampled);
                 // Lock-free, allocation-free write into the SPSC capture ring.
-                let _ = producer.push_slice(&resampled);
+                let pushed = producer.push_slice(&resampled);
+                if pushed < resampled.len() {
+                    shared.stats.inc_capture_xrun();
+                }
             },
-            |_err| {},
+            move |_err| {
+                err_shared.stats.inc_capture_xrun();
+            },
             None,
         )
         .map_err(|err| AudioError::Backend(format!("build capture stream: {err}")))
@@ -792,6 +817,7 @@ mod latency_tests {
     use crate::leveler::SpeakerLeveler;
     use crate::mixer::{FRAME_SAMPLES, SpeakerMixer, TARGET_SAMPLE_RATE};
     use crate::resampler::MonoResampler;
+    use crate::stats::AtomicStats;
 
     fn make_speech_frame(idx: usize, amp: f32) -> Vec<f32> {
         let base = idx * FRAME_SAMPLES;
@@ -849,7 +875,7 @@ mod latency_tests {
                 .unwrap_or_else(|e| panic!("{e}"));
             let t2 = Instant::now();
             let decoded = dec
-                .decode_packet(i as u16, &pkt[..n])
+                .decode_packet(&pkt[..n])
                 .unwrap_or_else(|e| panic!("{e}"));
             let t3 = Instant::now();
             lvl.process_in_place(decoded, -18.0);
@@ -864,6 +890,7 @@ mod latency_tests {
         }
 
         let mut mixer_lvl = SpeakerMixer::new();
+        let bench_stats = AtomicStats::new();
         let mut mix_lvl_times = Vec::with_capacity(ITERS);
         let mut out = vec![0.0f32; FRAME_SAMPLES];
         for i in 0..(WARMUP + ITERS) {
@@ -876,7 +903,7 @@ mod latency_tests {
             mixer_lvl.push_pcm(2, &mut f2, true, -18.0);
             mixer_lvl.push_pcm(3, &mut f3, true, -18.0);
             mixer_lvl.push_pcm(4, &mut f4, true, -18.0);
-            mixer_lvl.mix_into(&mut out, false);
+            mixer_lvl.mix_into(&mut out, false, true, -18.0, &bench_stats);
             if i >= WARMUP {
                 mix_lvl_times.push(t0.elapsed().as_secs_f64() * 1e6);
             }
