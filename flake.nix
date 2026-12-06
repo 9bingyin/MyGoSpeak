@@ -28,14 +28,15 @@
         let
           linuxRuntimeLibs = with pkgs; [
             cairo
+            fontconfig
             gdk-pixbuf
             glib
             gtk3
+            harfbuzz
             libayatana-appindicator
             libepoxy
             libpulseaudio
-            libsoup_3
-            webkitgtk_4_1
+            pango
           ];
         in
         {
@@ -50,6 +51,8 @@
           };
 
           devShells.default = pkgs.mkShellNoCC {
+            CGO_ENABLED = "0";
+
             packages = with pkgs; [
               bun
               delve

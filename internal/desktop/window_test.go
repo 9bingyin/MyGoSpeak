@@ -1,0 +1,347 @@
+package desktop
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	ts "github.com/honeybbq/teamspeak-go"
+
+	"teamspeak-client/internal/storage"
+	"teamspeak-client/internal/teamspeak"
+)
+
+type sentRecord struct {
+	target ts.TextMessageTarget
+	peerID ts.ClientID
+	body   string
+}
+
+type fakeService struct {
+	mu           sync.Mutex
+	snapshot     teamspeak.ServerSnapshot
+	listeners    map[uint64]func(teamspeak.ServerSnapshot)
+	nextListener uint64
+
+	connectCalls []teamspeak.ConnectParams
+	sentMessages []sentRecord
+	micChanges   []bool
+	spkChanges   []bool
+	moveCalls    []ts.ChannelID
+
+	connectedCh chan struct{}
+	sentCh      chan struct{}
+	micCh       chan struct{}
+	spkCh       chan struct{}
+}
+
+func newFakeService(initial teamspeak.ServerSnapshot) *fakeService {
+	return &fakeService{
+		snapshot:    initial,
+		listeners:   make(map[uint64]func(teamspeak.ServerSnapshot)),
+		connectedCh: make(chan struct{}, 4),
+		sentCh:      make(chan struct{}, 4),
+		micCh:       make(chan struct{}, 4),
+		spkCh:       make(chan struct{}, 4),
+	}
+}
+
+func (f *fakeService) Snapshot() teamspeak.ServerSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshot
+}
+
+func (f *fakeService) OnChange(fn func(teamspeak.ServerSnapshot)) func() {
+	f.mu.Lock()
+	f.nextListener++
+	id := f.nextListener
+	f.listeners[id] = fn
+	f.mu.Unlock()
+
+	return func() {
+		f.mu.Lock()
+		delete(f.listeners, id)
+		f.mu.Unlock()
+	}
+}
+
+func (f *fakeService) publish(snap teamspeak.ServerSnapshot) {
+	f.mu.Lock()
+	f.snapshot = snap
+	fns := make([]func(teamspeak.ServerSnapshot), 0, len(f.listeners))
+	for _, fn := range f.listeners {
+		fns = append(fns, fn)
+	}
+	f.mu.Unlock()
+
+	for _, fn := range fns {
+		fn(snap)
+	}
+}
+
+func (f *fakeService) Connect(_ context.Context, params teamspeak.ConnectParams) error {
+	f.mu.Lock()
+	f.connectCalls = append(f.connectCalls, params)
+	snap := f.snapshot
+	snap.BookmarkID = params.BookmarkID
+	snap.Address = params.Address
+	snap.Nickname = params.Nickname
+	snap.Status = ts.StatusConnected
+	f.mu.Unlock()
+
+	f.publish(snap)
+	select {
+	case f.connectedCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *fakeService) Disconnect(_ context.Context) error {
+	f.mu.Lock()
+	snap := f.snapshot
+	snap.Status = ts.StatusDisconnected
+	f.mu.Unlock()
+	f.publish(snap)
+	return nil
+}
+
+func (f *fakeService) MoveToChannel(_ context.Context, channelID ts.ChannelID, _ string) error {
+	f.mu.Lock()
+	f.moveCalls = append(f.moveCalls, channelID)
+	snap := f.snapshot
+	snap.SelfChannelID = channelID
+	f.mu.Unlock()
+	f.publish(snap)
+	return nil
+}
+
+func (f *fakeService) SendMessage(_ context.Context, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
+	f.mu.Lock()
+	f.sentMessages = append(f.sentMessages, sentRecord{target: target, peerID: peerID, body: message})
+	snap := f.snapshot
+	snap.Messages = append(snap.Messages, teamspeak.ChatMessage{
+		ID:         uint64(len(snap.Messages) + 1),
+		Target:     target,
+		PeerID:     peerID,
+		SenderName: snap.Nickname,
+		Body:       message,
+		SentAt:     time.Now(),
+	})
+	f.mu.Unlock()
+
+	f.publish(snap)
+	select {
+	case f.sentCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *fakeService) SetMicrophoneMuted(_ context.Context, muted bool) error {
+	f.mu.Lock()
+	f.micChanges = append(f.micChanges, muted)
+	snap := f.snapshot
+	snap.MicrophoneMuted = muted
+	f.mu.Unlock()
+
+	f.publish(snap)
+	select {
+	case f.micCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *fakeService) SetSpeakerMuted(_ context.Context, muted bool) error {
+	f.mu.Lock()
+	f.spkChanges = append(f.spkChanges, muted)
+	snap := f.snapshot
+	snap.SpeakerMuted = muted
+	f.mu.Unlock()
+
+	f.publish(snap)
+	select {
+	case f.spkCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *fakeService) ChannelDetails(_ context.Context, channelID ts.ChannelID) (ts.Channel, error) {
+	desc := "测试频道描述"
+	return ts.Channel{ID: channelID, Name: "Lobby", Description: &desc}, nil
+}
+
+func newTestHarness(svc teamspeak.Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
+	var mu sync.Mutex
+	var queued []func()
+
+	win := NewWindow(svc, bookmarks, func(fn func()) {
+		mu.Lock()
+		queued = append(queued, fn)
+		mu.Unlock()
+	})
+
+	drain := func() {
+		mu.Lock()
+		pending := queued
+		queued = nil
+		mu.Unlock()
+		for _, fn := range pending {
+			fn()
+		}
+	}
+
+	tester := ui.NewTester(func(c *ui.Context) {
+		drain()
+		win.View(c)
+	}, 1120, 720)
+
+	return win, tester, tester.Frame
+}
+
+func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
+	bookmarks := storage.NewBookmarkStore(t.TempDir())
+
+	win, tester, flush := newTestHarness(svc, bookmarks)
+	defer win.Close()
+
+	if _, ok := tester.Find("连接服务器"); !ok {
+		t.Fatalf("expected empty state connect button")
+	}
+
+	if err := tester.Click("连接服务器"); err != nil {
+		t.Fatalf("click connect button: %v", err)
+	}
+	if !win.connectForm.open {
+		t.Fatalf("expected connect modal to open")
+	}
+
+	win.connectForm.address = "127.0.0.1:9987"
+	win.connectForm.nickname = "Alice"
+	win.connectForm.name = "My Server"
+	flush()
+
+	if err := tester.Click("连接"); err != nil {
+		t.Fatalf("click submit connect: %v", err)
+	}
+
+	select {
+	case <-svc.connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Connect call")
+	}
+	flush()
+
+	svc.mu.Lock()
+	calls := len(svc.connectCalls)
+	svc.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected 1 Connect call, got %d", calls)
+	}
+
+	saved, err := bookmarks.Load()
+	if err != nil {
+		t.Fatalf("load saved bookmarks: %v", err)
+	}
+	if len(saved) != 1 || saved[0].Name != "My Server" {
+		t.Fatalf("expected bookmark saved, got %+v", saved)
+	}
+}
+
+func TestWindowChatAndVoiceControls(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		Address:  "127.0.0.1:9987",
+		Nickname: "Alice",
+		Status:   ts.StatusConnected,
+		Messages: []teamspeak.ChatMessage{
+			{
+				ID:         1,
+				Target:     ts.TextMessageTargetChannel,
+				SenderName: "Bob",
+				Body:       "欢迎加入频道",
+				SentAt:     time.Now(),
+			},
+		},
+	})
+
+	win, tester, flush := newTestHarness(svc, nil)
+	defer win.Close()
+
+	if _, ok := tester.Find("欢迎加入频道"); !ok {
+		t.Fatalf("expected existing channel message to render")
+	}
+
+	// Send a message into the current channel.
+	win.composerText = "你好 TeamSpeak"
+	flush()
+	if err := tester.Click("发送"); err != nil {
+		t.Fatalf("click send: %v", err)
+	}
+
+	select {
+	case <-svc.sentCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SendMessage")
+	}
+	flush()
+
+	svc.mu.Lock()
+	if len(svc.sentMessages) != 1 || svc.sentMessages[0].body != "你好 TeamSpeak" || svc.sentMessages[0].target != ts.TextMessageTargetChannel {
+		t.Fatalf("unexpected sent messages: %+v", svc.sentMessages)
+	}
+	svc.mu.Unlock()
+
+	if _, ok := tester.Find("你好 TeamSpeak"); !ok {
+		t.Fatalf("expected sent message to appear in chat list")
+	}
+
+	// Toggle microphone mute and speaker deafen controls.
+	if err := tester.Click("闭麦"); err != nil {
+		t.Fatalf("click mic toggle: %v", err)
+	}
+	select {
+	case <-svc.micCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SetMicrophoneMuted")
+	}
+	flush()
+
+	if err := tester.Click("静音"); err != nil {
+		t.Fatalf("click speaker toggle: %v", err)
+	}
+	select {
+	case <-svc.spkCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SetSpeakerMuted")
+	}
+	flush()
+
+	svc.mu.Lock()
+	if len(svc.micChanges) != 1 || !svc.micChanges[0] {
+		t.Fatalf("expected mic muted=true, got %+v", svc.micChanges)
+	}
+	if len(svc.spkChanges) != 1 || !svc.spkChanges[0] {
+		t.Fatalf("expected speaker muted=true, got %+v", svc.spkChanges)
+	}
+	svc.mu.Unlock()
+
+	// Open the on-demand detail modal via the info button.
+	if err := tester.Click("查看详情"); err != nil {
+		t.Fatalf("click detail button: %v", err)
+	}
+	if _, ok := tester.Find("服务器详情"); !ok {
+		t.Fatalf("expected server detail modal to open")
+	}
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("close detail modal: %v", err)
+	}
+	if win.detailDialog.open {
+		t.Fatalf("expected detail modal closed")
+	}
+}

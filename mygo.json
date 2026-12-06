@@ -1,0 +1,11 @@
+{
+  "name": "TeamSpeak Client",
+  "slug": "teamspeak-client",
+  "identifier": "local.teamspeakclient",
+  "version": "0.1.0",
+  "main": "./cmd/teamspeak-client",
+  "out": "build",
+  "linux": {
+    "webview": false
+  }
+}
