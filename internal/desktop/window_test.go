@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ type fakeService struct {
 	micChanges   []bool
 	spkChanges   []bool
 	moveCalls    []ts.ChannelID
+	sendErr      error
 
 	connectedCh chan struct{}
 	sentCh      chan struct{}
@@ -87,9 +89,11 @@ func (f *fakeService) Connect(_ context.Context, params teamspeak.ConnectParams)
 	f.mu.Lock()
 	f.connectCalls = append(f.connectCalls, params)
 	snap := f.snapshot
+	snap.SessionGen++
 	snap.BookmarkID = params.BookmarkID
 	snap.Address = params.Address
 	snap.Nickname = params.Nickname
+	snap.HasLastConnect = true
 	snap.Status = ts.StatusConnected
 	f.mu.Unlock()
 
@@ -101,6 +105,16 @@ func (f *fakeService) Connect(_ context.Context, params teamspeak.ConnectParams)
 	return nil
 }
 
+func (f *fakeService) Reconnect(ctx context.Context) error {
+	f.mu.Lock()
+	var last teamspeak.ConnectParams
+	if len(f.connectCalls) > 0 {
+		last = f.connectCalls[len(f.connectCalls)-1]
+	}
+	f.mu.Unlock()
+	return f.Connect(ctx, last)
+}
+
 func (f *fakeService) Disconnect(_ context.Context) error {
 	f.mu.Lock()
 	snap := f.snapshot
@@ -110,7 +124,7 @@ func (f *fakeService) Disconnect(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeService) MoveToChannel(_ context.Context, channelID ts.ChannelID, _ string) error {
+func (f *fakeService) MoveToChannel(_ context.Context, _ uint64, channelID ts.ChannelID, _ string) error {
 	f.mu.Lock()
 	f.moveCalls = append(f.moveCalls, channelID)
 	snap := f.snapshot
@@ -120,13 +134,19 @@ func (f *fakeService) MoveToChannel(_ context.Context, channelID ts.ChannelID, _
 	return nil
 }
 
-func (f *fakeService) SendMessage(_ context.Context, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
+func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
 	f.mu.Lock()
+	if f.sendErr != nil {
+		err := f.sendErr
+		f.mu.Unlock()
+		return err
+	}
 	f.sentMessages = append(f.sentMessages, sentRecord{target: target, peerID: peerID, body: message})
 	snap := f.snapshot
 	snap.Messages = append(snap.Messages, teamspeak.ChatMessage{
 		ID:         uint64(len(snap.Messages) + 1),
 		Target:     target,
+		ChannelID:  snap.SelfChannelID,
 		PeerID:     peerID,
 		SenderName: snap.Nickname,
 		Body:       message,
@@ -172,12 +192,12 @@ func (f *fakeService) SetSpeakerMuted(_ context.Context, muted bool) error {
 	return nil
 }
 
-func (f *fakeService) ChannelDetails(_ context.Context, channelID ts.ChannelID) (ts.Channel, error) {
+func (f *fakeService) ChannelDetails(_ context.Context, _ uint64, channelID ts.ChannelID) (ts.Channel, error) {
 	desc := "测试频道描述"
 	return ts.Channel{ID: channelID, Name: "Lobby", Description: &desc}, nil
 }
 
-func newTestHarness(svc teamspeak.Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
+func newTestHarness(svc Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
 	var mu sync.Mutex
 	var queued []func()
 
@@ -351,14 +371,28 @@ type fakeAudioSettingsService struct {
 	mu        sync.Mutex
 	settings  storage.AudioSettings
 	stats     audioengine.Stats
+	inputs    []audioengine.Device
+	outputs   []audioengine.Device
+	applyErr  error
+	loadedCh  chan struct{}
 	appliedCh chan storage.AudioSettings
 }
 
 func (f *fakeAudioSettingsService) InputDevices() ([]audioengine.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.inputs) > 0 {
+		return f.inputs, nil
+	}
 	return []audioengine.Device{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}, nil
 }
 
 func (f *fakeAudioSettingsService) OutputDevices() ([]audioengine.Device, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.outputs) > 0 {
+		return f.outputs, nil
+	}
 	return []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}}, nil
 }
 
@@ -370,6 +404,11 @@ func (f *fakeAudioSettingsService) Settings() storage.AudioSettings {
 
 func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error {
 	f.mu.Lock()
+	if f.applyErr != nil {
+		err := f.applyErr
+		f.mu.Unlock()
+		return err
+	}
 	f.settings = s
 	f.mu.Unlock()
 	select {
@@ -381,8 +420,16 @@ func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error 
 
 func (f *fakeAudioSettingsService) Stats() (audioengine.Stats, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.stats, nil
+	st := f.stats
+	ch := f.loadedCh
+	f.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return st, nil
 }
 
 func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
@@ -394,6 +441,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 			PacketsReceived: 120,
 			FramesFEC:       2,
 		},
+		loadedCh:  make(chan struct{}, 4),
 		appliedCh: make(chan storage.AudioSettings, 4),
 	}
 	audioStore := storage.NewAudioSettingsStore(t.TempDir())
@@ -409,6 +457,23 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if !win.audioModal.open {
 		t.Fatalf("expected audio settings modal to open")
 	}
+
+	// Wait for async device & stats load to settle.
+	select {
+	case <-audioSvc.loadedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for async audio settings load")
+	}
+	// Give the goroutine a moment to queue the dispatch closure, then flush UI frames.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if win.audioModal.hasStats {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	if _, ok := tester.Find("自动平衡成员音量"); !ok {
 		t.Fatalf("expected auto leveling toggle label")
 	}
@@ -431,6 +496,15 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatalf("timed out waiting for ApplySettings")
 	}
 
+	// Wait for store.Save to finish after ApplySettings succeeded.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		saved, err := audioStore.Load()
+		if err == nil && !saved.NoiseSuppression {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	saved, err := audioStore.Load()
 	if err != nil {
 		t.Fatalf("load persisted audio settings: %v", err)
@@ -444,5 +518,69 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 	if win.audioModal.open {
 		t.Fatalf("expected audio settings modal closed")
+	}
+}
+
+func TestBuildDeviceOptionsDisambiguatesNamesAndPreservesOfflineSelection(t *testing.T) {
+	devices := []audioengine.Device{
+		{ID: "usb-a", Name: "USB Audio"},
+		{ID: "usb-b", Name: "USB Audio"},
+	}
+
+	opts, labels, selected := buildDeviceOptions(devices, "usb-b")
+	if len(labels) != 3 {
+		t.Fatalf("expected 3 options, got %v", labels)
+	}
+	if labels[1] == labels[2] {
+		t.Fatalf("expected duplicate device names to be disambiguated, got %v", labels)
+	}
+	if gotID := resolveDeviceID(opts, selected); gotID != "usb-b" {
+		t.Fatalf("expected selected ID usb-b, got %q", gotID)
+	}
+
+	// Saved offline device must remain bound to its original ID instead of resetting to "".
+	optsOffline, _, selectedOffline := buildDeviceOptions(devices, "missing-mic")
+	if gotID := resolveDeviceID(optsOffline, selectedOffline); gotID != "missing-mic" {
+		t.Fatalf("expected offline device ID preserved, got %q", gotID)
+	}
+}
+
+func TestWindowSessionSwitchResetsPrivatePeerAndSendFailurePreservesDraft(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		SessionGen: 1,
+		Status:     ts.StatusConnected,
+		Nickname:   "Alice",
+	})
+	svc.sendErr = errors.New("network down")
+
+	win, _, flush := newTestHarness(svc, nil)
+	defer win.Close()
+
+	win.openPrivateChat(ts.ClientEntry{ID: 99, Nickname: "Bob"})
+	win.composerText = "unsent draft"
+	win.sendCurrentMessage()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if win.composerText == "unsent draft" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if win.composerText != "unsent draft" {
+		t.Fatalf("expected failed send to restore draft, got %q", win.composerText)
+	}
+
+	// Switching to a new session generation must clear private peer state.
+	svc.publish(teamspeak.ServerSnapshot{
+		SessionGen: 2,
+		Status:     ts.StatusConnected,
+		Nickname:   "Alice",
+	})
+	flush()
+
+	if win.privatePeerID != 0 || win.chatTab == 2 {
+		t.Fatalf("expected session switch to reset private peer, got peer=%d tab=%d", win.privatePeerID, win.chatTab)
 	}
 }

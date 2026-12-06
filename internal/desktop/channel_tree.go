@@ -3,8 +3,6 @@ package desktop
 import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
-
-	"teamspeak-client/internal/teamspeak"
 )
 
 func (w *Window) renderChannelColumn(c *ui.Context, p palette) {
@@ -47,7 +45,7 @@ func (w *Window) renderServerHeader(c *ui.Context, p palette, t *ui.Theme) {
 
 			ui.PopoverMenuButton(c, "⋯", func(m *ui.Menu) {
 				connected := w.snapshot.Status == ts.StatusConnected
-				hasTarget := w.snapshot.Address != ""
+				hasTarget := w.snapshot.HasLastConnect || w.currentBookmark() != nil
 
 				if m.Item("连接服务器…").Chosen() {
 					w.openConnectDialog(nil)
@@ -56,7 +54,7 @@ func (w *Window) renderServerHeader(c *ui.Context, p palette, t *ui.Theme) {
 					if bm := w.currentBookmark(); bm != nil {
 						w.connectBookmark(*bm)
 					} else {
-						w.connectWithParams(w.reconnectParams())
+						w.reconnect()
 					}
 				}
 				if (connected || w.snapshot.Status == ts.StatusConnecting || w.snapshot.Reconnecting) && m.Item("断开连接").Chosen() {
@@ -330,12 +328,4 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 		out = append(out, treeNodeKey{kind: treeNodeChannel, channelID: sub.ID})
 	}
 	return out
-}
-
-func (w *Window) reconnectParams() teamspeak.ConnectParams {
-	return teamspeak.ConnectParams{
-		BookmarkID: w.snapshot.BookmarkID,
-		Address:    w.snapshot.Address,
-		Nickname:   w.snapshot.SelfNickname(),
-	}
 }

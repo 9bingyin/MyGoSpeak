@@ -2,13 +2,17 @@ package storage
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/honeybbq/teamspeak-go/identity"
 )
 
 func TestBookmarkStoreRoundTrip(t *testing.T) {
-	store := NewBookmarkStore(t.TempDir())
+	dir := t.TempDir()
+	store := NewBookmarkStore(dir)
 
 	empty, err := store.Load()
 	if err != nil {
@@ -38,23 +42,57 @@ func TestBookmarkStoreRoundTrip(t *testing.T) {
 	if len(got) != 1 || got[0] != want[0] {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
+
+	// Ensure no temporary files remain in dir after atomic save.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "bookmarks.json" {
+		t.Fatalf("unexpected files after Save: %+v", entries)
+	}
 }
 
-func TestIdentityStorePersistsSameIdentity(t *testing.T) {
-	store := NewIdentityStore(t.TempDir())
+func TestIdentityStoreConcurrentLoadOrCreateReturnsSameIdentity(t *testing.T) {
+	dir := t.TempDir()
+	store := NewIdentityStore(dir)
 	ctx := context.Background()
 
-	first, err := store.LoadOrCreate(ctx)
-	if err != nil {
-		t.Fatalf("first LoadOrCreate: %v", err)
+	const workers = 4
+	uids := make([]string, workers)
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			id, err := store.LoadOrCreate(ctx)
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			uids[idx] = string(id.UID(identity.UIDSHA1))
+		}(i)
 	}
-	second, err := store.LoadOrCreate(ctx)
-	if err != nil {
-		t.Fatalf("second LoadOrCreate: %v", err)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d LoadOrCreate: %v", i, err)
+		}
+	}
+	for i := 1; i < workers; i++ {
+		if uids[i] != uids[0] {
+			t.Fatalf("expected identical UID across concurrent creators, got %q vs %q", uids[0], uids[i])
+		}
 	}
 
-	if first.UID(identity.UIDSHA1) != second.UID(identity.UIDSHA1) {
-		t.Fatalf("expected stable UID, got %s vs %s", first.UID(identity.UIDSHA1), second.UID(identity.UIDSHA1))
+	matches, err := filepath.Glob(filepath.Join(dir, ".tmp-*"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("expected temp files cleaned up, found %v", matches)
 	}
 }
 
@@ -65,7 +103,7 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load defaults: %v", err)
 	}
-	if !got.NoiseSuppression || !got.AutoLeveling || got.TargetLUFS != DefaultTargetLUFS {
+	if !got.NoiseSuppression || !got.AutoLeveling {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
@@ -74,7 +112,6 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 		OutputDeviceID:   "spk-1",
 		NoiseSuppression: false,
 		AutoLeveling:     true,
-		TargetLUFS:       -16.0,
 	}
 	if err := store.Save(want); err != nil {
 		t.Fatalf("Save: %v", err)

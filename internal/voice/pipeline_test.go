@@ -2,6 +2,7 @@ package voice
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -14,61 +15,73 @@ import (
 	"teamspeak-client/internal/storage"
 )
 
+type recordedOpusWrite struct {
+	speakerKey uint64
+	seq        uint16
+	arrivalUs  int64
+	data       []byte
+}
+
 type fakeAudioEngine struct {
 	mu               sync.Mutex
-	opusCh           chan []byte
-	writtenOpus      map[uint64][][]byte
-	inputMuted       bool
-	outputMuted      bool
+	captureQueue     chan []byte
+	opusWrites       []recordedOpusWrite
+	opusWriteCh      chan recordedOpusWrite
+	resetCount       int
+	resetCh          chan struct{}
 	noiseSuppression bool
 	autoLeveling     bool
-	targetLUFS       float64
-	captureOpen      bool
-	playbackOpen     bool
+	inputMuted       bool
+	outputMuted      bool
+	inputDeviceID    string
+	outputDeviceID   string
+	startCaptureErr  error
+	closed           bool
 }
 
 func newFakeAudioEngine() *fakeAudioEngine {
 	return &fakeAudioEngine{
-		opusCh:      make(chan []byte, 32),
-		writtenOpus: make(map[uint64][][]byte),
+		captureQueue: make(chan []byte, 16),
+		opusWriteCh:  make(chan recordedOpusWrite, 16),
+		resetCh:      make(chan struct{}, 8),
 	}
+}
+
+func (f *fakeAudioEngine) Close() error {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeAudioEngine) InputDevices() ([]audioengine.Device, error)  { return nil, nil }
 func (f *fakeAudioEngine) OutputDevices() ([]audioengine.Device, error) { return nil, nil }
-func (f *fakeAudioEngine) StartPlayback(string) error {
+func (f *fakeAudioEngine) StartPlayback(id string) error {
 	f.mu.Lock()
-	f.playbackOpen = true
+	f.outputDeviceID = id
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) StopPlayback() error {
+func (f *fakeAudioEngine) StopPlayback() error { return nil }
+func (f *fakeAudioEngine) StartCapture(id string) error {
 	f.mu.Lock()
-	f.playbackOpen = false
+	defer f.mu.Unlock()
+	if f.startCaptureErr != nil {
+		return f.startCaptureErr
+	}
+	f.inputDeviceID = id
+	return nil
+}
+func (f *fakeAudioEngine) StopCapture() error { return nil }
+func (f *fakeAudioEngine) SetOutputMuted(muted bool) error {
+	f.mu.Lock()
+	f.outputMuted = muted
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) StartCapture(string) error {
+func (f *fakeAudioEngine) SetInputMuted(muted bool) error {
 	f.mu.Lock()
-	f.captureOpen = true
-	f.mu.Unlock()
-	return nil
-}
-func (f *fakeAudioEngine) StopCapture() error {
-	f.mu.Lock()
-	f.captureOpen = false
-	f.mu.Unlock()
-	return nil
-}
-func (f *fakeAudioEngine) SetOutputMuted(m bool) error {
-	f.mu.Lock()
-	f.outputMuted = m
-	f.mu.Unlock()
-	return nil
-}
-func (f *fakeAudioEngine) SetInputMuted(m bool) error {
-	f.mu.Lock()
-	f.inputMuted = m
+	f.inputMuted = muted
 	f.mu.Unlock()
 	return nil
 }
@@ -78,69 +91,106 @@ func (f *fakeAudioEngine) SetNoiseSuppression(enabled bool) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) SetAutoLeveling(enabled bool, targetLUFS float64) error {
+func (f *fakeAudioEngine) SetAutoLeveling(enabled bool) error {
 	f.mu.Lock()
 	f.autoLeveling = enabled
-	f.targetLUFS = targetLUFS
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) WriteSpeakerOpus(id uint64, _ uint16, opusPacket []byte) error {
+func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, data []byte) error {
+	rec := recordedOpusWrite{
+		speakerKey: speakerKey,
+		seq:        seq,
+		arrivalUs:  arrivalUs,
+		data:       append([]byte(nil), data...),
+	}
 	f.mu.Lock()
-	cp := make([]byte, len(opusPacket))
-	copy(cp, opusPacket)
-	f.writtenOpus[id] = append(f.writtenOpus[id], cp)
+	f.opusWrites = append(f.opusWrites, rec)
 	f.mu.Unlock()
+	select {
+	case f.opusWriteCh <- rec:
+	default:
+	}
 	return nil
 }
 func (f *fakeAudioEngine) WriteSpeakerPCM(uint64, *native.Buffer, int) error { return nil }
-func (f *fakeAudioEngine) RemoveSpeaker(id uint64) error {
+func (f *fakeAudioEngine) RemoveSpeaker(uint64) error                        { return nil }
+func (f *fakeAudioEngine) ResetSpeakers() error {
 	f.mu.Lock()
-	delete(f.writtenOpus, id)
+	f.resetCount++
 	f.mu.Unlock()
+	select {
+	case f.resetCh <- struct{}{}:
+	default:
+	}
 	return nil
 }
+func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
+
 func (f *fakeAudioEngine) ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error) {
 	select {
 	case <-ctx.Done():
 		return 0, ctx.Err()
-	case pkt := <-f.opusCh:
+	case pkt := <-f.captureQueue:
 		copy(buf.Bytes(), pkt)
 		return len(pkt), nil
 	}
 }
+
 func (f *fakeAudioEngine) ReadCapturePCM(ctx context.Context, _ *native.Buffer) (int, error) {
 	<-ctx.Done()
 	return 0, ctx.Err()
 }
-func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) {
-	return audioengine.Stats{}, nil
+
+type fakeVoiceStream struct {
+	ch chan tsclient.VoicePacket
 }
+
+func (s *fakeVoiceStream) Read(ctx context.Context, p *tsclient.VoicePacket) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case pkt := <-s.ch:
+		*p = pkt
+		return nil
+	}
+}
+
+func (s *fakeVoiceStream) Close() error { return nil }
 
 type fakeTransport struct {
 	mu     sync.Mutex
+	selfID ts.ClientID
 	sent   [][]byte
 	sentCh chan []byte
-	selfID ts.ClientID
+	rxCh   chan tsclient.VoicePacket
 }
 
-func (f *fakeTransport) ClientID() ts.ClientID { return f.selfID }
-
-func (f *fakeTransport) NewVoiceReceiver(tsclient.VoiceReceiverOptions) (*tsclient.VoiceReceiver, error) {
-	return nil, context.Canceled
-}
-
-func (f *fakeTransport) SendVoice(data []byte, _ ts.Codec, _ tsclient.VoiceOptions) error {
-	var cp []byte
-	if data != nil {
-		cp = make([]byte, len(data))
-		copy(cp, data)
+func newFakeTransport(selfID ts.ClientID) *fakeTransport {
+	return &fakeTransport{
+		selfID: selfID,
+		sentCh: make(chan []byte, 16),
+		rxCh:   make(chan tsclient.VoicePacket, 16),
 	}
-	f.mu.Lock()
-	f.sent = append(f.sent, cp)
-	f.mu.Unlock()
+}
+
+func (t *fakeTransport) ClientID() ts.ClientID {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.selfID
+}
+
+func (t *fakeTransport) OpenVoiceReceiver(tsclient.VoiceReceiverOptions) (VoiceStream, error) {
+	return &fakeVoiceStream{ch: t.rxCh}, nil
+}
+
+func (t *fakeTransport) SendVoice(data []byte, _ ts.Codec, _ tsclient.VoiceOptions) error {
+	cp := append([]byte(nil), data...)
+	t.mu.Lock()
+	t.sent = append(t.sent, cp)
+	t.mu.Unlock()
 	select {
-	case f.sentCh <- cp:
+	case t.sentCh <- cp:
 	default:
 	}
 	return nil
@@ -148,56 +198,151 @@ func (f *fakeTransport) SendVoice(data []byte, _ ts.Codec, _ tsclient.VoiceOptio
 
 func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
 	eng := newFakeAudioEngine()
-	tr := &fakeTransport{selfID: 42, sentCh: make(chan []byte, 16)}
+	tr := newFakeTransport(42)
 
 	p := NewPipeline(eng)
 	p.Attach(tr)
 	defer p.Detach()
 
-	sampleOpus := []byte{0x78, 0x01, 0x02, 0x03, 0x04}
-	eng.opusCh <- sampleOpus
-
+	eng.captureQueue <- []byte{0xAA, 0xBB, 0xCC}
 	select {
-	case pkt := <-tr.sentCh:
-		if len(pkt) != len(sampleOpus) {
-			t.Fatalf("expected %d-byte Opus packet, got %d", len(sampleOpus), len(pkt))
+	case got := <-tr.sentCh:
+		if len(got) != 3 || got[0] != 0xAA {
+			t.Fatalf("expected voiced opus frame [AA BB CC], got %x", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for forwarded voice packet")
+		t.Fatalf("timed out waiting for voiced opus packet")
 	}
 
-	// Empty packet from Rust signals end-of-speech and triggers TeamSpeak's empty frame.
-	eng.opusCh <- nil
-
+	eng.captureQueue <- nil
 	select {
-	case endPkt := <-tr.sentCh:
-		if len(endPkt) != 0 {
-			t.Fatalf("expected empty end-of-speech packet, got %d bytes", len(endPkt))
+	case got := <-tr.sentCh:
+		if len(got) != 0 {
+			t.Fatalf("expected empty end-of-speech marker, got %x", got)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for end-of-speech packet")
+		t.Fatalf("timed out waiting for end-of-speech marker")
 	}
 }
 
-func TestPipelineApplySettingsUpdatesEngineDSP(t *testing.T) {
+func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 	eng := newFakeAudioEngine()
-	p := NewPipeline(eng)
+	tr := newFakeTransport(42)
 
-	next := storage.AudioSettings{
-		NoiseSuppression: false,
-		AutoLeveling:     true,
-		TargetLUFS:       -16.0,
+	p := NewPipeline(eng)
+	p.Attach(tr)
+	defer p.Detach()
+
+	p.SetMicrophoneMuted(true)
+	eng.captureQueue <- []byte{0x01, 0x02, 0x03}
+
+	select {
+	case got := <-tr.sentCh:
+		t.Fatalf("expected muted capture frame to be suppressed, got %x", got)
+	case <-time.After(150 * time.Millisecond):
 	}
-	if err := p.ApplySettings(next); err != nil {
-		t.Fatalf("ApplySettings: %v", err)
+}
+
+func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
+	eng := newFakeAudioEngine()
+	tr := newFakeTransport(42)
+
+	p := NewPipeline(eng)
+	p.Attach(tr)
+	defer p.Detach()
+
+	t0 := time.Now()
+	tr.rxCh <- tsclient.VoicePacket{
+		Session:    1,
+		ClientID:   7,
+		Seq:        10,
+		Codec:      ts.CodecOpusVoice,
+		Whisper:    false,
+		ReceivedAt: t0,
+		Data:       []byte{0x78, 0x01},
 	}
+	tr.rxCh <- tsclient.VoicePacket{
+		Session:    1,
+		ClientID:   7,
+		Seq:        1,
+		Codec:      ts.CodecOpusVoice,
+		Whisper:    true,
+		ReceivedAt: t0.Add(20 * time.Millisecond),
+		Data:       []byte{0x78, 0x02},
+	}
+
+	var first, second recordedOpusWrite
+	select {
+	case first = <-eng.opusWriteCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for first opus write")
+	}
+	select {
+	case second = <-eng.opusWriteCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for second opus write")
+	}
+
+	if first.speakerKey == second.speakerKey {
+		t.Fatalf("expected distinct track keys for normal vs whisper speech, both got %d", first.speakerKey)
+	}
+	if delta := second.arrivalUs - first.arrivalUs; delta < 15_000 || delta > 25_000 {
+		t.Fatalf("expected ~20000us arrival delta from ReceivedAt, got %dus", delta)
+	}
+
+	// Session change (e.g. reconnect) must reset speakers in Rust.
+	tr.rxCh <- tsclient.VoicePacket{
+		Session:    2,
+		ClientID:   7,
+		Seq:        0,
+		Codec:      ts.CodecOpusVoice,
+		ReceivedAt: t0.Add(40 * time.Millisecond),
+		Data:       []byte{0x78, 0x03},
+	}
+	select {
+	case <-eng.resetCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected ResetSpeakers on VoicePacket.Session change")
+	}
+}
+
+func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testing.T) {
+	eng := newFakeAudioEngine()
+	tr := newFakeTransport(42)
+
+	p := NewPipeline(eng)
+	p.Attach(tr)
+	defer p.Detach()
 
 	eng.mu.Lock()
-	defer eng.mu.Unlock()
-	if eng.noiseSuppression {
-		t.Fatalf("expected noiseSuppression=false")
+	eng.startCaptureErr = errors.New("device busy")
+	eng.mu.Unlock()
+
+	want := storage.AudioSettings{
+		InputDeviceID:    "usb-mic",
+		OutputDeviceID:   "headset",
+		NoiseSuppression: false,
+		AutoLeveling:     true,
 	}
-	if !eng.autoLeveling || eng.targetLUFS != -16.0 {
-		t.Fatalf("unexpected leveling state: enabled=%v target=%.1f", eng.autoLeveling, eng.targetLUFS)
+	if err := p.ApplySettings(want); err == nil {
+		t.Fatalf("expected ApplySettings to return startCaptureErr")
+	}
+	if got := p.Settings(); got.InputDeviceID == "usb-mic" {
+		t.Fatalf("expected failed ApplySettings not to commit InputDeviceID, got %+v", got)
+	}
+
+	// Retry after error clears must actually attempt StartCapture("usb-mic").
+	eng.mu.Lock()
+	eng.startCaptureErr = nil
+	eng.mu.Unlock()
+
+	if err := p.ApplySettings(want); err != nil {
+		t.Fatalf("retry ApplySettings: %v", err)
+	}
+	eng.mu.Lock()
+	gotID := eng.inputDeviceID
+	eng.mu.Unlock()
+	if gotID != "usb-mic" {
+		t.Fatalf("expected StartCapture(\"usb-mic\") on retry, got %q", gotID)
 	}
 }

@@ -89,6 +89,7 @@ func BenchmarkWriteSpeakerPCMZeroCopy(b *testing.B) {
 	if err != nil {
 		b.Skipf("native audioengine unavailable: %v", err)
 	}
+	defer func() { _ = engine.Close() }()
 	shared := native.NewBuffer(audioengine.FrameBytes)
 	float32SliceToLEBytes(makeTestSpeechFrame(0, 0.25), shared.Bytes())
 
@@ -100,7 +101,7 @@ func BenchmarkWriteSpeakerPCMZeroCopy(b *testing.B) {
 		{name: "WithEbuR128", leveling: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			if err := engine.SetAutoLeveling(tc.leveling, audioengine.DefaultTargetLUFS); err != nil {
+			if err := engine.SetAutoLeveling(tc.leveling); err != nil {
 				b.Fatalf("SetAutoLeveling: %v", err)
 			}
 			b.ReportAllocs()
@@ -125,11 +126,12 @@ func TestSoftwarePipelineLatencyReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
+	defer func() { _ = engine.Close() }()
 
 	shared := native.NewBuffer(audioengine.FrameBytes)
 
 	runPass := func(label string, leveling bool, gcPressure bool) {
-		if err := engine.SetAutoLeveling(leveling, audioengine.DefaultTargetLUFS); err != nil {
+		if err := engine.SetAutoLeveling(leveling); err != nil {
 			t.Fatalf("SetAutoLeveling: %v", err)
 		}
 
@@ -145,6 +147,10 @@ func TestSoftwarePipelineLatencyReport(t *testing.T) {
 						runtime.GC()
 					}
 				}
+			}()
+			defer func() {
+				stopGC.Store(true)
+				<-gcDone
 			}()
 		}
 
@@ -162,11 +168,6 @@ func TestSoftwarePipelineLatencyReport(t *testing.T) {
 			if i >= warmup {
 				durs = append(durs, dt)
 			}
-		}
-
-		if gcPressure {
-			stopGC.Store(true)
-			<-gcDone
 		}
 
 		t.Log(formatLatencyStats(label, durs))
@@ -188,6 +189,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEngine: %v", err)
 	}
+	defer func() { _ = engine.Close() }()
 
 	inputs, err := engine.InputDevices()
 	if err != nil {
@@ -236,7 +238,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 
 	measurePCM := func(name string, denoise bool, leveling bool) {
 		_ = engine.SetNoiseSuppression(denoise)
-		_ = engine.SetAutoLeveling(leveling, audioengine.DefaultTargetLUFS)
+		_ = engine.SetAutoLeveling(leveling)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
 		capBuf := native.NewBuffer(audioengine.FrameBytes)
@@ -298,12 +300,15 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			}
 		}
 
+		if len(results) == 0 {
+			t.Fatalf("[%s] no loopback pulses detected across %d trials", name, trials)
+		}
 		t.Log(formatLatencyStats(name, results))
 	}
 
 	measureOpusLoopback := func(name string) {
 		_ = engine.SetNoiseSuppression(true)
-		_ = engine.SetAutoLeveling(true, audioengine.DefaultTargetLUFS)
+		_ = engine.SetAutoLeveling(true)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
 		opusBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
@@ -347,6 +352,9 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			if !detected {
 				t.Logf("  [%s] trial %d: opus voice frame not triggered", name, trial+1)
 			}
+		}
+		if len(results) == 0 {
+			t.Fatalf("[%s] no opus voice frames detected across %d trials", name, trials)
 		}
 		t.Log(formatLatencyStats(name, results))
 	}

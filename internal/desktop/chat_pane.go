@@ -129,9 +129,13 @@ func (w *Window) renderMessageList(c *ui.Context, t *ui.Theme) {
 
 func (w *Window) renderComposer(c *ui.Context, p palette, t *ui.Theme) {
 	connected := w.snapshot.Status == ts.StatusConnected
+	_, _, targetValid := w.activeChatTarget()
+	canSend := connected && targetValid
 	placeholder := fmt.Sprintf("给 %s 发消息…", w.chatHeading())
 	if !connected {
 		placeholder = "连接服务器后即可发送消息"
+	} else if !targetValid {
+		placeholder = "请先选择私聊成员"
 	}
 
 	ui.Row(c).
@@ -151,7 +155,7 @@ func (w *Window) renderComposer(c *ui.Context, p palette, t *ui.Theme) {
 					input := ui.TextInput(c, &w.composerText).
 						Bind(&w.composerHandle).
 						Placeholder(placeholder).
-						Disabled(!connected).
+						Disabled(!canSend).
 						Grow(1)
 					if input.Submitted() {
 						w.sendCurrentMessage()
@@ -161,7 +165,7 @@ func (w *Window) renderComposer(c *ui.Context, p palette, t *ui.Theme) {
 						Size(32, 32).
 						Padding(0).
 						Center().
-						Disabled(!connected || w.composerText == "").
+						Disabled(!canSend || w.composerText == "").
 						Label("发送").
 						Tooltip("发送 (Enter)").
 						Children(func() {
@@ -192,10 +196,16 @@ func (w *Window) chatHeading() string {
 }
 
 func (w *Window) filteredMessages() []teamspeak.ChatMessage {
-	target, peerID := w.activeChatTarget()
+	target, peerID, ok := w.activeChatTarget()
+	if !ok {
+		return nil
+	}
 	out := make([]teamspeak.ChatMessage, 0, len(w.snapshot.Messages))
 	for _, m := range w.snapshot.Messages {
 		if m.Target != target {
+			continue
+		}
+		if target == ts.TextMessageTargetChannel && m.ChannelID != 0 && m.ChannelID != w.snapshot.SelfChannelID {
 			continue
 		}
 		if target == ts.TextMessageTargetClient && m.PeerID != peerID {

@@ -1,18 +1,21 @@
-use opus2::{Application, Bitrate, Channels, Decoder, Encoder, packet};
+use opus2::{Application, Channels, Decoder, Encoder, packet};
 
+use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
-use crate::mixer::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 
+/// Maximum outgoing Opus frame payload allowed by TeamSpeak's voice protocol.
 pub const MAX_OPUS_FRAME_BYTES: usize = 484;
-const DEFAULT_BITRATE_BPS: i32 = 48_000;
-pub const MAX_DECODED_SAMPLES: usize = 5_760; // max 120ms Opus frame at 48kHz
+/// Opus specification maximum frame length at 48kHz (120ms).
+pub const MAX_DECODED_SAMPLES: usize = 5_760;
+const MIN_DECODED_SAMPLES: usize = 120; // Opus specification minimum frame length at 48kHz (2.5ms)
 
 /// Reads the decoded sample count of an Opus packet at 48kHz without decoding it.
-pub fn packet_sample_count(packet_bytes: &[u8]) -> usize {
-    packet::get_nb_samples(packet_bytes, TARGET_SAMPLE_RATE)
-        .ok()
-        .filter(|&n| n > 0 && n <= MAX_DECODED_SAMPLES)
-        .unwrap_or(FRAME_SAMPLES)
+pub fn packet_sample_count(packet_bytes: &[u8]) -> Result<usize, AudioError> {
+    let n = packet::get_nb_samples(packet_bytes, TARGET_SAMPLE_RATE)?;
+    if !(MIN_DECODED_SAMPLES..=MAX_DECODED_SAMPLES).contains(&n) {
+        return Err(AudioError::InvalidPacket);
+    }
+    Ok(n)
 }
 
 /// Wraps official libopus VoIP mono encoder tuned for TeamSpeak's 484-byte wire budget.
@@ -22,39 +25,27 @@ pub struct VoiceEncoder {
 
 impl VoiceEncoder {
     pub fn new() -> Result<Self, AudioError> {
-        let mut inner = Encoder::new(TARGET_SAMPLE_RATE, Channels::Mono, Application::Voip)
-            .map_err(|e| AudioError::Codec(format!("create opus encoder: {e}")))?;
-        inner
-            .set_bitrate(Bitrate::Bits(DEFAULT_BITRATE_BPS))
-            .map_err(|e| AudioError::Codec(format!("set opus bitrate: {e}")))?;
-        inner
-            .set_vbr_constraint(true)
-            .map_err(|e| AudioError::Codec(format!("set opus cvbr: {e}")))?;
-        inner
-            .set_inband_fec(true)
-            .map_err(|e| AudioError::Codec(format!("set opus inband fec: {e}")))?;
-        inner
-            .set_packet_loss_perc(5)
-            .map_err(|e| AudioError::Codec(format!("set opus packet loss perc: {e}")))?;
+        let mut inner = Encoder::new(TARGET_SAMPLE_RATE, Channels::Mono, Application::Voip)?;
+        // libopus only emits LBRR in-band FEC frames when both inband_fec is enabled
+        // and expected packet loss percentage is > 0.
+        inner.set_inband_fec(true)?;
+        inner.set_packet_loss_perc(5)?;
         Ok(Self { inner })
     }
 
-    /// Encodes one 20ms mono f32 frame into `out` (clamped to `MAX_OPUS_FRAME_BYTES`).
-    pub fn encode_frame(&mut self, pcm: &[f32], out: &mut [u8]) -> Result<usize, AudioError> {
-        if pcm.len() != FRAME_SAMPLES {
-            return Err(AudioError::InvalidBuffer(format!(
-                "expected {FRAME_SAMPLES} samples for opus encode, got {}",
-                pcm.len()
-            )));
-        }
+    /// Encodes one 20ms mono f32 frame into `out` (within TeamSpeak's 484-byte payload budget).
+    pub fn encode_frame(
+        &mut self,
+        pcm: &[f32; FRAME_SAMPLES],
+        out: &mut [u8],
+    ) -> Result<usize, AudioError> {
         let budget = out.len().min(MAX_OPUS_FRAME_BYTES);
-        self.inner
-            .encode_float(pcm, &mut out[..budget])
-            .map_err(|e| AudioError::Codec(format!("opus encode: {e}")))
+        Ok(self.inner.encode_float(pcm, &mut out[..budget])?)
     }
 
-    pub fn reset(&mut self) {
-        let _ = self.inner.reset_state();
+    pub fn reset(&mut self) -> Result<(), AudioError> {
+        self.inner.reset_state()?;
+        Ok(())
     }
 }
 
@@ -66,8 +57,7 @@ pub struct VoiceDecoder {
 
 impl VoiceDecoder {
     pub fn new() -> Result<Self, AudioError> {
-        let inner = Decoder::new(TARGET_SAMPLE_RATE, Channels::Mono)
-            .map_err(|e| AudioError::Codec(format!("create opus decoder: {e}")))?;
+        let inner = Decoder::new(TARGET_SAMPLE_RATE, Channels::Mono)?;
         Ok(Self {
             inner,
             scratch: vec![0.0; MAX_DECODED_SAMPLES],
@@ -75,11 +65,10 @@ impl VoiceDecoder {
     }
 
     /// Decodes a real Opus packet (mono or stereo downmixed to mono by libopus).
-    pub fn decode_packet(&mut self, packet: &[u8]) -> Result<&mut [f32], AudioError> {
+    pub fn decode_packet(&mut self, packet_bytes: &[u8]) -> Result<&mut [f32], AudioError> {
         let n = self
             .inner
-            .decode_float(packet, &mut self.scratch, false)
-            .map_err(|e| AudioError::Codec(format!("opus decode: {e}")))?;
+            .decode_float(packet_bytes, &mut self.scratch, false)?;
         Ok(&mut self.scratch[..n])
     }
 
@@ -90,26 +79,29 @@ impl VoiceDecoder {
         next_packet: &[u8],
         expected_samples: usize,
     ) -> Result<&mut [f32], AudioError> {
-        let target = expected_samples.clamp(120, MAX_DECODED_SAMPLES);
-        let n = self
-            .inner
-            .decode_float(next_packet, &mut self.scratch[..target], true)
-            .map_err(|e| AudioError::Codec(format!("opus fec decode: {e}")))?;
+        if !(MIN_DECODED_SAMPLES..=MAX_DECODED_SAMPLES).contains(&expected_samples) {
+            return Err(AudioError::InvalidPacket);
+        }
+        let n =
+            self.inner
+                .decode_float(next_packet, &mut self.scratch[..expected_samples], true)?;
         Ok(&mut self.scratch[..n])
     }
 
     /// Synthesizes one concealed frame of `expected_samples` via libopus PLC.
     pub fn decode_plc(&mut self, expected_samples: usize) -> Result<&mut [f32], AudioError> {
-        let target = expected_samples.clamp(120, MAX_DECODED_SAMPLES);
+        if !(MIN_DECODED_SAMPLES..=MAX_DECODED_SAMPLES).contains(&expected_samples) {
+            return Err(AudioError::InvalidPacket);
+        }
         let n = self
             .inner
-            .decode_float(&[], &mut self.scratch[..target], false)
-            .map_err(|e| AudioError::Codec(format!("opus plc decode: {e}")))?;
+            .decode_float(&[], &mut self.scratch[..expected_samples], false)?;
         Ok(&mut self.scratch[..n])
     }
 
-    pub fn reset(&mut self) {
-        let _ = self.inner.reset_state();
+    pub fn reset(&mut self) -> Result<(), AudioError> {
+        self.inner.reset_state()?;
+        Ok(())
     }
 }
 
@@ -122,19 +114,21 @@ mod tests {
         let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
         let mut dec = VoiceDecoder::new().unwrap_or_else(|e| panic!("{e}"));
 
-        let pcm: Vec<f32> = (0..FRAME_SAMPLES)
-            .map(|i| {
-                0.35 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / TARGET_SAMPLE_RATE as f32)
-                    .sin()
-            })
-            .collect();
+        let mut pcm = [0.0f32; FRAME_SAMPLES];
+        for (i, s) in pcm.iter_mut().enumerate() {
+            *s = 0.35
+                * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin();
+        }
 
         let mut pkt1 = [0u8; MAX_OPUS_FRAME_BYTES];
         let n1 = enc
             .encode_frame(&pcm, &mut pkt1)
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(n1 > 0 && n1 <= MAX_OPUS_FRAME_BYTES);
-        assert_eq!(packet_sample_count(&pkt1[..n1]), FRAME_SAMPLES);
+        assert_eq!(
+            packet_sample_count(&pkt1[..n1]).unwrap_or_else(|e| panic!("{e}")),
+            FRAME_SAMPLES
+        );
 
         let mut pkt2 = [0u8; MAX_OPUS_FRAME_BYTES];
         let n2 = enc

@@ -2,12 +2,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::mygo::Stats;
 
-/// Lock-free atomic telemetry for separating OS xruns, mixer contention, and network jitter.
+/// Lock-free atomic counters separating OS stream errors, ring underruns/drops,
+/// and network jitter/recovery outcomes.
 pub struct AtomicStats {
-    playback_xruns: AtomicU64,
-    capture_xruns: AtomicU64,
-    mixer_lock_misses: AtomicU64,
+    playback_stream_errors: AtomicU64,
+    capture_stream_errors: AtomicU64,
+    playback_underruns: AtomicU64,
+    capture_drops: AtomicU64,
     packets_received: AtomicU64,
+    packets_invalid: AtomicU64,
     packets_late: AtomicU64,
     packets_duplicate: AtomicU64,
     packets_reordered: AtomicU64,
@@ -19,10 +22,12 @@ pub struct AtomicStats {
 impl AtomicStats {
     pub const fn new() -> Self {
         Self {
-            playback_xruns: AtomicU64::new(0),
-            capture_xruns: AtomicU64::new(0),
-            mixer_lock_misses: AtomicU64::new(0),
+            playback_stream_errors: AtomicU64::new(0),
+            capture_stream_errors: AtomicU64::new(0),
+            playback_underruns: AtomicU64::new(0),
+            capture_drops: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
+            packets_invalid: AtomicU64::new(0),
             packets_late: AtomicU64::new(0),
             packets_duplicate: AtomicU64::new(0),
             packets_reordered: AtomicU64::new(0),
@@ -32,20 +37,28 @@ impl AtomicStats {
         }
     }
 
-    pub fn inc_playback_xrun(&self) {
-        self.playback_xruns.fetch_add(1, Ordering::Relaxed);
+    pub fn inc_playback_stream_error(&self) {
+        self.playback_stream_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_capture_xrun(&self) {
-        self.capture_xruns.fetch_add(1, Ordering::Relaxed);
+    pub fn inc_capture_stream_error(&self) {
+        self.capture_stream_errors.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn inc_mixer_lock_miss(&self) {
-        self.mixer_lock_misses.fetch_add(1, Ordering::Relaxed);
+    pub fn inc_playback_underrun(&self) {
+        self.playback_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_capture_drop(&self) {
+        self.capture_drops.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_packet_received(&self) {
         self.packets_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_packet_invalid(&self) {
+        self.packets_invalid.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_packet_late(&self) {
@@ -74,10 +87,12 @@ impl AtomicStats {
 
     pub fn snapshot(&self) -> Stats {
         Stats {
-            playback_xruns: self.playback_xruns.load(Ordering::Relaxed),
-            capture_xruns: self.capture_xruns.load(Ordering::Relaxed),
-            mixer_lock_misses: self.mixer_lock_misses.load(Ordering::Relaxed),
+            playback_stream_errors: self.playback_stream_errors.load(Ordering::Relaxed),
+            capture_stream_errors: self.capture_stream_errors.load(Ordering::Relaxed),
+            playback_underruns: self.playback_underruns.load(Ordering::Relaxed),
+            capture_drops: self.capture_drops.load(Ordering::Relaxed),
             packets_received: self.packets_received.load(Ordering::Relaxed),
+            packets_invalid: self.packets_invalid.load(Ordering::Relaxed),
             packets_late: self.packets_late.load(Ordering::Relaxed),
             packets_duplicate: self.packets_duplicate.load(Ordering::Relaxed),
             packets_reordered: self.packets_reordered.load(Ordering::Relaxed),

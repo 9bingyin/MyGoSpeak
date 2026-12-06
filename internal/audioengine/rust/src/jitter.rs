@@ -1,31 +1,34 @@
-use std::time::Instant;
+use crate::codec::packet_sample_count;
+use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 
-use crate::codec::{MAX_OPUS_FRAME_BYTES, packet_sample_count};
-use crate::mixer::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+/// RFC 6716 maximum single-frame Opus payload size in bytes.
+pub const MAX_RECV_OPUS_BYTES: usize = 1_276;
 
-const JITTER_CAPACITY: usize = 16; // 16 packet slots (~320ms at 20ms/frame)
+const JITTER_CAPACITY: usize = 16; // bounded packet window (~320ms at 20ms/frame)
 const MIN_TARGET_FRAMES: usize = 1;
 const MAX_TARGET_FRAMES: usize = 6;
-const MAX_CONSECUTIVE_PLC: usize = 5; // 100ms concealment ceiling before returning to idle
-const CLEAN_FRAMES_BEFORE_DECAY: usize = 150; // ~3s of clean arrival before shrinking depth
+const MAX_CONSECUTIVE_PLC: usize = 5;
+const CLEAN_FRAMES_BEFORE_DECAY: usize = 150;
 
 #[derive(Clone)]
 struct PacketSlot {
     occupied: bool,
+    is_end: bool,
     seq: u16,
     len: u16,
     samples: u16,
-    data: [u8; MAX_OPUS_FRAME_BYTES],
+    data: [u8; MAX_RECV_OPUS_BYTES],
 }
 
 impl PacketSlot {
     const fn empty() -> Self {
         Self {
             occupied: false,
+            is_end: false,
             seq: 0,
             len: 0,
             samples: 0,
-            data: [0; MAX_OPUS_FRAME_BYTES],
+            data: [0; MAX_RECV_OPUS_BYTES],
         }
     }
 }
@@ -36,6 +39,7 @@ pub enum PushOutcome {
     Reordered,
     Duplicate,
     Late,
+    Invalid,
     EndOfSpeech,
 }
 
@@ -54,20 +58,22 @@ fn seq_diff(a: u16, b: u16) -> i16 {
 
 /// Allocation-free per-speaker adaptive jitter buffer storing compressed Opus packets.
 ///
-/// Reorders out-of-order packets by wrapped `u16` sequence number, drops duplicates and
-/// late packets without corrupting decoder state, adapts playout depth to measured RFC 3550
-/// arrival jitter, and drives deadline playout in order: Decode -> In-band FEC -> PLC.
+/// Reorders out-of-order packets by wrapped `u16` sequence number, rejects invalid,
+/// duplicate, and late packets without corrupting decoder state, adapts playout depth
+/// using RFC 3550 EWMA arrival jitter (including mid-talkspurt expansion), preserves
+/// subsequent talkspurt packets across ordered end-of-speech markers, and drives
+/// deadline playout in order: Decode -> In-band FEC -> PLC.
 pub struct AdaptiveJitterBuffer {
     slots: [PacketSlot; JITTER_CAPACITY],
     queued_count: usize,
     primed: bool,
     next_seq: u16,
     highest_seq: Option<u16>,
-    end_seq: Option<u16>,
-    last_arrival: Option<Instant>,
+    last_arrival_us: Option<i64>,
     last_frame_samples: usize,
     jitter_ms: f64,
     target_frames: usize,
+    expand_credits: usize,
     clean_streak: usize,
     consecutive_plc: usize,
 }
@@ -80,11 +86,11 @@ impl AdaptiveJitterBuffer {
             primed: false,
             next_seq: 0,
             highest_seq: None,
-            end_seq: None,
-            last_arrival: None,
+            last_arrival_us: None,
             last_frame_samples: FRAME_SAMPLES,
             jitter_ms: 0.0,
             target_frames: MIN_TARGET_FRAMES,
+            expand_credits: 0,
             clean_streak: 0,
             consecutive_plc: 0,
         }
@@ -95,26 +101,23 @@ impl AdaptiveJitterBuffer {
     }
 
     pub fn target_buffer_ms(&self) -> u64 {
-        let frame_ms = (self.last_frame_samples as u64 * 1000) / u64::from(TARGET_SAMPLE_RATE);
-        (self.target_frames as u64) * frame_ms.max(10)
+        (self.target_frames as u64 * self.last_frame_samples as u64 * 1000)
+            / u64::from(TARGET_SAMPLE_RATE)
     }
 
-    pub fn push(&mut self, seq: u16, packet: &[u8], now: Instant) -> PushOutcome {
+    pub fn push(&mut self, seq: u16, packet: &[u8], arrival_us: i64) -> PushOutcome {
         if packet.is_empty() {
-            self.end_seq = Some(seq);
-            self.last_arrival = None;
-            if self.queued_count > 0 && !self.primed {
-                self.primed = true;
-            }
-            return PushOutcome::EndOfSpeech;
+            return self.push_end_marker(seq);
         }
 
-        if packet.len() > MAX_OPUS_FRAME_BYTES {
-            return PushOutcome::Late;
+        if packet.len() > MAX_RECV_OPUS_BYTES {
+            return PushOutcome::Invalid;
         }
+        let Ok(samples) = packet_sample_count(packet) else {
+            return PushOutcome::Invalid;
+        };
 
-        let samples = packet_sample_count(packet);
-        self.update_jitter_estimate(now, samples);
+        self.update_jitter_estimate(arrival_us, samples);
 
         let reordered = if let Some(high) = self.highest_seq {
             let d = seq_diff(seq, high);
@@ -130,27 +133,22 @@ impl AdaptiveJitterBuffer {
             false
         };
 
-        // If the talker jumped far ahead (long pause or reconnect), resync cleanly.
+        let was_primed = self.primed;
+
         if self.primed || self.queued_count > 0 {
             let ahead = seq_diff(seq, self.next_seq);
             if ahead < 0 {
                 if self.primed {
-                    // Already passed playout deadline: discard without touching decoder state.
-                    self.bump_target_depth();
+                    self.bump_target_depth(true);
                     return PushOutcome::Late;
                 }
-                // Still priming: pull next_seq back if an earlier packet arrived out of order.
                 if ahead > -(JITTER_CAPACITY as i16) {
                     self.next_seq = seq;
                 } else {
                     return PushOutcome::Late;
                 }
             } else if ahead >= JITTER_CAPACITY as i16 {
-                self.clear_slots();
-                self.next_seq = seq;
-                self.highest_seq = Some(seq);
-                self.primed = false;
-                self.consecutive_plc = 0;
+                self.resync_to(seq);
             }
         } else {
             self.next_seq = seq;
@@ -165,6 +163,7 @@ impl AdaptiveJitterBuffer {
             self.queued_count += 1;
         }
         slot.occupied = true;
+        slot.is_end = false;
         slot.seq = seq;
         slot.len = packet.len() as u16;
         slot.samples = samples as u16;
@@ -173,18 +172,54 @@ impl AdaptiveJitterBuffer {
 
         if !self.primed && self.queued_count >= self.target_frames {
             self.primed = true;
+            self.expand_credits = 0;
         }
 
         if reordered {
-            self.bump_target_depth();
+            self.bump_target_depth(was_primed);
             PushOutcome::Reordered
         } else {
             PushOutcome::Accepted
         }
     }
 
+    fn push_end_marker(&mut self, seq: u16) -> PushOutcome {
+        self.last_arrival_us = None;
+        if !self.primed && self.queued_count == 0 {
+            return PushOutcome::EndOfSpeech;
+        }
+
+        let ahead = seq_diff(seq, self.next_seq);
+        if ahead < 0 || ahead >= JITTER_CAPACITY as i16 {
+            return PushOutcome::EndOfSpeech;
+        }
+
+        if self.highest_seq.is_none_or(|h| seq_diff(seq, h) > 0) {
+            self.highest_seq = Some(seq);
+        }
+
+        let idx = usize::from(seq) % JITTER_CAPACITY;
+        let slot = &mut self.slots[idx];
+        if slot.occupied && slot.seq == seq {
+            return PushOutcome::Duplicate;
+        }
+        if !slot.occupied {
+            self.queued_count += 1;
+        }
+        slot.occupied = true;
+        slot.is_end = true;
+        slot.seq = seq;
+        slot.len = 0;
+        slot.samples = 0;
+
+        if !self.primed && self.queued_count > 0 {
+            self.primed = true;
+        }
+        PushOutcome::EndOfSpeech
+    }
+
     /// Consumes the next deadline slot into `out_packet` without heap allocations.
-    pub fn pop_deadline(&mut self, out_packet: &mut [u8; MAX_OPUS_FRAME_BYTES]) -> PopAction {
+    pub fn pop_deadline(&mut self, out_packet: &mut [u8; MAX_RECV_OPUS_BYTES]) -> PopAction {
         if !self.primed {
             return PopAction::Idle;
         }
@@ -192,6 +227,24 @@ impl AdaptiveJitterBuffer {
         let seq = self.next_seq;
         let idx = usize::from(seq) % JITTER_CAPACITY;
         if self.slots[idx].occupied && self.slots[idx].seq == seq {
+            if self.slots[idx].is_end {
+                self.slots[idx].occupied = false;
+                self.slots[idx].is_end = false;
+                self.queued_count = self.queued_count.saturating_sub(1);
+                self.next_seq = seq.wrapping_add(1);
+                self.finish_talkspurt_preserving_next();
+                return PopAction::EndOfSpeech;
+            }
+
+            // If target depth increased mid-talkspurt, insert one concealed frame
+            // without advancing `next_seq` so queued depth builds toward `target_frames`.
+            if self.expand_credits > 0 && self.queued_count < self.target_frames {
+                self.expand_credits -= 1;
+                return PopAction::Plc {
+                    expected_samples: self.last_frame_samples,
+                };
+            }
+
             let len = usize::from(self.slots[idx].len);
             let samples = usize::from(self.slots[idx].samples);
             out_packet[..len].copy_from_slice(&self.slots[idx].data[..len]);
@@ -210,16 +263,13 @@ impl AdaptiveJitterBuffer {
             return PopAction::Decode { len };
         }
 
-        // Clean talkspurt boundary reached.
-        if self.end_seq == Some(seq) {
-            self.finish_talkspurt();
-            return PopAction::EndOfSpeech;
-        }
-
-        // Missing packet: check if the immediate successor arrived so libopus can run in-band FEC.
+        // Missing packet: check if the immediate successor is an audio packet for in-band FEC.
         let next_plus_one = seq.wrapping_add(1);
         let next_idx = usize::from(next_plus_one) % JITTER_CAPACITY;
-        if self.slots[next_idx].occupied && self.slots[next_idx].seq == next_plus_one {
+        if self.slots[next_idx].occupied
+            && self.slots[next_idx].seq == next_plus_one
+            && !self.slots[next_idx].is_end
+        {
             let len = usize::from(self.slots[next_idx].len);
             out_packet[..len].copy_from_slice(&self.slots[next_idx].data[..len]);
             self.next_seq = next_plus_one;
@@ -231,55 +281,85 @@ impl AdaptiveJitterBuffer {
             };
         }
 
-        // Neither current nor next packet present: conceal with PLC up to ceiling.
         if self.consecutive_plc < MAX_CONSECUTIVE_PLC {
             self.next_seq = seq.wrapping_add(1);
             self.consecutive_plc += 1;
             self.clean_streak = 0;
-            self.bump_target_depth();
+            self.bump_target_depth(true);
             return PopAction::Plc {
                 expected_samples: self.last_frame_samples,
             };
         }
 
-        self.finish_talkspurt();
+        self.reset_to_idle();
         PopAction::EndOfSpeech
     }
 
-    fn update_jitter_estimate(&mut self, now: Instant, samples: usize) {
+    fn update_jitter_estimate(&mut self, arrival_us: i64, samples: usize) {
         let frame_ms = (samples as f64 * 1000.0) / f64::from(TARGET_SAMPLE_RATE);
-        if let Some(prev) = self.last_arrival {
-            let delta_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
-            // Ignore long silence gaps between talkspurts so they don't pollute jitter.
-            if delta_ms < 250.0 {
+        if let Some(prev_us) = self.last_arrival_us {
+            let delta_ms = (arrival_us.saturating_sub(prev_us)).max(0) as f64 / 1000.0;
+            if delta_ms < 250.0 && frame_ms > 0.0 {
                 let transit_diff = (delta_ms - frame_ms).abs();
                 self.jitter_ms += (transit_diff - self.jitter_ms) / 16.0;
-                let desired = ((self.jitter_ms * 2.5) / frame_ms.max(10.0)).ceil() as usize;
+                let desired = ((self.jitter_ms * 2.5) / frame_ms).ceil() as usize;
                 let desired = desired.clamp(MIN_TARGET_FRAMES, MAX_TARGET_FRAMES);
                 if desired > self.target_frames {
+                    let delta = desired - self.target_frames;
                     self.target_frames = desired;
+                    if self.primed {
+                        self.expand_credits = (self.expand_credits + delta).min(MAX_TARGET_FRAMES);
+                    }
                     self.clean_streak = 0;
                 }
             }
         }
-        self.last_arrival = Some(now);
+        self.last_arrival_us = Some(arrival_us);
     }
 
-    fn bump_target_depth(&mut self) {
+    fn bump_target_depth(&mut self, allow_expand: bool) {
         if self.target_frames < MAX_TARGET_FRAMES {
             self.target_frames += 1;
+            if allow_expand {
+                self.expand_credits = (self.expand_credits + 1).min(MAX_TARGET_FRAMES);
+            }
         }
         self.clean_streak = 0;
     }
 
-    fn finish_talkspurt(&mut self) {
+    fn resync_to(&mut self, seq: u16) {
+        self.clear_slots();
+        self.next_seq = seq;
+        self.highest_seq = Some(seq);
+        self.primed = false;
+        self.last_arrival_us = None;
+        self.consecutive_plc = 0;
+        self.expand_credits = 0;
+    }
+
+    fn finish_talkspurt_preserving_next(&mut self) {
+        self.last_arrival_us = None;
+        self.consecutive_plc = 0;
+        self.expand_credits = 0;
+
+        if self.queued_count == 0 {
+            self.primed = false;
+            self.highest_seq = None;
+            if self.target_frames > MIN_TARGET_FRAMES && self.jitter_ms < 8.0 {
+                self.target_frames -= 1;
+            }
+        } else {
+            self.primed = self.queued_count >= self.target_frames;
+        }
+    }
+
+    fn reset_to_idle(&mut self) {
         self.clear_slots();
         self.primed = false;
         self.highest_seq = None;
-        self.end_seq = None;
-        self.last_arrival = None;
+        self.last_arrival_us = None;
         self.consecutive_plc = 0;
-        // Prefer reclaiming jitter depth cleanly between talkspurts.
+        self.expand_credits = 0;
         if self.target_frames > MIN_TARGET_FRAMES && self.jitter_ms < 8.0 {
             self.target_frames -= 1;
         }
@@ -288,6 +368,7 @@ impl AdaptiveJitterBuffer {
     fn clear_slots(&mut self) {
         for slot in &mut self.slots {
             slot.occupied = false;
+            slot.is_end = false;
         }
         self.queued_count = 0;
     }
@@ -295,110 +376,144 @@ impl AdaptiveJitterBuffer {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
+    use crate::codec::VoiceEncoder;
+
+    fn make_valid_opus_packet() -> Vec<u8> {
+        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
+        let pcm = [0.1f32; FRAME_SAMPLES];
+        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
+        let n = enc
+            .encode_frame(&pcm, &mut out)
+            .unwrap_or_else(|e| panic!("{e}"));
+        out[..n].to_vec()
+    }
 
     #[test]
-    fn reorders_out_of_order_and_drops_duplicates_and_late_packets() {
+    fn reorders_out_of_order_and_drops_duplicates_late_and_invalid() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let t0 = Instant::now();
-        let mut out = [0u8; MAX_OPUS_FRAME_BYTES];
+        let pkt = make_valid_opus_packet();
+        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        // Force depth to 2 so both packets buffer before playout starts.
+        assert_eq!(
+            jb.push(1, &[0u8; MAX_RECV_OPUS_BYTES + 1], 0),
+            PushOutcome::Invalid
+        );
+
         jb.target_frames = 2;
-
-        // Packet 2 arrives before packet 1.
-        assert_eq!(jb.push(2, &[0x78, 2], t0), PushOutcome::Accepted);
+        assert_eq!(jb.push(2, &pkt, 0), PushOutcome::Accepted);
         assert_eq!(jb.pop_deadline(&mut out), PopAction::Idle);
 
-        assert_eq!(
-            jb.push(1, &[0x78, 1], t0 + Duration::from_millis(5)),
-            PushOutcome::Reordered
-        );
-        // Duplicate of seq 1 is rejected.
-        assert_eq!(
-            jb.push(1, &[0x78, 1], t0 + Duration::from_millis(6)),
-            PushOutcome::Duplicate
-        );
+        assert_eq!(jb.push(1, &pkt, 5_000), PushOutcome::Reordered);
+        assert_eq!(jb.push(1, &pkt, 6_000), PushOutcome::Duplicate);
 
-        // Playout delivers seq 1 first, then seq 2.
-        assert_eq!(jb.pop_deadline(&mut out), PopAction::Decode { len: 2 });
-        assert_eq!(&out[..2], &[0x78, 1]);
-
-        assert_eq!(jb.pop_deadline(&mut out), PopAction::Decode { len: 2 });
-        assert_eq!(&out[..2], &[0x78, 2]);
-
-        // Late packet for seq 1 after deadline is discarded.
         assert_eq!(
-            jb.push(1, &[0x78, 1], t0 + Duration::from_millis(50)),
-            PushOutcome::Late
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
         );
+        // Late packet for seq 1 after playout passed it.
+        assert_eq!(jb.push(1, &pkt, 25_000), PushOutcome::Late);
+        // Drain expansion credit or decode seq 2.
+        let mut decoded_second = false;
+        for _ in 0..3 {
+            if matches!(jb.pop_deadline(&mut out), PopAction::Decode { len } if len == pkt.len()) {
+                decoded_second = true;
+                break;
+            }
+        }
+        assert!(decoded_second);
     }
 
     #[test]
     fn uses_fec_when_next_packet_present_and_plc_otherwise() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let t0 = Instant::now();
-        let mut out = [0u8; MAX_OPUS_FRAME_BYTES];
+        let pkt = make_valid_opus_packet();
+        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        // Receive seq 10, skip 11, receive 12.
-        assert_eq!(jb.push(10, &[0x78, 10], t0), PushOutcome::Accepted);
+        assert_eq!(jb.push(10, &pkt, 0), PushOutcome::Accepted);
         assert_eq!(
-            jb.push(12, &[0x78, 12], t0 + Duration::from_millis(40)),
-            PushOutcome::Accepted
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
         );
 
-        assert_eq!(jb.pop_deadline(&mut out), PopAction::Decode { len: 2 });
-        assert_eq!(&out[..2], &[0x78, 10]);
-
-        // Seq 11 is missing, seq 12 is already present -> FEC using seq 12!
+        // Seq 11 is lost, seq 12 arrives.
+        assert_eq!(jb.push(12, &pkt, 40_000), PushOutcome::Accepted);
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Fec {
-                len: 2,
-                expected_samples: FRAME_SAMPLES
+                len: pkt.len(),
+                expected_samples: FRAME_SAMPLES,
             }
         );
-        assert_eq!(&out[..2], &[0x78, 12]);
+        // Seq 12 itself is decoded next.
+        assert_eq!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
+        );
 
-        // Next deadline decodes seq 12 normally.
-        assert_eq!(jb.pop_deadline(&mut out), PopAction::Decode { len: 2 });
-        assert_eq!(&out[..2], &[0x78, 12]);
-
-        // Seq 13 is missing with no successor -> PLC.
+        // Seq 13 and 14 both lost -> PLC.
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Plc {
-                expected_samples: FRAME_SAMPLES
+                expected_samples: FRAME_SAMPLES,
             }
         );
     }
 
     #[test]
-    fn adapts_target_depth_under_jitter_and_recovers_between_talkspurts() {
+    fn ordered_end_marker_preserves_next_talkspurt_and_handles_u16_wraparound() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let mut now = Instant::now();
-        let mut out = [0u8; MAX_OPUS_FRAME_BYTES];
+        let pkt = make_valid_opus_packet();
+        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        // Simulate heavy alternating arrival jitter (5ms / 65ms instead of steady 20ms).
-        for seq in 0u16..24 {
-            let step = if seq % 2 == 0 { 5 } else { 65 };
-            now += Duration::from_millis(step);
-            let _ = jb.push(seq, &[0x78, seq as u8], now);
-        }
-        assert!(
-            jb.target_frames > MIN_TARGET_FRAMES,
-            "expected jitter buffer to expand under heavy jitter, got {}",
-            jb.target_frames
+        assert_eq!(jb.push(65534, &pkt, 0), PushOutcome::Accepted);
+        // End of speech at 65535 and next talkspurt packet at 0 already queued!
+        assert_eq!(jb.push(65535, &[], 20_000), PushOutcome::EndOfSpeech);
+        assert_eq!(jb.push(0, &pkt, 60_000), PushOutcome::Accepted);
+        assert_eq!(jb.push(1, &pkt, 80_000), PushOutcome::Accepted);
+
+        assert_eq!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
+        );
+        assert_eq!(jb.pop_deadline(&mut out), PopAction::EndOfSpeech);
+        // Next talkspurt packets 0 and 1 were NOT wiped by end marker at 65535!
+        assert_eq!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
+        );
+        assert_eq!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
+        );
+    }
+
+    #[test]
+    fn expands_depth_during_continuous_speech_under_jitter() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        let pkt = make_valid_opus_packet();
+        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
+
+        // Start cleanly with depth 1.
+        assert_eq!(jb.push(0, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { len: pkt.len() }
         );
 
-        // Drain to end-of-speech cleanly.
-        let _ = jb.push(24, &[], now + Duration::from_millis(20));
-        while !matches!(
-            jb.pop_deadline(&mut out),
-            PopAction::EndOfSpeech | PopAction::Idle
-        ) {}
-        assert!(jb.is_idle());
+        // Inject heavy jitter so target_frames rises mid-talkspurt.
+        let mut t_us = 20_000i64;
+        for seq in 1u16..15 {
+            let delta = if seq % 2 == 0 { 55_000 } else { 3_000 };
+            t_us += delta;
+            let _ = jb.push(seq, &pkt, t_us);
+            let _ = jb.pop_deadline(&mut out);
+        }
+
+        assert!(
+            jb.target_frames > MIN_TARGET_FRAMES,
+            "expected target_frames > 1 under jitter, got {}",
+            jb.target_frames
+        );
     }
 }

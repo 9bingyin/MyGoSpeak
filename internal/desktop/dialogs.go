@@ -164,11 +164,12 @@ func (w *Window) renderChannelPasswordModal(c *ui.Context) {
 }
 
 func (w *Window) confirmChannelPassword() {
+	gen := w.passwordPrompt.sessionGen
 	cid := w.passwordPrompt.channelID
 	pwd := w.passwordPrompt.password
 	w.passwordPrompt.open = false
 	w.passwordPrompt.password = ""
-	w.joinChannel(cid, pwd)
+	w.joinChannel(gen, cid, pwd)
 }
 
 func (w *Window) renderDetailModal(c *ui.Context) {
@@ -198,7 +199,11 @@ func (w *Window) renderDetailModal(c *ui.Context) {
 func (w *Window) renderServerDetailContent(c *ui.Context, t *ui.Theme) {
 	ui.Text(c, "服务器详情").FontSize(16).Bold()
 	renderDetailField(c, t, "名称", w.snapshot.ServerTitle())
-	renderDetailField(c, t, "地址", emptyFallback(w.snapshot.Address, "—"))
+	addr := w.snapshot.Address
+	if addr == "" {
+		addr = "—"
+	}
+	renderDetailField(c, t, "地址", addr)
 	renderDetailField(c, t, "状态", statusLabel(w.snapshot.Status, w.snapshot.Reconnecting))
 	if w.snapshot.HasRoundTrip {
 		renderDetailField(c, t, "延迟 (RTT)", fmt.Sprintf("%d ms", w.snapshot.RoundTrip.Milliseconds()))
@@ -332,7 +337,7 @@ func (w *Window) renderAudioSettingsModal(c *ui.Context) {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
 					ui.Text(c, "自动平衡成员音量").FontSize(13).Bold()
-					ui.Text(c, "按 EBU R128 将各发言人响度平衡到标准值 (-18 LUFS)").FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c, "按 EBU R128 自动平衡各发言人响度").FontSize(12).TextColor(t.TextMuted)
 				})
 				sw := ui.Switch(c.Key("audio-auto-leveling"), &w.audioModal.autoLeveling).
 					Label("启用自动平衡成员音量")
@@ -357,12 +362,12 @@ func (w *Window) renderAudioSettingsModal(c *ui.Context) {
 						}
 					})
 					ui.Text(c, fmt.Sprintf(
-						"抖动缓冲 %d ms · 收包 %d（乱序 %d / 迟到 %d / 重复 %d）",
-						s.JitterBufferMs, s.PacketsReceived, s.PacketsReordered, s.PacketsLate, s.PacketsDuplicate,
+						"抖动缓冲 %d ms · 收包 %d（乱序 %d / 迟到 %d / 重复 %d / 无效 %d）",
+						s.JitterBufferMs, s.PacketsReceived, s.PacketsReordered, s.PacketsLate, s.PacketsDuplicate, s.PacketsInvalid,
 					)).FontSize(11).TextColor(t.TextMuted)
 					ui.Text(c, fmt.Sprintf(
-						"丢包恢复 FEC %d / PLC %d · Xrun 播 %d / 采 %d · 锁冲突 %d",
-						s.FramesFEC, s.FramesPLC, s.PlaybackXruns, s.CaptureXruns, s.MixerLockMisses,
+						"丢包恢复 FEC %d / PLC %d · 欠载 %d / 采丢 %d · 流错误 播 %d / 采 %d",
+						s.FramesFEC, s.FramesPLC, s.PlaybackUnderruns, s.CaptureDrops, s.PlaybackStreamErrors, s.CaptureStreamErrors,
 					)).FontSize(11).TextColor(t.TextMuted)
 				})
 			}
@@ -375,11 +380,4 @@ func (w *Window) renderAudioSettingsModal(c *ui.Context) {
 			})
 		})
 	})
-}
-
-func emptyFallback(s, fallback string) string {
-	if s == "" {
-		return fallback
-	}
-	return s
 }

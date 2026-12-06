@@ -1,12 +1,24 @@
 use thiserror::Error;
 
-/// Domain errors returned inside the native audio engine before mapping to MyGo FFI errors.
+/// Domain and upstream errors returned inside the native audio engine before mapping to MyGo FFI.
 #[derive(Debug, Error)]
 pub enum AudioError {
-    #[error("audio controller lock poisoned")]
+    #[error(transparent)]
+    Cpal(#[from] cpal::Error),
+    #[error(transparent)]
+    Opus(#[from] opus2::Error),
+    #[error(transparent)]
+    ResamplerBuild(#[from] rubato::ResamplerConstructionError),
+    #[error(transparent)]
+    Resample(#[from] rubato::ResampleError),
+    #[error(transparent)]
+    EbuR128(#[from] ebur128::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("audio engine closed")]
+    Closed,
+    #[error("audio engine lock poisoned")]
     LockPoisoned,
-    #[error("audio controller thread stopped")]
-    ControllerStopped,
     #[error("device not found: {0}")]
     DeviceNotFound(String),
     #[error("no default audio device available")]
@@ -15,10 +27,6 @@ pub enum AudioError {
     UnsupportedFormat(String),
     #[error("invalid buffer size: {0}")]
     InvalidBuffer(String),
-    #[error("audio backend error: {0}")]
-    Backend(String),
-    #[error("opus codec error: {0}")]
-    Codec(String),
-    #[error("resampler error: {0}")]
-    Resampler(String),
+    #[error("invalid opus packet")]
+    InvalidPacket,
 }

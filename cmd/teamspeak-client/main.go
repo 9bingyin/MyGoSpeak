@@ -67,6 +67,9 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = session.Disconnect(ctx)
+			if audioPipeline != nil {
+				_ = audioPipeline.Close()
+			}
 		})
 	})
 

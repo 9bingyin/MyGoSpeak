@@ -16,9 +16,12 @@ import (
 	"teamspeak-client/internal/storage"
 )
 
-const (
-	maxChatMessages = 500
-	commandTimeout  = 10 * time.Second
+var (
+	ErrEmptyAddress    = errors.New("server address is required")
+	ErrEmptyNickname   = errors.New("nickname is required")
+	ErrNoPrivateTarget = errors.New("private message target is required")
+	ErrStaleSession    = errors.New("session changed")
+	ErrNoPreviousConn  = errors.New("no previous connection parameters")
 )
 
 // Session manages a single active teamspeak-go client and publishes immutable snapshots.
@@ -26,8 +29,18 @@ type Session struct {
 	identities *storage.IdentityStore
 	voice      VoiceController
 
+	// transitionMu serializes Connect and Disconnect lifecycle transitions without
+	// blocking Snapshot reads or normal commands.
+	transitionMu sync.Mutex
+
 	mu              sync.RWMutex
+	generation      uint64
 	client          *tsclient.Client
+	sessionCancel   context.CancelFunc
+	connectCancel   context.CancelFunc
+	syncedSession   uint64
+	hasLastParams   bool
+	lastParams      ConnectParams
 	bookmarkID      string
 	address         string
 	nickname        string
@@ -97,9 +110,11 @@ func (s *Session) Snapshot() ServerSnapshot {
 
 func (s *Session) snapshotLocked() ServerSnapshot {
 	snap := ServerSnapshot{
+		SessionGen:      s.generation,
 		BookmarkID:      s.bookmarkID,
 		Address:         s.address,
 		Nickname:        s.nickname,
+		HasLastConnect:  s.hasLastParams,
 		Status:          ts.StatusDisconnected,
 		Reconnecting:    s.reconnecting,
 		MicrophoneMuted: s.microphoneMuted,
@@ -136,24 +151,39 @@ func (s *Session) notify() {
 	}
 }
 
-// Connect establishes a TeamSpeak session, disconnecting any previous active connection first.
+func (s *Session) cancelInFlightConnect() {
+	s.mu.Lock()
+	cancel := s.connectCancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Connect establishes a TeamSpeak session, canceling any in-flight attempt and disconnecting any previous client first.
 func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	address := strings.TrimSpace(params.Address)
 	nickname := strings.TrimSpace(params.Nickname)
 	if address == "" {
-		return errors.New("服务器地址不能为空")
+		return ErrEmptyAddress
 	}
 	if nickname == "" {
-		return errors.New("昵称不能为空")
+		return ErrEmptyNickname
 	}
+	params.Address = address
+	params.Nickname = nickname
 
-	if err := s.Disconnect(ctx); err != nil {
-		return fmt.Errorf("disconnect previous session: %w", err)
+	s.cancelInFlightConnect()
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+
+	if err := s.disconnectLocked(ctx); err != nil {
+		return err
 	}
 
 	id, err := s.identities.LoadOrCreate(ctx)
 	if err != nil {
-		return fmt.Errorf("load identity: %w", err)
+		return err
 	}
 
 	opts := []tsclient.Option{
@@ -168,113 +198,152 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 
 	cli, err := tsclient.New(id, address, nickname, opts...)
 	if err != nil {
-		return fmt.Errorf("create teamspeak client: %w", err)
+		return err
 	}
 
-	s.bindClientEvents(cli)
+	sessionCtx, sessionCancel := context.WithCancel(context.Background())
+	connectCtx, connectCancel := context.WithCancel(ctx)
+	defer connectCancel()
 
 	s.mu.Lock()
+	s.generation++
+	gen := s.generation
 	s.client = cli
+	s.sessionCancel = sessionCancel
+	s.connectCancel = connectCancel
+	s.syncedSession = 0
+	s.hasLastParams = true
+	s.lastParams = params
 	s.bookmarkID = params.BookmarkID
 	s.address = address
 	s.nickname = nickname
 	s.reconnecting = false
+	s.speaking = nil
 	s.lastError = ""
 	s.messages = nil
 	s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("正在连接到 %s…", address))
 	s.mu.Unlock()
+
+	s.bindClientEvents(cli, gen, sessionCtx)
 	s.notify()
 
-	if err := cli.Connect(ctx); err != nil {
-		s.mu.Lock()
-		if s.client == cli {
+	err = cli.Connect(connectCtx)
+
+	s.mu.Lock()
+	if s.connectCancel != nil {
+		s.connectCancel = nil
+	}
+	stillActive := s.generation == gen && s.client == cli
+	if err != nil {
+		if stillActive {
+			s.client = nil
+			s.sessionCancel = nil
 			s.lastError = err.Error()
 			s.reconnecting = false
-			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接失败：%v", err))
 		}
 		s.mu.Unlock()
+		sessionCancel()
 		s.notify()
-		return fmt.Errorf("connect to %s: %w", address, err)
+		return err
+	}
+	s.mu.Unlock()
+
+	if !stillActive {
+		sessionCancel()
+		_ = cli.Disconnect(context.Background())
+		return context.Canceled
 	}
 
-	s.syncInitialClientState(cli)
+	s.syncInitialClientStateOnce(sessionCtx, cli, gen)
 	s.voice.AttachClient(cli)
 	s.notify()
 	return nil
 }
 
+// Reconnect reopens the most recent connection parameters (preserving password and default channel).
+func (s *Session) Reconnect(ctx context.Context) error {
+	s.mu.RLock()
+	ok := s.hasLastParams
+	params := s.lastParams
+	s.mu.RUnlock()
+	if !ok {
+		return ErrNoPreviousConn
+	}
+	return s.Connect(ctx, params)
+}
+
 // Disconnect closes the active TeamSpeak connection, if any.
 func (s *Session) Disconnect(ctx context.Context) error {
-	s.voice.DetachClient()
+	s.cancelInFlightConnect()
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+	return s.disconnectLocked(ctx)
+}
 
+func (s *Session) disconnectLocked(ctx context.Context) error {
 	s.mu.Lock()
 	cli := s.client
+	sessionCancel := s.sessionCancel
 	s.client = nil
+	s.sessionCancel = nil
+	s.connectCancel = nil
 	s.reconnecting = false
 	s.speaking = nil
 	s.lastError = ""
 	s.mu.Unlock()
 
+	if sessionCancel != nil {
+		sessionCancel()
+	}
+	s.voice.DetachClient(cli)
+
 	if cli == nil {
 		return nil
 	}
 
-	disconnectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	err := cli.Disconnect(disconnectCtx)
+	err := cli.Disconnect(ctx)
 	s.notify()
-	if err != nil {
-		return fmt.Errorf("disconnect teamspeak client: %w", err)
-	}
-	return nil
+	return err
 }
 
-// MoveToChannel moves the local client into channelID.
-func (s *Session) MoveToChannel(ctx context.Context, channelID ts.ChannelID, password string) error {
-	cli, err := s.activeConnectedClient()
+// MoveToChannel moves the local client into channelID for sessionGen.
+func (s *Session) MoveToChannel(ctx context.Context, sessionGen uint64, channelID ts.ChannelID, password string) error {
+	cli, err := s.activeConnectedClient(sessionGen)
 	if err != nil {
 		return err
 	}
-
 	if err := cli.MoveClient(ctx, cli.ClientID(), channelID, ts.ClientMoveOptions{Password: password}); err != nil {
-		return fmt.Errorf("move to channel %d: %w", channelID, err)
+		return err
 	}
 	s.notify()
 	return nil
 }
 
-// SendMessage sends a text message to the current channel, the virtual server, or a peer client.
-func (s *Session) SendMessage(ctx context.Context, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
+// SendMessage sends a text message to the current channel, virtual server, or a peer client for sessionGen.
+func (s *Session) SendMessage(ctx context.Context, sessionGen uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
 	body := strings.TrimSpace(message)
 	if body == "" {
 		return nil
 	}
 
-	cli, err := s.activeConnectedClient()
+	cli, err := s.activeConnectedClient(sessionGen)
 	if err != nil {
 		return err
 	}
 
 	switch target {
 	case ts.TextMessageTargetChannel:
-		if err := cli.SendChannelMessage(ctx, body); err != nil {
-			return fmt.Errorf("send channel message: %w", err)
-		}
+		return cli.SendChannelMessage(ctx, body)
 	case ts.TextMessageTargetServer:
-		if err := cli.SendServerMessage(ctx, body); err != nil {
-			return fmt.Errorf("send server message: %w", err)
-		}
+		return cli.SendServerMessage(ctx, body)
 	case ts.TextMessageTargetClient:
 		if peerID == 0 {
-			return errors.New("未选择私聊对象")
+			return ErrNoPrivateTarget
 		}
-		if err := cli.SendPrivateMessage(ctx, peerID, body); err != nil {
-			return fmt.Errorf("send private message to %d: %w", peerID, err)
-		}
+		return cli.SendPrivateMessage(ctx, peerID, body)
 	default:
 		return fmt.Errorf("unsupported text target %d", target)
 	}
-	return nil
 }
 
 // SetMicrophoneMuted updates the local microphone mute state and syncs it to the server.
@@ -290,10 +359,7 @@ func (s *Session) SetMicrophoneMuted(ctx context.Context, muted bool) error {
 	if cli == nil || cli.Status() != ts.StatusConnected {
 		return nil
 	}
-	if err := cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsInputMuted: &muted}); err != nil {
-		return fmt.Errorf("update input mute state: %w", err)
-	}
-	return nil
+	return cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsInputMuted: &muted})
 }
 
 // SetSpeakerMuted updates the local speaker mute (deafen) state and syncs it to the server.
@@ -309,40 +375,37 @@ func (s *Session) SetSpeakerMuted(ctx context.Context, muted bool) error {
 	if cli == nil || cli.Status() != ts.StatusConnected {
 		return nil
 	}
-	if err := cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsOutputMuted: &muted}); err != nil {
-		return fmt.Errorf("update output mute state: %w", err)
-	}
-	return nil
+	return cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsOutputMuted: &muted})
 }
 
 // ChannelDetails fetches the full channel record including its description on demand.
-func (s *Session) ChannelDetails(ctx context.Context, channelID ts.ChannelID) (ts.Channel, error) {
-	cli, err := s.activeConnectedClient()
+func (s *Session) ChannelDetails(ctx context.Context, sessionGen uint64, channelID ts.ChannelID) (ts.Channel, error) {
+	cli, err := s.activeConnectedClient(sessionGen)
 	if err != nil {
 		return ts.Channel{}, err
 	}
-	ch, err := cli.GetChannelInfo(ctx, channelID)
-	if err != nil {
-		return ts.Channel{}, fmt.Errorf("get channel info %d: %w", channelID, err)
-	}
-	return ch, nil
+	return cli.GetChannelInfo(ctx, channelID)
 }
 
-func (s *Session) activeConnectedClient() (*tsclient.Client, error) {
+func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, error) {
 	s.mu.RLock()
 	cli := s.client
+	gen := s.generation
 	s.mu.RUnlock()
 
+	if expectedGen != 0 && gen != expectedGen {
+		return nil, ErrStaleSession
+	}
 	if cli == nil || cli.Status() != ts.StatusConnected {
-		return nil, errors.New("当前未连接到服务器")
+		return nil, ts.ErrNotConnected
 	}
 	return cli, nil
 }
 
-func (s *Session) bindClientEvents(cli *tsclient.Client) {
+func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx context.Context) {
 	cli.OnConnected(func(tsclient.ConnectedEvent) {
 		s.mu.Lock()
-		if s.client != cli {
+		if s.generation != gen || s.client != cli {
 			s.mu.Unlock()
 			return
 		}
@@ -355,18 +418,18 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 
 	cli.OnViewReady(func(tsclient.ViewReadyEvent) {
 		s.mu.RLock()
-		active := s.client == cli
+		active := s.generation == gen && s.client == cli
 		s.mu.RUnlock()
 		if !active {
 			return
 		}
-		s.syncInitialClientState(cli)
+		s.syncInitialClientStateOnce(sessionCtx, cli, gen)
 		s.notify()
 	})
 
 	cli.OnViewChanged(func(tsclient.ViewChangedEvent) {
 		s.mu.RLock()
-		active := s.client == cli
+		active := s.generation == gen && s.client == cli
 		s.mu.RUnlock()
 		if !active {
 			return
@@ -376,11 +439,14 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 
 	cli.OnDisconnected(func(ev tsclient.DisconnectedEvent) {
 		s.mu.Lock()
-		if s.client != cli {
+		if s.generation != gen || s.client != cli {
 			s.mu.Unlock()
 			return
 		}
 		s.reconnecting = ev.WillReconnect
+		if !ev.WillReconnect {
+			s.speaking = nil
+		}
 		if ev.Err != nil {
 			s.lastError = ev.Err.Error()
 			if ev.WillReconnect {
@@ -393,14 +459,14 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 		}
 		s.mu.Unlock()
 		if !ev.WillReconnect {
-			s.voice.DetachClient()
+			s.voice.DetachClient(cli)
 		}
 		s.notify()
 	})
 
 	cli.OnKicked(func(ev tsclient.KickedEvent) {
 		s.mu.Lock()
-		if s.client != cli {
+		if s.generation != gen || s.client != cli {
 			s.mu.Unlock()
 			return
 		}
@@ -415,9 +481,14 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 
 	cli.OnTextMessage(func(ev tsclient.TextMessageEvent) {
 		s.mu.Lock()
-		if s.client != cli {
+		if s.generation != gen || s.client != cli {
 			s.mu.Unlock()
 			return
+		}
+
+		var channelID ts.ChannelID
+		if ev.TargetMode == ts.TextMessageTargetChannel {
+			channelID = cli.ChannelID()
 		}
 
 		peerID := ts.ClientID(0)
@@ -438,6 +509,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 		s.messages = append(s.messages, ChatMessage{
 			ID:         s.nextMessageID,
 			Target:     ev.TargetMode,
+			ChannelID:  channelID,
 			PeerID:     peerID,
 			PeerName:   peerName,
 			SenderID:   ev.InvokerID,
@@ -445,41 +517,59 @@ func (s *Session) bindClientEvents(cli *tsclient.Client) {
 			Body:       ev.Message,
 			SentAt:     time.Now(),
 		})
-		if len(s.messages) > maxChatMessages {
-			s.messages = slices.Clone(s.messages[len(s.messages)-maxChatMessages:])
-		}
 		s.mu.Unlock()
 		s.notify()
 	})
 }
 
-func (s *Session) syncInitialClientState(cli *tsclient.Client) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
-		defer cancel()
+func (s *Session) syncInitialClientStateOnce(ctx context.Context, cli *tsclient.Client, gen uint64) {
+	sessNum := cli.Session()
+	s.mu.Lock()
+	if s.generation != gen || s.client != cli || (sessNum != 0 && s.syncedSession == sessNum) {
+		s.mu.Unlock()
+		return
+	}
+	if sessNum != 0 {
+		s.syncedSession = sessNum
+	}
+	micMuted := s.microphoneMuted
+	speakerMuted := s.speakerMuted
+	s.mu.Unlock()
 
-		_ = cli.SubscribeAllChannels(ctx)
+	go func() {
+		if err := cli.SubscribeAllChannels(ctx); err != nil && !errors.Is(err, context.Canceled) {
+			s.recordBackgroundError(cli, gen, err)
+		}
 
 		s.mu.RLock()
-		micMuted := s.microphoneMuted
-		speakerMuted := s.speakerMuted
-		active := s.client == cli
+		active := s.generation == gen && s.client == cli
 		s.mu.RUnlock()
-
-		if !active {
+		if !active || (!micMuted && !speakerMuted) {
 			return
 		}
-		if micMuted || speakerMuted {
-			opts := ts.ClientUpdateOptions{}
-			if micMuted {
-				opts.IsInputMuted = &micMuted
-			}
-			if speakerMuted {
-				opts.IsOutputMuted = &speakerMuted
-			}
-			_ = cli.UpdateClient(ctx, opts)
+
+		opts := ts.ClientUpdateOptions{}
+		if micMuted {
+			opts.IsInputMuted = &micMuted
+		}
+		if speakerMuted {
+			opts.IsOutputMuted = &speakerMuted
+		}
+		if err := cli.UpdateClient(ctx, opts); err != nil && !errors.Is(err, context.Canceled) {
+			s.recordBackgroundError(cli, gen, err)
 		}
 	}()
+}
+
+func (s *Session) recordBackgroundError(cli *tsclient.Client, gen uint64, err error) {
+	s.mu.Lock()
+	if s.generation != gen || s.client != cli {
+		s.mu.Unlock()
+		return
+	}
+	s.lastError = err.Error()
+	s.mu.Unlock()
+	s.notify()
 }
 
 func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
@@ -491,7 +581,4 @@ func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
 		SentAt: time.Now(),
 		System: true,
 	})
-	if len(s.messages) > maxChatMessages {
-		s.messages = slices.Clone(s.messages[len(s.messages)-maxChatMessages:])
-	}
 }

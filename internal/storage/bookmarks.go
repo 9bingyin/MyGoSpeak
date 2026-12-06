@@ -3,7 +3,6 @@ package storage
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -35,35 +34,21 @@ func (s *BookmarkStore) Load() ([]Bookmark, error) {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("read bookmarks %s: %w", s.path, err)
+		return nil, err
 	}
 
 	var bookmarks []Bookmark
 	if err := json.Unmarshal(data, &bookmarks); err != nil {
-		return nil, fmt.Errorf("decode bookmarks %s: %w", s.path, err)
+		return nil, err
 	}
 	return bookmarks, nil
 }
 
 // Save writes bookmarks atomically with owner-only permissions.
 func (s *BookmarkStore) Save(bookmarks []Bookmark) error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return fmt.Errorf("create bookmark directory: %w", err)
-	}
-
 	data, err := json.MarshalIndent(bookmarks, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode bookmarks: %w", err)
+		return err
 	}
-	data = append(data, '\n')
-
-	tmpPath := s.path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return fmt.Errorf("write temporary bookmarks file: %w", err)
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("replace bookmarks file: %w", err)
-	}
-	return nil
+	return writeFileAtomic(s.path, append(data, '\n'))
 }

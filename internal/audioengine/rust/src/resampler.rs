@@ -2,14 +2,13 @@ use rubato::{FastFixedIn, PolynomialDegree, Resampler};
 
 use crate::error::AudioError;
 
-const RESAMPLE_CHUNK: usize = 256;
+pub const RESAMPLE_CHUNK: usize = 256;
 
-/// Zero-allocation mono f32 stream resampler between arbitrary hardware rates and 48kHz.
+/// Zero-allocation mono f32 stream resampler between hardware rates and 48kHz.
 pub struct MonoResampler {
     inner: Option<FastFixedIn<f32>>,
     input_buf: [f32; RESAMPLE_CHUNK * 4],
     input_len: usize,
-    chunk_scratch: [f32; RESAMPLE_CHUNK],
     output_scratch: Vec<Vec<f32>>,
 }
 
@@ -20,31 +19,40 @@ impl MonoResampler {
                 inner: None,
                 input_buf: [0.0; RESAMPLE_CHUNK * 4],
                 input_len: 0,
-                chunk_scratch: [0.0; RESAMPLE_CHUNK],
                 output_scratch: Vec::new(),
             });
         }
 
         let ratio = f64::from(to_rate) / f64::from(from_rate);
         let resampler =
-            FastFixedIn::<f32>::new(ratio, 1.1, PolynomialDegree::Cubic, RESAMPLE_CHUNK, 1)
-                .map_err(|err| AudioError::Resampler(format!("{from_rate}->{to_rate}: {err}")))?;
-
+            FastFixedIn::<f32>::new(ratio, 1.0, PolynomialDegree::Cubic, RESAMPLE_CHUNK, 1)?;
         let out_max = resampler.output_frames_max();
+
         Ok(Self {
             inner: Some(resampler),
             input_buf: [0.0; RESAMPLE_CHUNK * 4],
             input_len: 0,
-            chunk_scratch: [0.0; RESAMPLE_CHUNK],
             output_scratch: vec![vec![0.0; out_max]],
         })
     }
 
-    /// Processes `input` into `out` without any heap allocations (assuming `out` has capacity).
-    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
+    /// Upper bound on samples produced by a single `process` call of at most `input_frames`.
+    pub fn max_output_frames(&self, input_frames: usize) -> usize {
+        match &self.inner {
+            None => input_frames,
+            Some(r) => {
+                let max_chunks = (input_frames + RESAMPLE_CHUNK) / RESAMPLE_CHUNK;
+                max_chunks.max(1) * r.output_frames_max()
+            }
+        }
+    }
+
+    /// Processes `input` into `out` without heap allocations when `out` has capacity
+    /// at least `max_output_frames(input.len())`.
+    pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), AudioError> {
         let Some(resampler) = self.inner.as_mut() else {
             out.extend_from_slice(input);
-            return;
+            return Ok(());
         };
 
         let mut offset = 0;
@@ -57,22 +65,19 @@ impl MonoResampler {
             offset += take;
 
             while self.input_len >= RESAMPLE_CHUNK {
-                self.chunk_scratch
-                    .copy_from_slice(&self.input_buf[..RESAMPLE_CHUNK]);
+                let waves_in = [&self.input_buf[..RESAMPLE_CHUNK]];
+                let (_, produced) =
+                    resampler.process_into_buffer(&waves_in, &mut self.output_scratch, None)?;
                 self.input_buf
                     .copy_within(RESAMPLE_CHUNK..self.input_len, 0);
                 self.input_len -= RESAMPLE_CHUNK;
 
-                let waves_in = [self.chunk_scratch.as_slice()];
-                if let Ok((_, produced)) =
-                    resampler.process_into_buffer(&waves_in, &mut self.output_scratch, None)
-                {
-                    if let Some(ch0) = self.output_scratch.first() {
-                        out.extend_from_slice(&ch0[..produced]);
-                    }
+                if let Some(ch0) = self.output_scratch.first() {
+                    out.extend_from_slice(&ch0[..produced]);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -84,8 +89,9 @@ mod tests {
     fn passthrough_preserves_samples() {
         let mut r = MonoResampler::new(48_000, 48_000).unwrap_or_else(|e| panic!("{e}"));
         let input = vec![0.1, -0.2, 0.3, 0.4];
-        let mut out = Vec::new();
-        r.process(&input, &mut out);
+        let mut out = Vec::with_capacity(r.max_output_frames(input.len()));
+        r.process(&input, &mut out)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out, input);
     }
 
@@ -93,8 +99,9 @@ mod tests {
     fn resamples_44100_to_48000_length() {
         let mut r = MonoResampler::new(44_100, 48_000).unwrap_or_else(|e| panic!("{e}"));
         let input = vec![0.25; 4410];
-        let mut out = Vec::with_capacity(5000);
-        r.process(&input, &mut out);
+        let mut out = Vec::with_capacity(r.max_output_frames(input.len()));
+        r.process(&input, &mut out)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert!(
             out.len() > 4400 && out.len() < 4900,
             "unexpected len {}",

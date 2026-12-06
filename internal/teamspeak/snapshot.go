@@ -1,7 +1,6 @@
 package teamspeak
 
 import (
-	"context"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -21,6 +20,7 @@ type ConnectParams struct {
 type ChatMessage struct {
 	ID         uint64
 	Target     ts.TextMessageTarget
+	ChannelID  ts.ChannelID
 	PeerID     ts.ClientID
 	PeerName   string
 	SenderID   ts.ClientID
@@ -32,9 +32,11 @@ type ChatMessage struct {
 
 // ServerSnapshot is an immutable view of the active TeamSpeak session for the desktop UI.
 type ServerSnapshot struct {
+	SessionGen      uint64
 	BookmarkID      string
 	Address         string
 	Nickname        string
+	HasLastConnect  bool
 	Status          ts.Status
 	Reconnecting    bool
 	View            tsclient.ServerView
@@ -66,17 +68,4 @@ func (s ServerSnapshot) SelfNickname() string {
 		return s.View.Self.Nickname
 	}
 	return s.Nickname
-}
-
-// Service defines the TeamSpeak session operations used by the desktop UI.
-type Service interface {
-	Snapshot() ServerSnapshot
-	Connect(ctx context.Context, params ConnectParams) error
-	Disconnect(ctx context.Context) error
-	MoveToChannel(ctx context.Context, channelID ts.ChannelID, password string) error
-	SendMessage(ctx context.Context, target ts.TextMessageTarget, peerID ts.ClientID, message string) error
-	SetMicrophoneMuted(ctx context.Context, muted bool) error
-	SetSpeakerMuted(ctx context.Context, muted bool) error
-	ChannelDetails(ctx context.Context, channelID ts.ChannelID) (ts.Channel, error)
-	OnChange(fn func(ServerSnapshot)) func()
 }
