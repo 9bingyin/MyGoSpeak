@@ -380,12 +380,15 @@ type fakeAudioSettingsService struct {
 	loadedCh     chan struct{}
 	appliedCh    chan storage.AudioSettings
 	audioApps    []audioengine.AudioApp
+	audioAppsErr error
 	appAudioID   string
 	appAudioVol  float64
 	appLoadedCh  chan struct{}
 	appStartedCh chan string
 	appStoppedCh chan struct{}
 	appVolCh     chan float64
+	startBlockCh chan struct{}
+	appAudioCb   func(string)
 }
 
 func (f *fakeAudioSettingsService) InputDevices() ([]audioengine.Device, error) {
@@ -445,6 +448,7 @@ func (f *fakeAudioSettingsService) Stats() (audioengine.Stats, error) {
 func (f *fakeAudioSettingsService) AudioApps() ([]audioengine.AudioApp, error) {
 	f.mu.Lock()
 	apps := append([]audioengine.AudioApp(nil), f.audioApps...)
+	err := f.audioAppsErr
 	ch := f.appLoadedCh
 	f.mu.Unlock()
 	if ch != nil {
@@ -453,10 +457,16 @@ func (f *fakeAudioSettingsService) AudioApps() ([]audioengine.AudioApp, error) {
 		default:
 		}
 	}
-	return apps, nil
+	return apps, err
 }
 
 func (f *fakeAudioSettingsService) StartAppAudio(appID string) error {
+	f.mu.Lock()
+	block := f.startBlockCh
+	f.mu.Unlock()
+	if block != nil {
+		<-block
+	}
 	f.mu.Lock()
 	f.appAudioID = appID
 	ch := f.appStartedCh
@@ -501,11 +511,13 @@ func (f *fakeAudioSettingsService) SetAppAudioVolume(volume float64) error {
 func (f *fakeAudioSettingsService) AppAudioState() (string, float64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	vol := f.appAudioVol
-	if vol == 0 {
-		vol = 0.5
-	}
-	return f.appAudioID, vol
+	return f.appAudioID, f.appAudioVol
+}
+
+func (f *fakeAudioSettingsService) SetAppAudioCallback(fn func(string)) {
+	f.mu.Lock()
+	f.appAudioCb = fn
+	f.mu.Unlock()
 }
 
 func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
@@ -865,14 +877,14 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 		t.Fatalf("expected '停止共享' button while app audio is active")
 	}
 
-	win.setAppAudioVolume(0.8)
+	win.setAppAudioVolume(0.0)
 	select {
 	case gotVol := <-audioSvc.appVolCh:
-		if gotVol != 0.8 {
-			t.Fatalf("expected SetAppAudioVolume(0.8), got %v", gotVol)
+		if gotVol != 0.0 {
+			t.Fatalf("expected SetAppAudioVolume(0.0), got %v", gotVol)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SetAppAudioVolume")
+		t.Fatalf("timed out waiting for SetAppAudioVolume(0.0)")
 	}
 
 	if err := tester.Click("停止共享"); err != nil {
@@ -893,5 +905,80 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	}
 	if win.appAudio.activeID != "" {
 		t.Fatalf("expected activeID cleared after stopping, got %q", win.appAudio.activeID)
+	}
+}
+
+func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		SessionGen: 1,
+		Status:     ts.StatusConnected,
+		Nickname:   "Alice",
+	})
+	blockCh := make(chan struct{})
+	audioSvc := &fakeAudioSettingsService{
+		settings:     storage.DefaultAudioSettings(),
+		audioApps:    []audioengine.AudioApp{{ID: "app:netease", Name: "网易云音乐", Active: true}},
+		appAudioVol:  0.5,
+		startBlockCh: blockCh,
+		appStartedCh: make(chan string, 4),
+		appStoppedCh: make(chan struct{}, 4),
+	}
+
+	win, _, flush := newTestHarness(svc, nil)
+	defer win.Close()
+	win.SetAudioControls(audioSvc, nil)
+	flush()
+
+	// Start sharing, then disconnect before StartAppAudio finishes.
+	win.selectAppAudio(audioengine.AudioApp{ID: "app:netease", Name: "网易云音乐"})
+	svc.publish(teamspeak.ServerSnapshot{
+		SessionGen: 2,
+		Status:     ts.StatusDisconnected,
+		Nickname:   "Alice",
+	})
+	flush()
+	close(blockCh)
+
+	select {
+	case <-audioSvc.appStartedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for in-flight StartAppAudio")
+	}
+	// Stale StartAppAudio across session change must not re-light UI and must stop the stale stream.
+	stopped := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		select {
+		case <-audioSvc.appStoppedCh:
+			stopped = true
+		default:
+		}
+		if stopped {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !stopped {
+		t.Fatalf("expected stale StartAppAudio after session switch to trigger StopAppAudio")
+	}
+	flush()
+	if win.appAudio.activeID != "" {
+		t.Fatalf("expected stale StartAppAudio not to re-light UI, got %q", win.appAudio.activeID)
+	}
+
+	// Natural exit callback from voice pipeline must clear activeID on UI thread.
+	win.appAudio.activeID = "app:netease"
+	win.appAudio.activeName = "网易云音乐"
+	audioSvc.mu.Lock()
+	cb := audioSvc.appAudioCb
+	audioSvc.mu.Unlock()
+	if cb == nil {
+		t.Fatalf("expected SetAppAudioCallback registered")
+	}
+	cb("")
+	flush()
+	if win.appAudio.activeID != "" || win.appAudio.activeName != "" {
+		t.Fatalf("expected natural exit callback to clear UI state, got (%q, %q)", win.appAudio.activeID, win.appAudio.activeName)
 	}
 }

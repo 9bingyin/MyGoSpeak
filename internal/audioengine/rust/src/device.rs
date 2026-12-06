@@ -41,6 +41,7 @@ pub struct SharedState {
     pub auto_leveling: AtomicBool,
     pub playback_active: AtomicBool,
     app_audio_volume_bits: AtomicU32,
+    app_audio_alive: Mutex<Option<Arc<AtomicBool>>>,
     pub speaker_levels: Mutex<Vec<SpeakerLevel>>,
 }
 
@@ -55,8 +56,23 @@ impl SharedState {
             auto_leveling: AtomicBool::new(true),
             playback_active: AtomicBool::new(false),
             app_audio_volume_bits: AtomicU32::new(DEFAULT_APP_AUDIO_VOLUME.to_bits()),
+            app_audio_alive: Mutex::new(None),
             speaker_levels: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_app_audio_alive(&self, flag: Option<Arc<AtomicBool>>) {
+        if let Ok(mut guard) = self.app_audio_alive.lock() {
+            *guard = flag;
+        }
+    }
+
+    pub fn is_app_audio_active(&self) -> bool {
+        self.app_audio_alive
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Acquire)))
+            .unwrap_or(false)
     }
 
     pub fn set_app_audio_volume(&self, volume: f32) {
@@ -307,41 +323,46 @@ pub fn run_controller(
                 let _ = reply.send(Ok(()));
             }
             Command::StartAppAudio { app_id, reply } => {
-                // Stop any previous app capture before opening the new one.
-                if let Some(mut old) = app_capture.take() {
-                    old.stop();
-                }
-                if let Ok(mut cap) = capture.lock() {
-                    cap.detach_app_audio();
+                if app_capture
+                    .as_ref()
+                    .is_some_and(|cur| cur.app_id() == app_id && cur.is_alive())
+                {
+                    let _ = reply.send(Ok(()));
+                    continue;
                 }
 
+                // Open the replacement capture stream first so switching to an unavailable target
+                // preserves any active working capture without desynchronizing state.
                 let rb = HeapRb::<f32>::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let res = AppAudioCapture::start(&app_id, prod).and_then(|new_cap| {
-                    let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-                    cap.attach_app_audio(cons);
-                    app_capture = Some(new_cap);
+                let res = AppAudioCapture::start(&app_id, prod).and_then(|mut new_cap| {
+                    let alive = new_cap.alive_flag();
+                    let attach_res = capture
+                        .lock()
+                        .map_err(|_| AudioError::LockPoisoned)
+                        .and_then(|mut cap| cap.attach_app_audio(cons, Arc::clone(&alive)));
+                    if let Err(err) = attach_res {
+                        new_cap.stop();
+                        return Err(err);
+                    }
+                    shared.set_app_audio_alive(Some(alive));
+                    let old = app_capture.replace(new_cap);
+                    if let Some(mut old_cap) = old {
+                        old_cap.stop();
+                    }
                     Ok(())
                 });
                 let _ = reply.send(res);
             }
             Command::StopAppAudio(reply) => {
-                if let Some(mut old) = app_capture.take() {
-                    old.stop();
-                }
-                if let Ok(mut cap) = capture.lock() {
-                    cap.detach_app_audio();
-                }
+                stop_app_audio(&mut app_capture, &capture, &shared);
                 let _ = reply.send(Ok(()));
             }
             Command::Shutdown => {
-                if let Some(mut old) = app_capture.take() {
-                    old.stop();
-                }
+                stop_app_audio(&mut app_capture, &capture, &shared);
                 drop(capture_stream.take());
                 drop(playback_stream.take());
                 if let Ok(mut cap) = capture.lock() {
-                    cap.detach_app_audio();
                     cap.detach_consumer();
                     cap.detach_render_ref();
                 }
@@ -349,6 +370,22 @@ pub fn run_controller(
                 break;
             }
         }
+    }
+}
+
+/// Detaches app audio from the mixer first so no stale samples are transmitted while the
+/// capture worker joins and cleans up OS resources.
+fn stop_app_audio(
+    app_capture: &mut Option<AppAudioCapture>,
+    capture: &Mutex<CapturePipeline>,
+    shared: &SharedState,
+) {
+    shared.set_app_audio_alive(None);
+    if let Ok(mut cap) = capture.lock() {
+        cap.detach_app_audio();
+    }
+    if let Some(mut old) = app_capture.take() {
+        old.stop();
     }
 }
 

@@ -50,6 +50,7 @@ type AudioSettingsService interface {
 	StopAppAudio() error
 	SetAppAudioVolume(volume float64) error
 	AppAudioState() (string, float64)
+	SetAppAudioCallback(fn func(activeID string))
 }
 
 type treeNodeKind uint8
@@ -124,7 +125,10 @@ type audioSettingsModalState struct {
 type appAudioPopoverState struct {
 	open       bool
 	loading    bool
+	busy       bool
 	loadGen    uint64
+	opGen      uint64
+	loadError  string
 	apps       []audioengine.AudioApp
 	activeID   string
 	activeName string
@@ -230,14 +234,15 @@ type Window struct {
 	micMuted     bool
 	speakerMuted bool
 
-	inspector         inspectorState
-	connectForm       connectFormState
-	passwordPrompt    passwordPromptState
-	deleteConfirm     deleteBookmarkState
-	audioModal        audioSettingsModalState
-	appAudio          appAudioPopoverState
-	appAudioVolTarget atomic.Uint64
-	paletteState      command.State
+	inspector           inspectorState
+	connectForm         connectFormState
+	passwordPrompt      passwordPromptState
+	deleteConfirm       deleteBookmarkState
+	audioModal          audioSettingsModalState
+	appAudio            appAudioPopoverState
+	appAudioVolTarget   atomic.Uint64
+	appAudioVolFlushing atomic.Bool
+	paletteState        command.State
 
 	pendingToasts []pendingToast
 }
@@ -305,14 +310,40 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 
 // SetAudioControls wires optional live audio device and DSP controls into the window.
 func (w *Window) SetAudioControls(audio AudioSettingsService, store *storage.AudioSettingsStore) {
+	if w.audioService != nil {
+		w.audioService.SetAppAudioCallback(nil)
+	}
 	w.audioService = audio
 	w.audioStore = store
+	if audio == nil {
+		return
+	}
+	activeID, vol := audio.AppAudioState()
+	w.appAudio.activeID = activeID
+	w.appAudio.volume = vol
+	w.appAudio.activeName = appDisplayName(w.appAudio.apps, activeID, w.appAudio.activeName)
+	audio.SetAppAudioCallback(func(nextID string) {
+		w.dispatch(func() {
+			if w.appAudio.busy {
+				return
+			}
+			w.appAudio.activeID = nextID
+			if nextID == "" {
+				w.appAudio.activeName = ""
+			} else {
+				w.appAudio.activeName = appDisplayName(w.appAudio.apps, nextID, w.appAudio.activeName)
+			}
+		})
+	})
 }
 
 // Close cancels in-flight UI tasks, drops future updates, and unsubscribes from service updates.
 func (w *Window) Close() {
 	w.closed.Store(true)
 	w.cancel()
+	if w.audioService != nil {
+		w.audioService.SetAppAudioCallback(nil)
+	}
 	if w.unsubscribe != nil {
 		w.unsubscribe()
 		w.unsubscribe = nil
@@ -669,6 +700,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.inspector.loadingChannel = 0
 		w.inspector.loadError = ""
 		clear(w.inspector.channelCache)
+		w.appAudio.opGen++
+		w.appAudio.busy = false
 		w.appAudio.activeID = ""
 		w.appAudio.activeName = ""
 	}
@@ -677,6 +710,10 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	w.micMuted = snap.MicrophoneMuted
 	w.speakerMuted = snap.SpeakerMuted
 	if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
+		if w.appAudio.activeID != "" || w.appAudio.busy {
+			w.appAudio.opGen++
+			w.appAudio.busy = false
+		}
 		w.appAudio.activeID = ""
 		w.appAudio.activeName = ""
 	}
@@ -1134,6 +1171,11 @@ func (w *Window) toggleAppAudioPopover() {
 		return
 	}
 	w.appAudio.open = true
+	if w.audioService != nil && !w.appAudio.busy {
+		activeID, _ := w.audioService.AppAudioState()
+		w.appAudio.activeID = activeID
+		w.appAudio.activeName = appDisplayName(w.appAudio.apps, activeID, w.appAudio.activeName)
+	}
 	w.refreshAppAudioList()
 }
 
@@ -1142,50 +1184,74 @@ func (w *Window) refreshAppAudioList() {
 	gen := w.appAudio.loadGen
 	if w.audioService == nil {
 		w.appAudio.loading = false
+		w.appAudio.loadError = ""
 		w.appAudio.apps = nil
 		return
 	}
 	w.appAudio.loading = true
+	w.appAudio.loadError = ""
 	svc := w.audioService
 	go func() {
 		apps, err := svc.AudioApps()
-		activeID, vol := svc.AppAudioState()
 		w.dispatch(func() {
 			if w.appAudio.loadGen != gen {
 				return
 			}
 			w.appAudio.loading = false
-			w.appAudio.activeID = activeID
-			w.appAudio.volume = vol
 			if err != nil {
+				w.appAudio.loadError = err.Error()
 				w.notifyError("枚举音频应用失败", err)
 				return
 			}
+			w.appAudio.loadError = ""
 			w.appAudio.apps = apps
-			w.appAudio.activeName = appDisplayName(apps, activeID, w.appAudio.activeName)
+			w.appAudio.activeName = appDisplayName(apps, w.appAudio.activeID, w.appAudio.activeName)
 		})
 	}()
 }
 
 func (w *Window) selectAppAudio(app audioengine.AudioApp) {
-	if app.ID == "" {
+	if app.ID == "" || w.appAudio.busy {
 		return
 	}
 	if app.ID == w.appAudio.activeID {
 		w.stopAppAudio()
 		return
 	}
+	if w.snapshot.Status != ts.StatusConnected {
+		w.notifyError("共享应用音频失败", errors.New("请先连接到语音频道"))
+		return
+	}
 	if w.audioService == nil {
 		w.notifyError("音频引擎未就绪", errors.New("audio engine unavailable"))
 		return
 	}
+
+	w.appAudio.opGen++
+	opGen := w.appAudio.opGen
+	sessionGen := w.snapshot.SessionGen
+	w.appAudio.busy = true
 	svc := w.audioService
 	go func() {
-		if err := svc.StartAppAudio(app.ID); err != nil {
-			w.notifyError("共享应用音频失败", err)
-			return
-		}
+		err := svc.StartAppAudio(app.ID)
+		actualID, _ := svc.AppAudioState()
 		w.dispatch(func() {
+			stale := w.snapshot.SessionGen != sessionGen || w.appAudio.opGen != opGen
+			if w.appAudio.opGen == opGen {
+				w.appAudio.busy = false
+			}
+			if stale {
+				if err == nil && actualID == app.ID && w.snapshot.SessionGen != sessionGen {
+					go func() { _ = svc.StopAppAudio() }()
+				}
+				return
+			}
+			if err != nil {
+				w.appAudio.activeID = actualID
+				w.appAudio.activeName = appDisplayName(w.appAudio.apps, actualID, w.appAudio.activeName)
+				w.notifyError("共享应用音频失败", err)
+				return
+			}
 			w.appAudio.activeID = app.ID
 			w.appAudio.activeName = app.Name
 		})
@@ -1193,18 +1259,33 @@ func (w *Window) selectAppAudio(app audioengine.AudioApp) {
 }
 
 func (w *Window) stopAppAudio() {
+	if w.appAudio.busy {
+		return
+	}
 	if w.audioService == nil {
 		w.appAudio.activeID = ""
 		w.appAudio.activeName = ""
 		return
 	}
+
+	w.appAudio.opGen++
+	opGen := w.appAudio.opGen
+	w.appAudio.busy = true
 	svc := w.audioService
 	go func() {
-		if err := svc.StopAppAudio(); err != nil {
-			w.notifyError("停止共享失败", err)
-			return
-		}
+		err := svc.StopAppAudio()
+		actualID, _ := svc.AppAudioState()
 		w.dispatch(func() {
+			if w.appAudio.opGen != opGen {
+				return
+			}
+			w.appAudio.busy = false
+			if err != nil {
+				w.appAudio.activeID = actualID
+				w.appAudio.activeName = appDisplayName(w.appAudio.apps, actualID, w.appAudio.activeName)
+				w.notifyError("停止共享失败", err)
+				return
+			}
 			w.appAudio.activeID = ""
 			w.appAudio.activeName = ""
 		})
@@ -1212,17 +1293,30 @@ func (w *Window) stopAppAudio() {
 }
 
 func (w *Window) setAppAudioVolume(volume float64) {
+	if math.IsNaN(volume) || math.IsInf(volume, 0) {
+		return
+	}
 	volume = max(0.0, min(1.0, volume))
 	w.appAudio.volume = volume
 	if w.audioService == nil {
 		return
 	}
 	w.appAudioVolTarget.Store(math.Float64bits(volume))
+	if !w.appAudioVolFlushing.CompareAndSwap(false, true) {
+		return
+	}
 	svc := w.audioService
 	go func() {
-		latest := math.Float64frombits(w.appAudioVolTarget.Load())
-		if err := svc.SetAppAudioVolume(latest); err != nil {
-			w.notifyError("调节应用音量失败", err)
+		for {
+			bits := w.appAudioVolTarget.Load()
+			latest := math.Float64frombits(bits)
+			if err := svc.SetAppAudioVolume(latest); err != nil {
+				w.notifyError("调节应用音量失败", err)
+			}
+			w.appAudioVolFlushing.Store(false)
+			if w.appAudioVolTarget.Load() == bits || !w.appAudioVolFlushing.CompareAndSwap(false, true) {
+				return
+			}
 		}
 	}()
 }

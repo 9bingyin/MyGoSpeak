@@ -88,6 +88,8 @@ type Engine interface {
 	StartAppAudio(appID string) error
 	// StopAppAudio stops any active application audio capture.
 	StopAppAudio() error
+	// AppAudioActive reports whether an application audio capture stream is currently alive.
+	AppAudioActive() (bool, error)
 	// SetAppAudioVolume sets the outgoing mix gain (0.0..=1.0) for captured application audio.
 	SetAppAudioVolume(volume float64) error
 	// SetOutputMuted mutes or unmutes playback output inside the audio mixer.

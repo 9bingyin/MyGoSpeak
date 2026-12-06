@@ -31,25 +31,38 @@ impl VoiceEncoder {
         // and expected packet loss percentage is > 0.
         inner.set_inband_fec(true)?;
         inner.set_packet_loss_perc(5)?;
-        Ok(Self {
+        let mut enc = Self {
             inner,
             music_mode: false,
-        })
+        };
+        enc.apply_mode(false)?;
+        Ok(enc)
+    }
+
+    fn apply_mode(&mut self, music: bool) -> Result<(), AudioError> {
+        if music {
+            self.inner.set_signal(Signal::Music)?;
+            self.inner.set_bitrate(Bitrate::Bits(64_000))?;
+        } else {
+            self.inner.set_signal(Signal::Voice)?;
+            self.inner.set_bitrate(Bitrate::Auto)?;
+        }
+        Ok(())
     }
 
     /// Switches between speech-tuned VoIP coding and higher-bitrate music coding when sharing app audio.
-    pub fn set_music_mode(&mut self, music: bool) {
+    pub fn set_music_mode(&mut self, music: bool) -> Result<(), AudioError> {
         if self.music_mode == music {
-            return;
+            return Ok(());
         }
+        self.apply_mode(music)?;
         self.music_mode = music;
-        if music {
-            let _ = self.inner.set_signal(Signal::Music);
-            let _ = self.inner.set_bitrate(Bitrate::Bits(64_000));
-        } else {
-            let _ = self.inner.set_signal(Signal::Voice);
-            let _ = self.inner.set_bitrate(Bitrate::Auto);
-        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn is_music_mode(&self) -> bool {
+        self.music_mode
     }
 
     /// Encodes one 20ms mono f32 frame into `out` (within TeamSpeak's 484-byte payload budget).
@@ -159,6 +172,27 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(decoded.len(), FRAME_SAMPLES);
         assert!(decoded.iter().all(|s| s.is_finite()));
+
+        // Switching to music mode and back must succeed and stay within TeamSpeak's 484-byte budget.
+        enc.set_music_mode(true).unwrap_or_else(|e| panic!("{e}"));
+        assert!(enc.is_music_mode());
+        let mut music_pkt = [0u8; MAX_OPUS_FRAME_BYTES];
+        let nm = enc
+            .encode_frame(&pcm, &mut music_pkt)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(nm > 0 && nm <= MAX_OPUS_FRAME_BYTES);
+        let decoded_music = dec
+            .decode_packet(&music_pkt[..nm])
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(decoded_music.len(), FRAME_SAMPLES);
+        assert!(decoded_music.iter().all(|s| s.is_finite()));
+
+        enc.set_music_mode(false).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!enc.is_music_mode());
+        let nv = enc
+            .encode_frame(&pcm, &mut music_pkt)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(nv > 0 && nv <= MAX_OPUS_FRAME_BYTES);
 
         let fec = dec
             .decode_fec(&pkt2[..n2], FRAME_SAMPLES)

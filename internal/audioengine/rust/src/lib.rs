@@ -191,6 +191,10 @@ impl Engine for NativeAudioEngine {
         self.send_command(Command::StopAppAudio)
     }
 
+    fn app_audio_active(&self) -> Result<bool, Error> {
+        Ok(self.shared.is_app_audio_active())
+    }
+
     fn set_app_audio_volume(&self, volume: f64) -> Result<(), Error> {
         self.shared.set_app_audio_volume(volume as f32);
         Ok(())

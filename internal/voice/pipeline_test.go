@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -40,8 +41,10 @@ type fakeAudioEngine struct {
 	closed           bool
 	audioApps        []audioengine.AudioApp
 	appAudioID       string
+	appAudioActive   bool
 	appAudioVolume   float64
 	appAudioStopCnt  int
+	startAppErr      error
 }
 
 func newFakeAudioEngine() *fakeAudioEngine {
@@ -147,16 +150,26 @@ func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
 }
 func (f *fakeAudioEngine) StartAppAudio(appID string) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.startAppErr != nil {
+		return f.startAppErr
+	}
 	f.appAudioID = appID
-	f.mu.Unlock()
+	f.appAudioActive = true
 	return nil
 }
 func (f *fakeAudioEngine) StopAppAudio() error {
 	f.mu.Lock()
 	f.appAudioID = ""
+	f.appAudioActive = false
 	f.appAudioStopCnt++
 	f.mu.Unlock()
 	return nil
+}
+func (f *fakeAudioEngine) AppAudioActive() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.appAudioActive, nil
 }
 func (f *fakeAudioEngine) SetAppAudioVolume(volume float64) error {
 	f.mu.Lock()
@@ -419,5 +432,55 @@ func TestPipelineAppAudioLifecycleAndDetachCleanup(t *testing.T) {
 	eng.mu.Unlock()
 	if stopCnt == 0 {
 		t.Fatalf("expected Detach to call StopAppAudio on engine")
+	}
+
+	// Detached pipeline must reject StartAppAudio instead of opening an orphan capture.
+	if err := p.StartAppAudio("app:music"); !errors.Is(err, ts.ErrNotConnected) {
+		t.Fatalf("expected ErrNotConnected when detached, got %v", err)
+	}
+	// NaN volume must be rejected while 0.0 is accepted.
+	if err := p.SetAppAudioVolume(math.NaN()); err == nil {
+		t.Fatalf("expected NaN volume to be rejected")
+	}
+	if err := p.SetAppAudioVolume(0.0); err != nil {
+		t.Fatalf("expected 0.0 volume to succeed, got %v", err)
+	}
+	if _, gotVol := p.AppAudioState(); gotVol != 0.0 {
+		t.Fatalf("expected stored volume 0.0, got %v", gotVol)
+	}
+}
+
+func TestPipelineDetectsTargetAppExitAndNotifiesCallback(t *testing.T) {
+	eng := newFakeAudioEngine()
+	tr := newFakeTransport(42)
+
+	p := NewPipeline(eng)
+	changedCh := make(chan string, 4)
+	p.SetAppAudioCallback(func(activeID string) {
+		changedCh <- activeID
+	})
+	p.Attach(tr)
+	defer p.Detach()
+
+	if err := p.StartAppAudio("app:music"); err != nil {
+		t.Fatalf("StartAppAudio: %v", err)
+	}
+
+	// Simulate target app closing inside Rust without explicit StopAppAudio.
+	eng.mu.Lock()
+	eng.appAudioActive = false
+	eng.mu.Unlock()
+
+	p.syncAppAudioLiveness()
+	select {
+	case got := <-changedCh:
+		if got != "" {
+			t.Fatalf("expected empty activeID on natural exit, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for app audio exit callback")
+	}
+	if activeID, _ := p.AppAudioState(); activeID != "" {
+		t.Fatalf("expected activeID cleared after natural exit, got %q", activeID)
 	}
 }

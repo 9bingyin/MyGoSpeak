@@ -67,23 +67,26 @@ type Pipeline struct {
 	micMuted     atomic.Bool
 	speakerMuted atomic.Bool
 
-	// opMu serializes Attach, Detach, ApplySettings, and Close transitions.
+	// opMu serializes Attach, Detach, ApplySettings, Start/StopAppAudio, and Close transitions.
 	opMu sync.Mutex
+	// volMu serializes app audio volume updates without blocking behind device open/close.
+	volMu sync.Mutex
 	// speakingPubMu serializes speaking callback invocations so updates never reorder.
 	speakingPubMu sync.Mutex
 
-	mu              sync.Mutex
-	settings        storage.AudioSettings
-	run             *activeRun
-	onSpeaking      func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel)
-	onError         func(error)
-	speakingLastAt  map[ts.ClientID]time.Time
-	publishedActive map[ts.ClientID]bool
-	publishedLevels map[ts.ClientID]audioengine.SpeakerLevel
-	selfSpeaking    bool
-	selfID          ts.ClientID
-	appAudioID      string
-	appAudioVolume  float64
+	mu               sync.Mutex
+	settings         storage.AudioSettings
+	run              *activeRun
+	onSpeaking       func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel)
+	onError          func(error)
+	onAppAudioChange func(string)
+	speakingLastAt   map[ts.ClientID]time.Time
+	publishedActive  map[ts.ClientID]bool
+	publishedLevels  map[ts.ClientID]audioengine.SpeakerLevel
+	selfSpeaking     bool
+	selfID           ts.ClientID
+	appAudioID       string
+	appAudioVolume   float64
 }
 
 // NewPipeline creates a voice Pipeline backed by a non-nil audioengine.Engine.
@@ -182,24 +185,38 @@ func (p *Pipeline) Stats() (audioengine.Stats, error) {
 	return p.engine.Stats()
 }
 
+// SetAppAudioCallback registers an optional callback invoked when shared app audio stops
+// unexpectedly (e.g. target application exited or session detached).
+func (p *Pipeline) SetAppAudioCallback(fn func(activeID string)) {
+	p.mu.Lock()
+	p.onAppAudioChange = fn
+	p.mu.Unlock()
+}
+
 // AudioApps lists discoverable applications whose audio output can be shared.
 func (p *Pipeline) AudioApps() ([]audioengine.AudioApp, error) {
 	return p.engine.AudioApps()
 }
 
 // StartAppAudio captures audio from appID and mixes it into the outgoing voice stream.
+// Requires an active attached voice session so capture never outlives disconnect.
 func (p *Pipeline) StartAppAudio(appID string) error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
 	p.mu.Lock()
-	vol := p.appAudioVolume
+	attached := p.run != nil
 	p.mu.Unlock()
-
-	if err := p.engine.SetAppAudioVolume(vol); err != nil {
-		return err
+	if !attached {
+		return ts.ErrNotConnected
 	}
+
 	if err := p.engine.StartAppAudio(appID); err != nil {
+		if active, stateErr := p.engine.AppAudioActive(); stateErr == nil && !active {
+			p.mu.Lock()
+			p.appAudioID = ""
+			p.mu.Unlock()
+		}
 		return err
 	}
 
@@ -223,7 +240,13 @@ func (p *Pipeline) StopAppAudio() error {
 
 // SetAppAudioVolume updates the linear mix gain (0.0 to 1.0) for shared application audio.
 func (p *Pipeline) SetAppAudioVolume(volume float64) error {
+	if math.IsNaN(volume) || math.IsInf(volume, 0) {
+		return errors.New("invalid app audio volume")
+	}
 	volume = max(0.0, min(1.0, volume))
+
+	p.volMu.Lock()
+	defer p.volMu.Unlock()
 	if err := p.engine.SetAppAudioVolume(volume); err != nil {
 		return err
 	}
@@ -236,8 +259,22 @@ func (p *Pipeline) SetAppAudioVolume(volume float64) error {
 // AppAudioState returns the currently shared application ID (empty if stopped) and mix volume.
 func (p *Pipeline) AppAudioState() (string, float64) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.appAudioID, p.appAudioVolume
+	id := p.appAudioID
+	vol := p.appAudioVolume
+	p.mu.Unlock()
+
+	if id != "" {
+		if active, err := p.engine.AppAudioActive(); err == nil && !active {
+			p.mu.Lock()
+			if p.appAudioID == id {
+				p.appAudioID = ""
+			}
+			id = p.appAudioID
+			vol = p.appAudioVolume
+			p.mu.Unlock()
+		}
+	}
+	return id, vol
 }
 
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
@@ -324,6 +361,14 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 	if err := p.engine.SetAutoLeveling(settings.AutoLeveling); err != nil {
 		p.emitError(err)
 	}
+	p.volMu.Lock()
+	p.mu.Lock()
+	appVol := p.appAudioVolume
+	p.mu.Unlock()
+	if err := p.engine.SetAppAudioVolume(appVol); err != nil {
+		p.emitError(err)
+	}
+	p.volMu.Unlock()
 
 	var wg sync.WaitGroup
 	wg.Add(3)
@@ -370,7 +415,9 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	_ = p.engine.StopPlayback()
 
 	p.mu.Lock()
+	hadApp := p.appAudioID != ""
 	p.appAudioID = ""
+	appCb := p.onAppAudioChange
 	p.selfSpeaking = false
 	clear(p.speakingLastAt)
 	changed := len(p.publishedActive) > 0 || len(p.publishedLevels) > 0
@@ -379,6 +426,9 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	cb := p.onSpeaking
 	p.mu.Unlock()
 
+	if hadApp && appCb != nil {
+		appCb("")
+	}
 	if changed && cb != nil {
 		p.speakingPubMu.Lock()
 		cb(nil, nil)
@@ -611,6 +661,7 @@ func (p *Pipeline) setSelfSpeaking(speaking bool) {
 }
 
 func (p *Pipeline) pruneAndRefreshSpeakers(now time.Time) {
+	p.syncAppAudioLiveness()
 	levels := p.collectSpeakerLevels()
 	p.mu.Lock()
 	for id, last := range p.speakingLastAt {
@@ -621,6 +672,30 @@ func (p *Pipeline) pruneAndRefreshSpeakers(now time.Time) {
 	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(levels)
 	p.mu.Unlock()
 	p.deliverSpeaking(cb, snap, outLevels)
+}
+
+func (p *Pipeline) syncAppAudioLiveness() {
+	p.mu.Lock()
+	id := p.appAudioID
+	p.mu.Unlock()
+	if id == "" {
+		return
+	}
+	active, err := p.engine.AppAudioActive()
+	if err != nil || active {
+		return
+	}
+
+	p.mu.Lock()
+	var cb func(string)
+	if p.appAudioID == id {
+		p.appAudioID = ""
+		cb = p.onAppAudioChange
+	}
+	p.mu.Unlock()
+	if cb != nil {
+		cb("")
+	}
 }
 
 func (p *Pipeline) nextSpeakingSnapshotLocked(

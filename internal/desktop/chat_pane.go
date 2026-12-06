@@ -246,9 +246,12 @@ func (w *Window) renderAppAudioPopover(c *ui.Context, p palette, t *ui.Theme) {
 
 		if w.appAudio.loading && len(w.appAudio.apps) == 0 {
 			ui.Text(c, "正在扫描音频应用…").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
+		} else if w.appAudio.loadError != "" {
+			ui.Text(c, "枚举失败："+w.appAudio.loadError).FontSize(12).TextColor(t.Danger).Padding(8, 2)
 		} else if len(w.appAudio.apps) == 0 {
 			ui.Text(c, "未发现可捕获的音频应用").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
 		} else {
+			connected := w.snapshot.Status == ts.StatusConnected
 			ui.Scroll(c).FillWidth().MaxHeight(200).Children(func() {
 				ui.Column(c).FillWidth().Gap(3).AlignItems(ui.Stretch).Children(func() {
 					for _, app := range w.appAudio.apps {
@@ -265,6 +268,7 @@ func (w *Window) renderAppAudioPopover(c *ui.Context, p palette, t *ui.Theme) {
 							Padding(6, 8).
 							Radius(6).
 							Label(app.Name).
+							Disabled(w.appAudio.busy || (!connected && !selected)).
 							Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 									ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
@@ -302,14 +306,18 @@ func (w *Window) renderAppAudioPopover(c *ui.Context, p palette, t *ui.Theme) {
 			}
 		})
 
-		if w.micMuted && w.appAudio.activeID != "" {
+		if w.snapshot.Status != ts.StatusConnected {
+			ui.Text(c, "连接语音频道后可开始共享").FontSize(11).TextColor(t.TextMuted)
+		} else if w.micMuted && w.appAudio.activeID != "" {
 			ui.Text(c, "当前已闭麦，应用音频同步静音").FontSize(11).TextColor(t.Warning)
 		} else {
 			ui.Text(c, "绕过降噪与回声消除 · 闭麦时同步静音").FontSize(11).TextColor(t.TextMuted)
 		}
 
 		if w.appAudio.activeID != "" {
-			stopBtn := ui.Button(c.Key("stop-app-audio"), "停止共享").FillWidth()
+			stopBtn := ui.Button(c.Key("stop-app-audio"), "停止共享").
+				FillWidth().
+				Disabled(w.appAudio.busy)
 			if stopBtn.Clicked() {
 				w.stopAppAudio()
 			}
