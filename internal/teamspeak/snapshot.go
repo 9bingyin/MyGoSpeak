@@ -48,6 +48,7 @@ type ServerSnapshot struct {
 	SpeakerMuted    bool
 	Speaking        map[ts.ClientID]bool
 	Messages        []ChatMessage
+	ConnectLogs     []string
 	LastError       string
 }
 

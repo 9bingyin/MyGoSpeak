@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/command"
 	ts "github.com/honeybbq/teamspeak-go"
 
 	"teamspeak-client/internal/audioengine"
@@ -15,7 +17,11 @@ import (
 	"teamspeak-client/internal/teamspeak"
 )
 
-const defaultChannelPaneWidth = 264
+const (
+	defaultSidebarWidth   float32 = 256
+	defaultInspectorWidth float32 = 276
+	topBarHeight          float32 = 52
+)
 
 // Service defines the TeamSpeak session operations consumed by the desktop UI.
 type Service interface {
@@ -29,6 +35,15 @@ type Service interface {
 	SetSpeakerMuted(ctx context.Context, muted bool) error
 	ChannelDetails(ctx context.Context, sessionGen uint64, channelID ts.ChannelID) (ts.Channel, error)
 	OnChange(fn func(teamspeak.ServerSnapshot)) func()
+}
+
+// AudioSettingsService exposes live audio device enumeration, DSP settings, and diagnostics.
+type AudioSettingsService interface {
+	InputDevices() ([]audioengine.Device, error)
+	OutputDevices() ([]audioengine.Device, error)
+	Settings() storage.AudioSettings
+	ApplySettings(settings storage.AudioSettings) error
+	Stats() (audioengine.Stats, error)
 }
 
 type treeNodeKind uint8
@@ -73,13 +88,10 @@ type passwordPromptState struct {
 	password    string
 }
 
-// AudioSettingsService exposes live audio device enumeration, DSP settings, and diagnostics.
-type AudioSettingsService interface {
-	InputDevices() ([]audioengine.Device, error)
-	OutputDevices() ([]audioengine.Device, error)
-	Settings() storage.AudioSettings
-	ApplySettings(settings storage.AudioSettings) error
-	Stats() (audioengine.Stats, error)
+type deleteBookmarkState struct {
+	open         bool
+	bookmarkID   string
+	bookmarkName string
 }
 
 type deviceOption struct {
@@ -102,44 +114,60 @@ type audioSettingsModalState struct {
 	hasStats            bool
 }
 
-type detailDialogState struct {
-	open        bool
-	sessionGen  uint64
-	kind        detailTargetKind
-	channelID   ts.ChannelID
-	clientID    ts.ClientID
-	loading     bool
-	channelInfo *ts.Channel
-	loadError   string
+type inspectorState struct {
+	kind           detailTargetKind
+	sessionGen     uint64
+	channelID      ts.ChannelID
+	clientID       ts.ClientID
+	loadingChannel ts.ChannelID
+	loadError      string
+	channelCache   map[ts.ChannelID]ts.Channel
+}
+
+type pendingToast struct {
+	title string
+	kind  string
 }
 
 type palette struct {
-	railBackground    ui.Color
-	sidebarBackground ui.Color
-	chatBackground    ui.Color
-	subtleBorder      ui.Color
-	activeRowFill     ui.Color
-	composerFill      ui.Color
+	sidebarBg         ui.Color
+	contentBg         ui.Color
+	inspectorBg       ui.Color
+	elevatedBg        ui.Color
+	hairline          ui.Color
+	activeChannelFill ui.Color
+	rowSelectFill     ui.Color
+	dangerSurface     ui.Color
+	warningSurface    ui.Color
+	composerBg        ui.Color
 }
 
 func makePalette(t *ui.Theme) palette {
 	if t.Dark {
 		return palette{
-			railBackground:    t.Background.Mix(ui.RGB(0, 0, 0), 0.35),
-			sidebarBackground: t.Background.Mix(t.Surface, 0.45),
-			chatBackground:    t.Background,
-			subtleBorder:      t.Border.Alpha(0.55),
-			activeRowFill:     t.Accent.Alpha(0.16),
-			composerFill:      t.Surface,
+			sidebarBg:         t.Background.MixOklab(t.Surface, 0.55),
+			contentBg:         t.Background,
+			inspectorBg:       t.Background.MixOklab(t.Surface, 0.45),
+			elevatedBg:        t.Surface.MixOklab(t.Background, 0.25),
+			hairline:          t.Border.Alpha(0.55),
+			activeChannelFill: t.Accent.Alpha(0.16),
+			rowSelectFill:     t.Text.Alpha(0.08),
+			dangerSurface:     t.Danger.Alpha(0.16),
+			warningSurface:    t.Warning.Alpha(0.14),
+			composerBg:        t.Surface,
 		}
 	}
 	return palette{
-		railBackground:    t.Surface.Mix(t.Border, 0.18),
-		sidebarBackground: t.Background.Mix(t.Surface, 0.65),
-		chatBackground:    t.Background,
-		subtleBorder:      t.Border.Alpha(0.7),
-		activeRowFill:     t.Accent.Alpha(0.12),
-		composerFill:      t.Surface,
+		sidebarBg:         t.Background.MixOklab(t.Surface, 0.72),
+		contentBg:         t.Background,
+		inspectorBg:       t.Background.MixOklab(t.Surface, 0.58),
+		elevatedBg:        t.Surface,
+		hairline:          t.Border.Alpha(0.65),
+		activeChannelFill: t.Accent.Alpha(0.11),
+		rowSelectFill:     t.Text.Alpha(0.06),
+		dangerSurface:     t.Danger.Alpha(0.12),
+		warningSurface:    t.Warning.Alpha(0.12),
+		composerBg:        t.Surface,
 	}
 }
 
@@ -160,7 +188,10 @@ type Window struct {
 	savedBookmarks []storage.Bookmark
 	snapshot       teamspeak.ServerSnapshot
 
-	channelPaneWidth float32
+	sidebarOpen    bool
+	sidebarWidth   float32
+	inspectorOpen  bool
+	inspectorWidth float32
 
 	treeState       ui.OutlineState[treeNodeKey]
 	selectedTreeRow int
@@ -173,19 +204,23 @@ type Window struct {
 	chatTab        int
 	privatePeerID  ts.ClientID
 	privatePeer    string
+	unreadPrivate  int
 	chatList       ui.ListState
+	connectLogList ui.ListState
 	composerText   string
 	composerHandle ui.Handle
 
 	micMuted     bool
 	speakerMuted bool
 
+	inspector      inspectorState
 	connectForm    connectFormState
 	passwordPrompt passwordPromptState
-	detailDialog   detailDialogState
+	deleteConfirm  deleteBookmarkState
 	audioModal     audioSettingsModalState
+	paletteState   command.State
 
-	pendingToasts []string
+	pendingToasts []pendingToast
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
@@ -196,22 +231,42 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	w := &Window{
-		service:          service,
-		bookmarks:        bookmarks,
-		rawDispatch:      dispatch,
-		ctx:              ctx,
-		cancel:           cancel,
-		channelPaneWidth: defaultChannelPaneWidth,
-		selectedTreeRow:  -1,
-		seenChannels:     make(map[ts.ChannelID]bool),
-		chatList:         ui.ListState{FollowEnd: true},
+		service:         service,
+		bookmarks:       bookmarks,
+		rawDispatch:     dispatch,
+		ctx:             ctx,
+		cancel:          cancel,
+		sidebarOpen:     true,
+		sidebarWidth:    defaultSidebarWidth,
+		inspectorWidth:  defaultInspectorWidth,
+		selectedTreeRow: -1,
+		seenChannels:    make(map[ts.ChannelID]bool),
+		chatList: ui.ListState{
+			FollowEnd:       true,
+			FollowAnimation: &ui.Smooth,
+		},
+		connectLogList: ui.ListState{
+			FollowEnd: true,
+		},
+		inspector: inspectorState{
+			kind:         detailTargetServer,
+			channelCache: make(map[ts.ChannelID]ts.Channel),
+		},
+		paletteState: command.State{
+			Label:       "快速跳转",
+			Placeholder: "搜索频道、成员、书签或命令…",
+			EmptyText:   "没有匹配项",
+		},
 	}
 	w.treeState.List.Selected = &w.selectedTreeRow
 
 	if bookmarks != nil {
 		loaded, err := bookmarks.Load()
 		if err != nil {
-			w.pendingToasts = append(w.pendingToasts, "读取书签失败："+err.Error())
+			w.pendingToasts = append(w.pendingToasts, pendingToast{
+				title: "读取书签失败：" + err.Error(),
+				kind:  "error",
+			})
 		} else {
 			w.savedBookmarks = loaded
 		}
@@ -254,34 +309,318 @@ func (w *Window) dispatch(fn func()) {
 	})
 }
 
-// View renders the complete three-column desktop interface for MyGo.
+// View renders the Apple HIG native desktop interface for MyGo.
 func (w *Window) View(c *ui.Context) {
-	if len(w.pendingToasts) > 0 {
-		for _, msg := range w.pendingToasts {
-			c.Toast(msg)
-		}
-		w.pendingToasts = nil
-	}
+	c.SetMenuPresentation(ui.PopoverMenus)
+	w.flushToasts(c)
+	w.handleShortcuts(c)
 
 	p := makePalette(c.Theme())
 
-	ui.Row(c).Fill().Background(p.chatBackground).Children(func() {
-		w.renderServerRail(c, p)
+	renderMainAndInspector := func() {
+		if w.inspectorOpen {
+			ui.Split(c.Key("content-inspector-split"), &w.inspectorWidth,
+				func() { w.renderMainWorkspace(c, p) },
+				func() { w.renderInspector(c, p) },
+			).SplitSecond().
+				SplitReset(defaultInspectorWidth).
+				SplitLimits(ui.SplitLimits{
+					FirstMin:  380,
+					SecondMin: 240,
+					SecondMax: 360,
+				}).Fill()
+			return
+		}
+		w.renderMainWorkspace(c, p)
+	}
 
-		ui.Split(c, &w.channelPaneWidth,
-			func() { w.renderChannelColumn(c, p) },
-			func() { w.renderChatPane(c, p) },
-		).Grow(1).FillHeight().SplitLimits(ui.SplitLimits{
-			FirstMin:  210,
-			FirstMax:  380,
-			SecondMin: 360,
-		})
+	ui.Box(c).Fill().Background(p.contentBg).Children(func() {
+		if w.sidebarOpen {
+			secondMin := float32(400)
+			if w.inspectorOpen {
+				secondMin = 380 + 1 + 240
+			}
+			ui.Split(c.Key("sidebar-main-split"), &w.sidebarWidth,
+				func() { w.renderSidebar(c, p) },
+				renderMainAndInspector,
+			).SplitReset(defaultSidebarWidth).
+				SplitLimits(ui.SplitLimits{
+					FirstMin:  210,
+					FirstMax:  360,
+					SecondMin: secondMin,
+				}).Fill()
+		} else {
+			renderMainAndInspector()
+		}
 	})
 
 	w.renderConnectModal(c)
 	w.renderChannelPasswordModal(c)
-	w.renderDetailModal(c)
 	w.renderAudioSettingsModal(c)
+	w.renderDeleteBookmarkAlert(c)
+	w.renderCommandPalette(c)
+	w.renderToastViewport(c, p)
+}
+
+func (w *Window) flushToasts(c *ui.Context) {
+	if len(w.pendingToasts) == 0 {
+		return
+	}
+	for _, item := range w.pendingToasts {
+		c.AddToast(ui.Toast{
+			Title: item.title,
+			Type:  item.kind,
+		})
+	}
+	w.pendingToasts = nil
+}
+
+func (w *Window) renderToastViewport(c *ui.Context, p palette) {
+	t := c.Theme()
+	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
+		viewport.Padding(16).AlignItems(ui.End).Gap(8)
+		for _, item := range toasts {
+			toast := ui.ToastBase(c, item)
+			borderColor := p.hairline
+			if item.Type == "error" {
+				borderColor = t.Danger.Alpha(0.45)
+			}
+			toast.Root.Row().
+				AlignItems(ui.Center).
+				Gap(10).
+				Padding(10, 14).
+				MaxWidth(380).
+				Radius(10).
+				Background(p.elevatedBg).
+				Border(1, borderColor).
+				Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.16)).
+				Transition(ui.ElementTransition{
+					Enter: &ui.Motion{Y: 8},
+					Exit:  &ui.Motion{Y: 4},
+				}).
+				Children(func() {
+					if item.Type == "error" {
+						ui.Icon(c, iconAlert).FontSize(15).TextColor(t.Danger).Shrink(0)
+					}
+					ui.Text(c, item.Title).FontSize(13).Grow(1)
+					toast.CloseButton().
+						Size(22, 22).
+						Radius(6).
+						Center().
+						Label("关闭提示").
+						Children(func() {
+							ui.Icon(c, iconClose).FontSize(12).TextColor(t.TextMuted)
+						})
+				})
+		}
+	})
+}
+
+func (w *Window) handleShortcuts(c *ui.Context) {
+	if w.hasBlockingOverlay() {
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyN) {
+		w.openConnectDialog(nil)
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyComma) {
+		w.openAudioSettings()
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyI) {
+		w.toggleInspector()
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyB) {
+		w.sidebarOpen = !w.sidebarOpen
+		return
+	}
+	if c.FocusTakesText() {
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyK) {
+		w.paletteState.Open = true
+		return
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyM) {
+		w.micMuted = !w.micMuted
+		w.setMicrophoneMuted(w.micMuted)
+		return
+	}
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyD) {
+		w.speakerMuted = !w.speakerMuted
+		w.setSpeakerMuted(w.speakerMuted)
+		return
+	}
+}
+
+func (w *Window) hasBlockingOverlay() bool {
+	return w.connectForm.open ||
+		w.passwordPrompt.open ||
+		w.audioModal.open ||
+		w.deleteConfirm.open ||
+		w.paletteState.Open
+}
+
+func (w *Window) renderCommandPalette(c *ui.Context) {
+	items := w.buildCommandItems()
+	id, chosen := command.Palette(c, &w.paletteState, items)
+	if !chosen {
+		return
+	}
+	w.runCommand(id)
+}
+
+func (w *Window) buildCommandItems() []command.Item {
+	items := make([]command.Item, 0, len(w.savedBookmarks)+16)
+	connected := w.snapshot.Status == ts.StatusConnected
+
+	items = append(items,
+		command.Item{
+			ID:       "action:connect",
+			Title:    "连接服务器…",
+			Keywords: "connect server bookmark 连接",
+			Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyN},
+		},
+		command.Item{
+			ID:       "action:audio",
+			Title:    "音频设置…",
+			Keywords: "audio mic speaker rnnoise 麦克风 扬声器",
+			Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyComma},
+		},
+		command.Item{
+			ID:       "action:toggle-mic",
+			Title:    ternaryString(w.micMuted, "取消闭麦", "闭麦"),
+			Keywords: "mute mic microphone 麦克风",
+			Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyM},
+		},
+		command.Item{
+			ID:       "action:toggle-speaker",
+			Title:    ternaryString(w.speakerMuted, "取消静音", "静音"),
+			Keywords: "deafen speaker output 扬声器",
+			Shortcut: command.Shortcut{Mods: ui.Cmd | ui.Shift, Key: ui.KeyD},
+		},
+		command.Item{
+			ID:       "action:toggle-sidebar",
+			Title:    ternaryString(w.sidebarOpen, "隐藏侧边栏", "显示侧边栏"),
+			Keywords: "sidebar navigation 侧边栏",
+			Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyB},
+		},
+		command.Item{
+			ID:       "action:toggle-inspector",
+			Title:    ternaryString(w.inspectorOpen, "隐藏检查器", "显示检查器"),
+			Keywords: "inspector details info 详情",
+			Shortcut: command.Shortcut{Mods: ui.Cmd, Key: ui.KeyI},
+		},
+	)
+
+	connecting := w.snapshot.Status == ts.StatusConnecting || w.snapshot.Reconnecting
+	if (w.snapshot.HasLastConnect || w.currentBookmark() != nil) && !connecting {
+		items = append(items, command.Item{
+			ID:       "action:reconnect",
+			Title:    "重新连接当前服务器",
+			Keywords: "reconnect retry 重连",
+		})
+	}
+	if connected || connecting {
+		items = append(items, command.Item{
+			ID:       "action:disconnect",
+			Title:    "断开连接",
+			Keywords: "disconnect leave 断开",
+		})
+	}
+
+	for _, bm := range w.savedBookmarks {
+		name := bookmarkDisplayName(bm)
+		items = append(items, command.Item{
+			ID:       "bookmark:" + bm.ID,
+			Title:    "连接书签：" + name,
+			Detail:   bm.Address,
+			Keywords: "bookmark server " + bm.Address + " " + bm.Nickname,
+		})
+	}
+
+	if connected {
+		for _, ch := range w.snapshot.View.Channels() {
+			detail := "加入频道"
+			if ch.ID == w.snapshot.SelfChannelID {
+				detail = "当前所在频道"
+			}
+			items = append(items, command.Item{
+				ID:       fmt.Sprintf("channel:%d", ch.ID),
+				Title:    "# " + ch.Name,
+				Detail:   detail,
+				Keywords: "channel join 频道 " + ch.Topic,
+			})
+		}
+		for _, m := range w.snapshot.View.Clients() {
+			if m.ID == w.snapshot.SelfID {
+				continue
+			}
+			chName := ""
+			if ch, ok := w.snapshot.View.Channel(m.ChannelID); ok {
+				chName = ch.Name
+			}
+			items = append(items, command.Item{
+				ID:       fmt.Sprintf("member:%d", m.ID),
+				Title:    "@ " + m.Nickname,
+				Detail:   ternaryString(chName != "", "私聊 · "+chName, "发起私聊"),
+				Keywords: "member user pm chat 成员 私聊 " + chName,
+			})
+		}
+	}
+
+	return items
+}
+
+func (w *Window) runCommand(id string) {
+	switch {
+	case id == "action:connect":
+		w.openConnectDialog(nil)
+	case id == "action:audio":
+		w.openAudioSettings()
+	case id == "action:toggle-mic":
+		w.micMuted = !w.micMuted
+		w.setMicrophoneMuted(w.micMuted)
+	case id == "action:toggle-speaker":
+		w.speakerMuted = !w.speakerMuted
+		w.setSpeakerMuted(w.speakerMuted)
+	case id == "action:toggle-sidebar":
+		w.sidebarOpen = !w.sidebarOpen
+	case id == "action:toggle-inspector":
+		w.toggleInspector()
+	case id == "action:reconnect":
+		if bm := w.currentBookmark(); bm != nil {
+			w.connectBookmark(*bm)
+		} else {
+			w.reconnect()
+		}
+	case id == "action:disconnect":
+		w.disconnect()
+	case strings.HasPrefix(id, "bookmark:"):
+		bmID := strings.TrimPrefix(id, "bookmark:")
+		for _, bm := range w.savedBookmarks {
+			if bm.ID == bmID {
+				w.connectBookmark(bm)
+				return
+			}
+		}
+	case strings.HasPrefix(id, "channel:"):
+		var cid uint64
+		if _, err := fmt.Sscanf(id, "channel:%d", &cid); err == nil {
+			if ch, ok := w.snapshot.View.Channel(ts.ChannelID(cid)); ok {
+				w.requestJoinChannel(ch)
+			}
+		}
+	case strings.HasPrefix(id, "member:"):
+		var cid uint16
+		if _, err := fmt.Sscanf(id, "member:%d", &cid); err == nil {
+			if member, ok := w.snapshot.View.Client(ts.ClientID(cid)); ok {
+				w.openPrivateChat(member)
+			}
+		}
+	}
 }
 
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
@@ -292,6 +631,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.lastSeenMsgID = 0
 		w.privatePeerID = 0
 		w.privatePeer = ""
+		w.unreadPrivate = 0
 		if w.chatTab == 2 {
 			w.chatTab = 0
 		}
@@ -299,9 +639,14 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		clear(w.seenChannels)
 		w.treeState.Generation++
 		w.passwordPrompt.open = false
-		if w.detailDialog.open && w.detailDialog.sessionGen != snap.SessionGen {
-			w.detailDialog.open = false
-		}
+
+		w.inspector.kind = detailTargetServer
+		w.inspector.sessionGen = snap.SessionGen
+		w.inspector.channelID = 0
+		w.inspector.clientID = 0
+		w.inspector.loadingChannel = 0
+		w.inspector.loadError = ""
+		clear(w.inspector.channelCache)
 	}
 
 	w.snapshot = snap
@@ -329,7 +674,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		}
 	}
 
-	// Automatically surface the latest incoming private conversation peer by message ID.
+	// Track incoming private messages by monotonic message ID.
 	for _, msg := range snap.Messages {
 		if msg.ID <= w.lastSeenMsgID {
 			continue
@@ -342,6 +687,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 			} else if w.privatePeerID == msg.PeerID && msg.PeerName != "" {
 				w.privatePeer = msg.PeerName
 			}
+			if w.chatTab != 2 && msg.SenderID != snap.SelfID {
+				w.unreadPrivate++
+			}
 		}
 	}
 }
@@ -351,7 +699,10 @@ func (w *Window) notifyError(prefix string, err error) {
 		return
 	}
 	w.dispatch(func() {
-		w.pendingToasts = append(w.pendingToasts, fmt.Sprintf("%s：%v", prefix, err))
+		w.pendingToasts = append(w.pendingToasts, pendingToast{
+			title: fmt.Sprintf("%s：%v", prefix, err),
+			kind:  "error",
+		})
 	})
 }
 
@@ -483,6 +834,7 @@ func (w *Window) openPrivateChat(member ts.ClientEntry) {
 	w.privatePeerID = member.ID
 	w.privatePeer = member.Nickname
 	w.chatTab = 2
+	w.unreadPrivate = 0
 }
 
 func (w *Window) openConnectDialog(existing *storage.Bookmark) {
@@ -513,27 +865,114 @@ func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 	}
 }
 
-func (w *Window) openDetailForSelection() {
+func (w *Window) requestDeleteBookmark(bm storage.Bookmark) {
+	w.deleteConfirm = deleteBookmarkState{
+		open:         true,
+		bookmarkID:   bm.ID,
+		bookmarkName: bookmarkDisplayName(bm),
+	}
+}
+
+func (w *Window) deleteBookmark(id string) {
+	next := slices.DeleteFunc(slices.Clone(w.savedBookmarks), func(b storage.Bookmark) bool {
+		return b.ID == id
+	})
+	w.saveBookmarks(next)
+}
+
+func (w *Window) toggleInspector() {
+	if w.inspectorOpen {
+		w.inspectorOpen = false
+		return
+	}
+	w.syncInspectorWithSelection()
+	w.inspectorOpen = true
+}
+
+func (w *Window) syncInspectorWithSelection() {
 	if w.selectedTreeRow >= 0 && w.selectedTreeRow < w.treeState.Rows() {
 		item := w.treeState.Item(w.selectedTreeRow)
 		switch item.kind {
 		case treeNodeChannel:
-			w.openChannelDetail(item.channelID)
+			w.inspectChannel(item.channelID)
 			return
 		case treeNodeMember:
-			w.openMemberDetail(item.clientID)
+			w.inspectMember(item.clientID)
 			return
 		}
 	}
-	w.openServerDetail()
+	w.inspectServer()
 }
 
-func (w *Window) openServerDetail() {
-	w.detailDialog = detailDialogState{
-		open:       true,
-		sessionGen: w.snapshot.SessionGen,
-		kind:       detailTargetServer,
+func (w *Window) inspectServer() {
+	w.inspector.kind = detailTargetServer
+	w.inspector.sessionGen = w.snapshot.SessionGen
+	w.inspector.channelID = 0
+	w.inspector.clientID = 0
+	w.inspector.loadingChannel = 0
+	w.inspector.loadError = ""
+}
+
+func (w *Window) inspectMember(clientID ts.ClientID) {
+	w.inspector.kind = detailTargetMember
+	w.inspector.sessionGen = w.snapshot.SessionGen
+	w.inspector.clientID = clientID
+	w.inspector.channelID = 0
+	w.inspector.loadingChannel = 0
+	w.inspector.loadError = ""
+}
+
+func (w *Window) inspectChannel(channelID ts.ChannelID) {
+	gen := w.snapshot.SessionGen
+	w.inspector.kind = detailTargetChannel
+	w.inspector.sessionGen = gen
+	w.inspector.channelID = channelID
+	w.inspector.clientID = 0
+	w.inspector.loadError = ""
+
+	if _, cached := w.inspector.channelCache[channelID]; cached || w.snapshot.Status != ts.StatusConnected {
+		w.inspector.loadingChannel = 0
+		return
 	}
+	if w.inspector.loadingChannel == channelID {
+		return
+	}
+	w.inspector.loadingChannel = channelID
+
+	ctx := w.ctx
+	go func() {
+		info, err := w.service.ChannelDetails(ctx, gen, channelID)
+		w.dispatch(func() {
+			if w.snapshot.SessionGen != gen {
+				return
+			}
+			if w.inspector.loadingChannel == channelID {
+				w.inspector.loadingChannel = 0
+			}
+			if err != nil {
+				if w.inspector.kind == detailTargetChannel && w.inspector.channelID == channelID {
+					w.inspector.loadError = err.Error()
+				}
+				return
+			}
+			w.inspector.channelCache[channelID] = info
+		})
+	}()
+}
+
+func (w *Window) openServerInspector() {
+	w.inspectServer()
+	w.inspectorOpen = true
+}
+
+func (w *Window) openChannelInspector(channelID ts.ChannelID) {
+	w.inspectChannel(channelID)
+	w.inspectorOpen = true
+}
+
+func (w *Window) openMemberInspector(clientID ts.ClientID) {
+	w.inspectMember(clientID)
+	w.inspectorOpen = true
 }
 
 func (w *Window) openAudioSettings() {
@@ -721,48 +1160,6 @@ func labelForDeviceID(opts []deviceOption, id string) string {
 	return defaultDeviceOptionLabel
 }
 
-func (w *Window) openMemberDetail(clientID ts.ClientID) {
-	w.detailDialog = detailDialogState{
-		open:       true,
-		sessionGen: w.snapshot.SessionGen,
-		kind:       detailTargetMember,
-		clientID:   clientID,
-	}
-}
-
-func (w *Window) openChannelDetail(channelID ts.ChannelID) {
-	gen := w.snapshot.SessionGen
-	w.detailDialog = detailDialogState{
-		open:       true,
-		sessionGen: gen,
-		kind:       detailTargetChannel,
-		channelID:  channelID,
-		loading:    w.snapshot.Status == ts.StatusConnected,
-	}
-	if w.snapshot.Status != ts.StatusConnected {
-		return
-	}
-
-	ctx := w.ctx
-	go func() {
-		info, err := w.service.ChannelDetails(ctx, gen, channelID)
-		w.dispatch(func() {
-			if !w.detailDialog.open ||
-				w.detailDialog.sessionGen != gen ||
-				w.detailDialog.kind != detailTargetChannel ||
-				w.detailDialog.channelID != channelID {
-				return
-			}
-			w.detailDialog.loading = false
-			if err != nil {
-				w.detailDialog.loadError = err.Error()
-				return
-			}
-			w.detailDialog.channelInfo = &info
-		})
-	}()
-}
-
 func (w *Window) saveBookmarks(next []storage.Bookmark) {
 	w.savedBookmarks = next
 	if w.bookmarks == nil {
@@ -785,6 +1182,13 @@ func (w *Window) currentBookmark() *storage.Bookmark {
 	return nil
 }
 
+func bookmarkDisplayName(bm storage.Bookmark) string {
+	if bm.Name != "" {
+		return bm.Name
+	}
+	return bm.Address
+}
+
 func statusDotColor(t *ui.Theme, status ts.Status, reconnecting bool) ui.Color {
 	switch {
 	case status == ts.StatusConnected:
@@ -799,12 +1203,19 @@ func statusDotColor(t *ui.Theme, status ts.Status, reconnecting bool) ui.Color {
 func statusLabel(status ts.Status, reconnecting bool) string {
 	switch {
 	case status == ts.StatusConnected:
-		return "在线"
+		return "已连接"
 	case reconnecting:
-		return "重连中"
+		return "正在重连…"
 	case status == ts.StatusConnecting:
-		return "连接中"
+		return "正在连接…"
 	default:
-		return "离线"
+		return "未连接"
 	}
+}
+
+func ternaryString(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
 }

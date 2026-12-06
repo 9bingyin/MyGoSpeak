@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -44,11 +45,13 @@ type Session struct {
 	bookmarkID      string
 	address         string
 	nickname        string
+	connecting      bool
 	reconnecting    bool
 	microphoneMuted bool
 	speakerMuted    bool
 	speaking        map[ts.ClientID]bool
 	lastError       string
+	connectLogs     []string
 	nextMessageID   uint64
 	messages        []ChatMessage
 	nextListenerID  uint64
@@ -121,11 +124,15 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		SpeakerMuted:    s.speakerMuted,
 		Speaking:        maps.Clone(s.speaking),
 		Messages:        slices.Clone(s.messages),
+		ConnectLogs:     slices.Clone(s.connectLogs),
 		LastError:       s.lastError,
 	}
 
 	if s.client != nil {
 		snap.Status = s.client.Status()
+		if s.connecting && snap.Status == ts.StatusDisconnected {
+			snap.Status = ts.StatusConnecting
+		}
 		snap.View = s.client.View()
 		snap.SelfID = s.client.ClientID()
 		snap.SelfChannelID = s.client.ChannelID()
@@ -133,6 +140,8 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 			snap.RoundTrip = rtt.Mean
 			snap.HasRoundTrip = true
 		}
+	} else if s.connecting {
+		snap.Status = ts.StatusConnecting
 	}
 	return snap
 }
@@ -181,12 +190,37 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		return err
 	}
 
-	id, err := s.identities.LoadOrCreate(ctx)
+	connectCtx, connectCancel := context.WithCancel(ctx)
+	defer connectCancel()
+
+	s.mu.Lock()
+	s.generation++
+	gen := s.generation
+	s.connectCancel = connectCancel
+	s.syncedSession = 0
+	s.hasLastParams = true
+	s.lastParams = params
+	s.bookmarkID = params.BookmarkID
+	s.address = address
+	s.nickname = nickname
+	s.connecting = true
+	s.reconnecting = false
+	s.speaking = nil
+	s.lastError = ""
+	s.messages = nil
+	s.connectLogs = nil
+	s.mu.Unlock()
+	s.notify()
+
+	id, err := s.identities.LoadOrCreate(connectCtx)
 	if err != nil {
+		s.failConnectSetup(gen, err)
 		return err
 	}
 
+	logger := s.newConnectLogger(gen)
 	opts := []tsclient.Option{
+		tsclient.WithLogger(logger),
 		tsclient.WithReconnect(tsclient.ReconnectOptions{}),
 	}
 	if params.ServerPassword != "" {
@@ -198,30 +232,20 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 
 	cli, err := tsclient.New(id, address, nickname, opts...)
 	if err != nil {
+		s.failConnectSetup(gen, err)
 		return err
 	}
 
 	sessionCtx, sessionCancel := context.WithCancel(context.Background())
-	connectCtx, connectCancel := context.WithCancel(ctx)
-	defer connectCancel()
 
 	s.mu.Lock()
-	s.generation++
-	gen := s.generation
+	if s.generation != gen {
+		s.mu.Unlock()
+		sessionCancel()
+		return context.Canceled
+	}
 	s.client = cli
 	s.sessionCancel = sessionCancel
-	s.connectCancel = connectCancel
-	s.syncedSession = 0
-	s.hasLastParams = true
-	s.lastParams = params
-	s.bookmarkID = params.BookmarkID
-	s.address = address
-	s.nickname = nickname
-	s.reconnecting = false
-	s.speaking = nil
-	s.lastError = ""
-	s.messages = nil
-	s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("正在连接到 %s…", address))
 	s.mu.Unlock()
 
 	s.bindClientEvents(cli, gen, sessionCtx)
@@ -234,12 +258,22 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		s.connectCancel = nil
 	}
 	stillActive := s.generation == gen && s.client == cli
+	if stillActive {
+		s.connecting = false
+	}
 	if err != nil {
 		if stillActive {
 			s.client = nil
 			s.sessionCancel = nil
-			s.lastError = err.Error()
 			s.reconnecting = false
+			if errors.Is(err, context.Canceled) {
+				s.bookmarkID = ""
+				s.address = ""
+				s.lastError = ""
+				s.connectLogs = nil
+			} else {
+				s.lastError = err.Error()
+			}
 		}
 		s.mu.Unlock()
 		sessionCancel()
@@ -284,11 +318,17 @@ func (s *Session) disconnectLocked(ctx context.Context) error {
 	s.mu.Lock()
 	cli := s.client
 	sessionCancel := s.sessionCancel
+	wasActive := cli != nil || s.connecting || s.reconnecting || s.address != "" || len(s.messages) > 0
 	s.client = nil
 	s.sessionCancel = nil
 	s.connectCancel = nil
+	s.connecting = false
 	s.reconnecting = false
+	s.bookmarkID = ""
+	s.address = ""
 	s.speaking = nil
+	s.messages = nil
+	s.connectLogs = nil
 	s.lastError = ""
 	s.mu.Unlock()
 
@@ -297,12 +337,13 @@ func (s *Session) disconnectLocked(ctx context.Context) error {
 	}
 	s.voice.DetachClient(cli)
 
-	if cli == nil {
-		return nil
+	var err error
+	if cli != nil {
+		err = cli.Disconnect(ctx)
 	}
-
-	err := cli.Disconnect(ctx)
-	s.notify()
+	if wasActive {
+		s.notify()
+	}
 	return err
 }
 
@@ -409,6 +450,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			s.mu.Unlock()
 			return
 		}
+		s.connecting = false
 		s.reconnecting = false
 		s.lastError = ""
 		s.appendSystemLocked(ts.TextMessageTargetServer, "已连接到服务器")
@@ -581,4 +623,63 @@ func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
 		SentAt: time.Now(),
 		System: true,
 	})
+}
+
+func (s *Session) failConnectSetup(gen uint64, err error) {
+	s.mu.Lock()
+	if s.generation == gen {
+		s.connecting = false
+		s.reconnecting = false
+		if errors.Is(err, context.Canceled) {
+			s.bookmarkID = ""
+			s.address = ""
+			s.lastError = ""
+			s.connectLogs = nil
+		} else {
+			s.lastError = err.Error()
+		}
+	}
+	s.mu.Unlock()
+	s.notify()
+}
+
+type logLineWriter struct {
+	emit func(string)
+}
+
+func (w logLineWriter) Write(p []byte) (int, error) {
+	for line := range strings.SplitSeq(strings.TrimRight(string(p), "\r\n"), "\n") {
+		if line != "" {
+			w.emit(line)
+		}
+	}
+	return len(p), nil
+}
+
+func (s *Session) newConnectLogger(gen uint64) *slog.Logger {
+	handler := slog.NewTextHandler(logLineWriter{
+		emit: func(line string) {
+			s.appendConnectLog(gen, line)
+		},
+	}, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+				return slog.String(slog.TimeKey, a.Value.Time().Format("15:04:05.000"))
+			}
+			return a
+		},
+	})
+	return slog.New(handler)
+}
+
+func (s *Session) appendConnectLog(gen uint64, line string) {
+	s.mu.Lock()
+	if s.generation != gen || (!s.connecting && !s.reconnecting) {
+		s.mu.Unlock()
+		return
+	}
+	s.connectLogs = append(s.connectLogs, line)
+	s.mu.Unlock()
+	s.notify()
 }

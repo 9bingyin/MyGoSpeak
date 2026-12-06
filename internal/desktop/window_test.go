@@ -352,18 +352,21 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 	}
 	svc.mu.Unlock()
 
-	// Open the on-demand detail modal via the info button.
-	if err := tester.Click("查看详情"); err != nil {
-		t.Fatalf("click detail button: %v", err)
+	// Toggle the on-demand right-hand inspector via the toolbar button.
+	if err := tester.Click("显示检查器"); err != nil {
+		t.Fatalf("open inspector: %v", err)
 	}
-	if _, ok := tester.Find("服务器详情"); !ok {
-		t.Fatalf("expected server detail modal to open")
+	if !win.inspectorOpen {
+		t.Fatalf("expected inspector to open")
 	}
-	if err := tester.Click("关闭"); err != nil {
-		t.Fatalf("close detail modal: %v", err)
+	if _, ok := tester.Find("服务器信息"); !ok {
+		t.Fatalf("expected server inspector heading to render")
 	}
-	if win.detailDialog.open {
-		t.Fatalf("expected detail modal closed")
+	if err := tester.Click("关闭检查器"); err != nil {
+		t.Fatalf("close inspector: %v", err)
+	}
+	if win.inspectorOpen {
+		t.Fatalf("expected inspector to close")
 	}
 }
 
@@ -582,5 +585,136 @@ func TestWindowSessionSwitchResetsPrivatePeerAndSendFailurePreservesDraft(t *tes
 
 	if win.privatePeerID != 0 || win.chatTab == 2 {
 		t.Fatalf("expected session switch to reset private peer, got peer=%d tab=%d", win.privatePeerID, win.chatTab)
+	}
+}
+
+func TestWindowHIGSidebarShortcutsPaletteAndDeleteAlert(t *testing.T) {
+	bookmarks := storage.NewBookmarkStore(t.TempDir())
+	initialBM := []storage.Bookmark{
+		{ID: "bm-1", Name: "Work TS", Address: "ts.work.local:9987", Nickname: "Alice"},
+	}
+	if err := bookmarks.Save(initialBM); err != nil {
+		t.Fatalf("seed bookmarks: %v", err)
+	}
+
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
+	win, tester, flush := newTestHarness(svc, bookmarks)
+	defer win.Close()
+
+	// Welcome view should surface saved bookmarks directly for one-click connection.
+	if _, ok := tester.Find("已保存的服务器"); !ok {
+		t.Fatalf("expected saved bookmarks section in welcome view")
+	}
+	if _, ok := tester.Find("Work TS"); !ok {
+		t.Fatalf("expected seeded bookmark in welcome view")
+	}
+
+	// Toggle sidebar and inspector via toolbar & shortcuts.
+	if err := tester.Click("隐藏侧边栏"); err != nil {
+		t.Fatalf("hide sidebar: %v", err)
+	}
+	if win.sidebarOpen {
+		t.Fatalf("expected sidebar closed")
+	}
+	tester.Key(ui.Cmd, ui.KeyB)
+	if !win.sidebarOpen {
+		t.Fatalf("expected Cmd+B to reopen sidebar")
+	}
+
+	tester.Key(ui.Cmd, ui.KeyI)
+	if !win.inspectorOpen {
+		t.Fatalf("expected Cmd+I to open inspector")
+	}
+	tester.Key(ui.Cmd, ui.KeyI)
+	if win.inspectorOpen {
+		t.Fatalf("expected Cmd+I to close inspector")
+	}
+
+	// Open command palette with Cmd+K and close with Escape.
+	tester.Key(ui.Cmd, ui.KeyK)
+	if !win.paletteState.Open {
+		t.Fatalf("expected Cmd+K to open command palette")
+	}
+	tester.Key(0, ui.KeyEscape)
+	if win.paletteState.Open {
+		t.Fatalf("expected Escape to close command palette")
+	}
+
+	// Destructive delete alert must default to Cancel on Enter (Apple HIG),
+	// and only delete when explicitly clicking "删除".
+	win.requestDeleteBookmark(initialBM[0])
+	flush()
+	if !win.deleteConfirm.open {
+		t.Fatalf("expected delete confirmation alert open")
+	}
+	tester.Key(0, ui.KeyEnter)
+	if len(win.savedBookmarks) != 1 {
+		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.savedBookmarks))
+	}
+
+	win.requestDeleteBookmark(initialBM[0])
+	flush()
+	if err := tester.Click("删除"); err != nil {
+		t.Fatalf("click destructive delete button: %v", err)
+	}
+	if len(win.savedBookmarks) != 0 {
+		t.Fatalf("expected bookmark deleted, got %+v", win.savedBookmarks)
+	}
+}
+
+func TestWindowConnectingShowsRawDebugLogsAndDisconnectReturnsWelcome(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		SessionGen: 1,
+		Address:    "voice01.example.com",
+		Nickname:   "Alice",
+		Status:     ts.StatusConnecting,
+		ConnectLogs: []string{
+			`time=22:55:01.000 level=DEBUG msg="trying tsdns direct" domain=voice01.example.com`,
+		},
+	})
+
+	win, tester, flush := newTestHarness(svc, nil)
+	defer win.Close()
+
+	if _, ok := tester.Find("正在连接到 voice01.example.com"); !ok {
+		t.Fatalf("expected connecting progress header")
+	}
+	if _, ok := tester.Find(`time=22:55:01.000 level=DEBUG msg="trying tsdns direct" domain=voice01.example.com`); !ok {
+		t.Fatalf("expected raw debug log line to render while connecting")
+	}
+	if _, ok := tester.Find("重新连接"); ok {
+		t.Fatalf("must not display '重新连接' during initial connection")
+	}
+
+	// Simulate connected state with chat messages, then disconnect: must return to welcome screen.
+	svc.publish(teamspeak.ServerSnapshot{
+		SessionGen: 1,
+		Address:    "voice01.example.com",
+		Nickname:   "Alice",
+		Status:     ts.StatusConnected,
+		Messages: []teamspeak.ChatMessage{
+			{ID: 1, Target: ts.TextMessageTargetChannel, SenderName: "Bob", Body: "hello", SentAt: time.Now()},
+		},
+	})
+	flush()
+	if _, ok := tester.Find("hello"); !ok {
+		t.Fatalf("expected chat message while connected")
+	}
+
+	svc.publish(teamspeak.ServerSnapshot{
+		SessionGen:     1,
+		HasLastConnect: true,
+		Status:         ts.StatusDisconnected,
+		Messages: []teamspeak.ChatMessage{
+			{ID: 1, Target: ts.TextMessageTargetChannel, SenderName: "Bob", Body: "hello", SentAt: time.Now()},
+		},
+	})
+	flush()
+
+	if _, ok := tester.Find("连接服务器"); !ok {
+		t.Fatalf("expected disconnected state to return to welcome view")
+	}
+	if _, ok := tester.Find("已断开服务器连接"); ok {
+		t.Fatalf("must not stay on stale disconnected chat banner")
 	}
 }
