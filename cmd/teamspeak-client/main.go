@@ -24,13 +24,21 @@ func main() {
 
 		bookmarks := storage.NewBookmarkStore(dataDir)
 		identities := storage.NewIdentityStore(dataDir)
+		audioStore := storage.NewAudioSettingsStore(dataDir)
 
 		var voiceCtrl teamspeak.VoiceController
+		var audioPipeline *voice.Pipeline
 		engine, err := audioengine.NewEngine()
 		if err != nil {
 			log.Printf("audio engine unavailable (continuing without voice): %v", err)
 		} else {
-			voiceCtrl = voice.NewPipeline(engine)
+			audioPipeline = voice.NewPipeline(engine)
+			if savedAudio, loadErr := audioStore.Load(); loadErr != nil {
+				log.Printf("load audio settings: %v", loadErr)
+			} else if applyErr := audioPipeline.ApplySettings(savedAudio); applyErr != nil {
+				log.Printf("apply saved audio settings: %v", applyErr)
+			}
+			voiceCtrl = audioPipeline
 		}
 
 		session := teamspeak.NewSession(identities, voiceCtrl)
@@ -41,6 +49,9 @@ func main() {
 				win.Update(fn)
 			}
 		})
+		if audioPipeline != nil {
+			view.SetAudioControls(audioPipeline, audioStore)
+		}
 
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "TeamSpeak Client",

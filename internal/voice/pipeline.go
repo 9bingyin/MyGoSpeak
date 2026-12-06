@@ -15,6 +15,7 @@ import (
 	"github.com/pion/opus"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/storage"
 )
 
 const (
@@ -40,8 +41,8 @@ type Pipeline struct {
 	speakerMuted atomic.Bool
 
 	mu              sync.Mutex
-	inputDeviceID   string
-	outputDeviceID  string
+	settings        storage.AudioSettings
+	activeTransport Transport
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
 	onSpeaking      func(map[ts.ClientID]bool)
@@ -54,11 +55,62 @@ type Pipeline struct {
 
 // NewPipeline creates a voice Pipeline backed by engine.
 func NewPipeline(engine audioengine.Engine) *Pipeline {
-	return &Pipeline{
+	p := &Pipeline{
 		engine:          engine,
+		settings:        storage.DefaultAudioSettings(),
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 	}
+	if engine != nil {
+		_ = engine.SetNoiseSuppression(p.settings.NoiseSuppression)
+		_ = engine.SetAutoLeveling(p.settings.AutoLeveling, p.settings.TargetLUFS)
+	}
+	return p
+}
+
+// Settings returns the currently configured audio settings.
+func (p *Pipeline) Settings() storage.AudioSettings {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.settings
+}
+
+// ApplySettings updates DSP flags immediately and switches audio devices if active.
+func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
+	if next.TargetLUFS == 0 {
+		next.TargetLUFS = storage.DefaultTargetLUFS
+	}
+
+	p.mu.Lock()
+	prev := p.settings
+	p.settings = next
+	attached := p.activeTransport != nil
+	p.mu.Unlock()
+
+	if p.engine == nil {
+		return nil
+	}
+
+	if err := p.engine.SetNoiseSuppression(next.NoiseSuppression); err != nil {
+		return fmt.Errorf("set noise suppression: %w", err)
+	}
+	if err := p.engine.SetAutoLeveling(next.AutoLeveling, next.TargetLUFS); err != nil {
+		return fmt.Errorf("set auto leveling: %w", err)
+	}
+
+	if attached {
+		if next.InputDeviceID != prev.InputDeviceID {
+			if err := p.engine.StartCapture(next.InputDeviceID); err != nil {
+				return fmt.Errorf("switch input device: %w", err)
+			}
+		}
+		if next.OutputDeviceID != prev.OutputDeviceID {
+			if err := p.engine.StartPlayback(next.OutputDeviceID); err != nil {
+				return fmt.Errorf("switch output device: %w", err)
+			}
+		}
+	}
+	return nil
 }
 
 // SetCallbacks registers optional notifications for active speaker changes and audio errors.
@@ -126,25 +178,27 @@ func (p *Pipeline) Attach(transport Transport) {
 
 	p.mu.Lock()
 	p.cancel = cancel
+	p.activeTransport = transport
 	p.selfID = transport.ClientID()
 	p.selfSpeaking = false
 	clear(p.speakingLastAt)
 	clear(p.publishedActive)
-	inputID := p.inputDeviceID
-	outputID := p.outputDeviceID
+	settings := p.settings
 	p.mu.Unlock()
 
 	_ = p.engine.SetInputMuted(p.micMuted.Load())
 	_ = p.engine.SetOutputMuted(p.speakerMuted.Load())
+	_ = p.engine.SetNoiseSuppression(settings.NoiseSuppression)
+	_ = p.engine.SetAutoLeveling(settings.AutoLeveling, settings.TargetLUFS)
 
 	p.wg.Add(3)
 	go func() {
 		defer p.wg.Done()
-		p.runPlayback(ctx, transport, outputID)
+		p.runPlayback(ctx, transport, settings.OutputDeviceID)
 	}()
 	go func() {
 		defer p.wg.Done()
-		p.runCapture(ctx, transport, inputID)
+		p.runCapture(ctx, transport, settings.InputDeviceID)
 	}()
 	go func() {
 		defer p.wg.Done()
@@ -157,6 +211,7 @@ func (p *Pipeline) Detach() {
 	p.mu.Lock()
 	cancel := p.cancel
 	p.cancel = nil
+	p.activeTransport = nil
 	p.mu.Unlock()
 
 	if cancel != nil {

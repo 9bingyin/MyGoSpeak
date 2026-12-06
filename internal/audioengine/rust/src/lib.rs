@@ -4,11 +4,13 @@
 #[allow(unsafe_code, clippy::all, clippy::unwrap_used, clippy::expect_used)]
 mod mygo;
 
+mod denoise;
+mod leveler;
 mod mixer;
 mod resampler;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -20,11 +22,13 @@ use cpal::{
     SupportedStreamConfig,
 };
 
+use denoise::NoiseSuppressor;
 use mixer::{FRAME_SAMPLES, SpeakerMixer, TARGET_SAMPLE_RATE};
 use mygo::{Buffer, Context, Device, Engine, Error};
 use resampler::MonoResampler;
 
 const CAPTURE_QUEUE_FRAMES: usize = 16;
+const DEFAULT_TARGET_LUFS_X10: i32 = -180;
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
@@ -49,12 +53,16 @@ struct SharedState {
     mixer: Mutex<SpeakerMixer>,
     output_muted: AtomicBool,
     input_muted: AtomicBool,
+    noise_suppression: AtomicBool,
+    auto_leveling: AtomicBool,
+    target_lufs_x10: AtomicI32,
 }
 
 struct NativeAudioEngine {
     cmd_tx: Mutex<Sender<Command>>,
     shared: Arc<SharedState>,
     capture_rx: Mutex<Receiver<Vec<f32>>>,
+    denoiser: Mutex<(bool, NoiseSuppressor)>,
 }
 
 impl NativeAudioEngine {
@@ -63,6 +71,9 @@ impl NativeAudioEngine {
             mixer: Mutex::new(SpeakerMixer::new()),
             output_muted: AtomicBool::new(false),
             input_muted: AtomicBool::new(false),
+            noise_suppression: AtomicBool::new(true),
+            auto_leveling: AtomicBool::new(true),
+            target_lufs_x10: AtomicI32::new(DEFAULT_TARGET_LUFS_X10),
         });
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
@@ -78,6 +89,7 @@ impl NativeAudioEngine {
             cmd_tx: Mutex::new(cmd_tx),
             shared,
             capture_rx: Mutex::new(capture_rx),
+            denoiser: Mutex::new((true, NoiseSuppressor::new())),
         })
     }
 
@@ -136,23 +148,42 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn set_noise_suppression(&self, enabled: bool) -> Result<(), Error> {
+        self.shared
+            .noise_suppression
+            .store(enabled, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_auto_leveling(&self, enabled: bool, target_lufs: f64) -> Result<(), Error> {
+        let clamped = target_lufs.clamp(-30.0, -10.0);
+        self.shared.auto_leveling.store(enabled, Ordering::Relaxed);
+        self.shared
+            .target_lufs_x10
+            .store((clamped * 10.0).round() as i32, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn write_speaker_frame(&self, speaker_id: u64, pcm: Vec<u8>) -> Result<(), Error> {
         if !pcm.len().is_multiple_of(4) {
             return Err(Error::other("pcm byte length must be a multiple of 4"));
         }
-        let samples: Vec<f32> = pcm
+        let mut samples: Vec<f32> = pcm
             .as_chunks::<4>()
             .0
             .iter()
             .map(|&b| f32::from_le_bytes(b))
             .collect();
 
+        let auto_leveling = self.shared.auto_leveling.load(Ordering::Relaxed);
+        let target_lufs = f64::from(self.shared.target_lufs_x10.load(Ordering::Relaxed)) / 10.0;
+
         let mut mixer = self
             .shared
             .mixer
             .lock()
             .map_err(|_| Error::other("mixer lock poisoned"))?;
-        mixer.push_frame(speaker_id, &samples);
+        mixer.push_frame(speaker_id, &mut samples, auto_leveling, target_lufs);
         Ok(())
     }
 
@@ -186,7 +217,19 @@ impl Engine for NativeAudioEngine {
             };
 
             match recv_result {
-                Ok(frame) => {
+                Ok(mut frame) => {
+                    let denoise_on = self.shared.noise_suppression.load(Ordering::Relaxed);
+                    let input_muted = self.shared.input_muted.load(Ordering::Relaxed);
+                    if let Ok(mut guard) = self.denoiser.lock() {
+                        if denoise_on && !guard.0 {
+                            guard.1.reset();
+                        }
+                        guard.0 = denoise_on;
+                        if denoise_on && !input_muted {
+                            guard.1.process_in_place(&mut frame);
+                        }
+                    }
+
                     let dst = buf.bytes_mut();
                     let count = frame.len().min(dst.len() / 4);
                     for (i, sample) in frame.iter().take(count).enumerate() {

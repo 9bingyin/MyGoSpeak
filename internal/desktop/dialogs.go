@@ -288,6 +288,73 @@ func renderDetailField(c *ui.Context, t *ui.Theme, label, value string) {
 	})
 }
 
+func (w *Window) renderAudioSettingsModal(c *ui.Context) {
+	ui.Modal(c, &w.audioModal.open, func() {
+		t := c.Theme()
+
+		ui.Column(c).Width(420).Padding(22).Gap(16).Children(func() {
+			ui.Text(c, "音频设置").FontSize(17).Bold()
+
+			changed := false
+
+			ui.Form(c, func() {
+				ui.Field(c, "麦克风输入", func() {
+					sel := ui.Select(c.Key("audio-input-device"), &w.audioModal.selectedInputLabel, w.audioModal.inputLabels).
+						FillWidth()
+					if sel.Changed() {
+						changed = true
+					}
+				})
+
+				ui.Field(c, "扬声器输出", func() {
+					sel := ui.Select(c.Key("audio-output-device"), &w.audioModal.selectedOutputLabel, w.audioModal.outputLabels).
+						FillWidth()
+					if sel.Changed() {
+						changed = true
+					}
+				})
+			})
+
+			ui.Divider(c)
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "麦克风降噪").FontSize(13).Bold()
+					ui.Text(c, "使用 RNNoise 实时抑制环境底噪与键盘声").FontSize(12).TextColor(t.TextMuted)
+				})
+				sw := ui.Switch(c.Key("audio-noise-suppression"), &w.audioModal.noiseSuppression).
+					Label("启用麦克风降噪")
+				if sw.Changed() {
+					changed = true
+				}
+			})
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "自动平衡成员音量").FontSize(13).Bold()
+					ui.Text(c, "按 EBU R128 将各发言人响度平衡到标准值 (-18 LUFS)").FontSize(12).TextColor(t.TextMuted)
+				})
+				sw := ui.Switch(c.Key("audio-auto-leveling"), &w.audioModal.autoLeveling).
+					Label("启用自动平衡成员音量")
+				if sw.Changed() {
+					changed = true
+				}
+			})
+
+			if changed {
+				w.applyAudioModalSettings()
+			}
+
+			ui.Row(c).FillWidth().Children(func() {
+				ui.Spacer(c)
+				if ui.Button(c, "完成").Clicked() {
+					w.audioModal.open = false
+				}
+			})
+		})
+	})
+}
+
 func emptyFallback(s, fallback string) string {
 	if s == "" {
 		return fallback

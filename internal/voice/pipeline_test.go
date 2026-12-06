@@ -13,6 +13,7 @@ import (
 	"github.com/pion/opus"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/storage"
 )
 
 func TestOpusFloat32RoundTripWithinMaxVoiceFrame(t *testing.T) {
@@ -60,13 +61,16 @@ func TestOpusFloat32RoundTripWithinMaxVoiceFrame(t *testing.T) {
 }
 
 type fakeAudioEngine struct {
-	mu           sync.Mutex
-	captureCh    chan []float32
-	written      map[uint64][][]byte
-	inputMuted   bool
-	outputMuted  bool
-	captureOpen  bool
-	playbackOpen bool
+	mu               sync.Mutex
+	captureCh        chan []float32
+	written          map[uint64][][]byte
+	inputMuted       bool
+	outputMuted      bool
+	noiseSuppression bool
+	autoLeveling     bool
+	targetLUFS       float64
+	captureOpen      bool
+	playbackOpen     bool
 }
 
 func newFakeAudioEngine() *fakeAudioEngine {
@@ -111,6 +115,19 @@ func (f *fakeAudioEngine) SetOutputMuted(m bool) error {
 func (f *fakeAudioEngine) SetInputMuted(m bool) error {
 	f.mu.Lock()
 	f.inputMuted = m
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetNoiseSuppression(enabled bool) error {
+	f.mu.Lock()
+	f.noiseSuppression = enabled
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetAutoLeveling(enabled bool, targetLUFS float64) error {
+	f.mu.Lock()
+	f.autoLeveling = enabled
+	f.targetLUFS = targetLUFS
 	f.mu.Unlock()
 	return nil
 }
@@ -202,5 +219,28 @@ func TestPipelineCaptureEncodesSpeechAndSendsEndFrameOnMute(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for end-of-speech packet")
+	}
+}
+
+func TestPipelineApplySettingsUpdatesEngineDSP(t *testing.T) {
+	eng := newFakeAudioEngine()
+	p := NewPipeline(eng)
+
+	next := storage.AudioSettings{
+		NoiseSuppression: false,
+		AutoLeveling:     true,
+		TargetLUFS:       -16.0,
+	}
+	if err := p.ApplySettings(next); err != nil {
+		t.Fatalf("ApplySettings: %v", err)
+	}
+
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.noiseSuppression {
+		t.Fatalf("expected noiseSuppression=false")
+	}
+	if !eng.autoLeveling || eng.targetLUFS != -16.0 {
+		t.Fatalf("unexpected leveling state: enabled=%v target=%.1f", eng.autoLeveling, eng.targetLUFS)
 	}
 }

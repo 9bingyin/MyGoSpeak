@@ -70,6 +70,9 @@ func (w *Window) renderServerHeader(c *ui.Context, p palette, t *ui.Theme) {
 					}
 				}
 				m.Separator()
+				if m.Item("音频设置…").Chosen() {
+					w.openAudioSettings()
+				}
 				if m.Item("服务器详情").Chosen() {
 					w.openServerDetail()
 				}
@@ -280,6 +283,19 @@ func (w *Window) renderSelfBar(c *ui.Context, p palette, t *ui.Theme) {
 				})
 			if speakerToggle.Changed() {
 				w.setSpeakerMuted(w.speakerMuted)
+			}
+
+			audioBtn := ui.Button(c.Key("audio-settings"), "").
+				Size(32, 32).
+				Padding(0).
+				Center().
+				Label("音频设置").
+				Tooltip("音频设置").
+				Children(func() {
+					ui.Icon(c, iconSliders).FontSize(14).TextColor(t.TextMuted)
+				})
+			if audioBtn.Clicked() {
+				w.openAudioSettings()
 			}
 		})
 }

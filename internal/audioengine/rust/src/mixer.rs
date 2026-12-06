@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
+use crate::leveler::SpeakerLeveler;
+
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = 960;
 const PRIME_SAMPLES: usize = FRAME_SAMPLES;
@@ -8,6 +10,7 @@ const IDLE_PRUNE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
 
 struct SpeakerTrack {
     queue: VecDeque<f32>,
+    leveler: SpeakerLeveler,
     primed: bool,
     idle_samples: usize,
 }
@@ -16,13 +19,18 @@ impl SpeakerTrack {
     fn new() -> Self {
         Self {
             queue: VecDeque::with_capacity(FRAME_SAMPLES * 4),
+            leveler: SpeakerLeveler::new(),
             primed: false,
             idle_samples: 0,
         }
     }
 
-    fn push(&mut self, samples: &[f32]) {
+    fn push(&mut self, samples: &mut [f32], auto_leveling: bool, target_lufs: f64) {
         self.idle_samples = 0;
+        if auto_leveling {
+            self.leveler.process_in_place(samples, target_lufs);
+        }
+
         let overflow = self
             .queue
             .len()
@@ -39,10 +47,8 @@ impl SpeakerTrack {
     }
 }
 
-/// Mixes independent per-speaker 48kHz mono streams into a single output buffer.
-///
-/// Keeping one track per speaker allows future per-user loudness normalization
-/// (e.g. EBU R128 / AGC) and individual volume sliders before summing.
+/// Mixes independent per-speaker 48kHz mono streams into a single output buffer,
+/// applying optional per-speaker EBU R128 loudness normalization before summing.
 pub struct SpeakerMixer {
     tracks: HashMap<u64, SpeakerTrack>,
 }
@@ -54,14 +60,20 @@ impl SpeakerMixer {
         }
     }
 
-    pub fn push_frame(&mut self, speaker_id: u64, samples: &[f32]) {
+    pub fn push_frame(
+        &mut self,
+        speaker_id: u64,
+        samples: &mut [f32],
+        auto_leveling: bool,
+        target_lufs: f64,
+    ) {
         if samples.is_empty() {
             return;
         }
         self.tracks
             .entry(speaker_id)
             .or_insert_with(SpeakerTrack::new)
-            .push(samples);
+            .push(samples, auto_leveling, target_lufs);
     }
 
     pub fn remove_speaker(&mut self, speaker_id: u64) {
@@ -126,8 +138,10 @@ mod tests {
     #[test]
     fn mix_combines_multiple_speakers() {
         let mut mixer = SpeakerMixer::new();
-        mixer.push_frame(1, &vec![0.25; FRAME_SAMPLES]);
-        mixer.push_frame(2, &vec![0.35; FRAME_SAMPLES]);
+        let mut s1 = vec![0.25; FRAME_SAMPLES];
+        let mut s2 = vec![0.35; FRAME_SAMPLES];
+        mixer.push_frame(1, &mut s1, false, -18.0);
+        mixer.push_frame(2, &mut s2, false, -18.0);
 
         let mut out = vec![0.0; FRAME_SAMPLES];
         mixer.mix_into(&mut out, false);
@@ -139,7 +153,8 @@ mod tests {
     #[test]
     fn muted_drains_and_outputs_silence() {
         let mut mixer = SpeakerMixer::new();
-        mixer.push_frame(1, &vec![0.5; FRAME_SAMPLES]);
+        let mut s1 = vec![0.5; FRAME_SAMPLES];
+        mixer.push_frame(1, &mut s1, false, -18.0);
 
         let mut out = vec![1.0; FRAME_SAMPLES];
         mixer.mix_into(&mut out, true);
@@ -153,7 +168,8 @@ mod tests {
     #[test]
     fn remove_speaker_drops_buffered_audio() {
         let mut mixer = SpeakerMixer::new();
-        mixer.push_frame(7, &vec![0.4; FRAME_SAMPLES]);
+        let mut s1 = vec![0.4; FRAME_SAMPLES];
+        mixer.push_frame(7, &mut s1, false, -18.0);
         mixer.remove_speaker(7);
 
         let mut out = vec![0.0; FRAME_SAMPLES];

@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -343,5 +344,90 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 	}
 	if win.detailDialog.open {
 		t.Fatalf("expected detail modal closed")
+	}
+}
+
+type fakeAudioSettingsService struct {
+	mu        sync.Mutex
+	settings  storage.AudioSettings
+	appliedCh chan storage.AudioSettings
+}
+
+func (f *fakeAudioSettingsService) InputDevices() ([]audioengine.Device, error) {
+	return []audioengine.Device{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}, nil
+}
+
+func (f *fakeAudioSettingsService) OutputDevices() ([]audioengine.Device, error) {
+	return []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}}, nil
+}
+
+func (f *fakeAudioSettingsService) Settings() storage.AudioSettings {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.settings
+}
+
+func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error {
+	f.mu.Lock()
+	f.settings = s
+	f.mu.Unlock()
+	select {
+	case f.appliedCh <- s:
+	default:
+	}
+	return nil
+}
+
+func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Alice"})
+	audioSvc := &fakeAudioSettingsService{
+		settings:  storage.DefaultAudioSettings(),
+		appliedCh: make(chan storage.AudioSettings, 4),
+	}
+	audioStore := storage.NewAudioSettingsStore(t.TempDir())
+
+	win, tester, flush := newTestHarness(svc, nil)
+	defer win.Close()
+	win.SetAudioControls(audioSvc, audioStore)
+	flush()
+
+	if err := tester.Click("音频设置"); err != nil {
+		t.Fatalf("open audio settings: %v", err)
+	}
+	if !win.audioModal.open {
+		t.Fatalf("expected audio settings modal to open")
+	}
+	if _, ok := tester.Find("自动平衡成员音量"); !ok {
+		t.Fatalf("expected auto leveling toggle label")
+	}
+
+	if err := tester.Click("启用麦克风降噪"); err != nil {
+		t.Fatalf("toggle noise suppression: %v", err)
+	}
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.NoiseSuppression {
+			t.Fatalf("expected NoiseSuppression=false after toggle")
+		}
+		if !got.AutoLeveling {
+			t.Fatalf("expected AutoLeveling to stay true")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ApplySettings")
+	}
+
+	saved, err := audioStore.Load()
+	if err != nil {
+		t.Fatalf("load persisted audio settings: %v", err)
+	}
+	if saved.NoiseSuppression {
+		t.Fatalf("expected persisted NoiseSuppression=false, got %+v", saved)
+	}
+
+	if err := tester.Click("完成"); err != nil {
+		t.Fatalf("close audio settings: %v", err)
+	}
+	if win.audioModal.open {
+		t.Fatalf("expected audio settings modal closed")
 	}
 }

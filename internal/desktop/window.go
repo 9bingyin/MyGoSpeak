@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -59,6 +60,27 @@ type passwordPromptState struct {
 	password    string
 }
 
+// AudioSettingsService exposes live audio device enumeration and DSP configuration.
+type AudioSettingsService interface {
+	InputDevices() ([]audioengine.Device, error)
+	OutputDevices() ([]audioengine.Device, error)
+	Settings() storage.AudioSettings
+	ApplySettings(settings storage.AudioSettings) error
+}
+
+type audioSettingsModalState struct {
+	open                bool
+	inputDevices        []audioengine.Device
+	outputDevices       []audioengine.Device
+	inputLabels         []string
+	outputLabels        []string
+	selectedInputLabel  string
+	selectedOutputLabel string
+	noiseSuppression    bool
+	autoLeveling        bool
+	targetLUFS          float64
+}
+
 type detailDialogState struct {
 	open        bool
 	kind        detailTargetKind
@@ -101,9 +123,11 @@ func makePalette(t *ui.Theme) palette {
 
 // Window holds the desktop UI state and renders the MyGo native view.
 type Window struct {
-	service   teamspeak.Service
-	bookmarks *storage.BookmarkStore
-	dispatch  func(func())
+	service      teamspeak.Service
+	bookmarks    *storage.BookmarkStore
+	audioService AudioSettingsService
+	audioStore   *storage.AudioSettingsStore
+	dispatch     func(func())
 
 	unsubscribe func()
 
@@ -131,6 +155,7 @@ type Window struct {
 	connectForm    connectFormState
 	passwordPrompt passwordPromptState
 	detailDialog   detailDialogState
+	audioModal     audioSettingsModalState
 
 	pendingToasts []string
 }
@@ -170,6 +195,12 @@ func NewWindow(service teamspeak.Service, bookmarks *storage.BookmarkStore, disp
 	return w
 }
 
+// SetAudioControls wires optional live audio device and DSP controls into the window.
+func (w *Window) SetAudioControls(audio AudioSettingsService, store *storage.AudioSettingsStore) {
+	w.audioService = audio
+	w.audioStore = store
+}
+
 // Close releases subscriptions held by the Window.
 func (w *Window) Close() {
 	if w.unsubscribe != nil {
@@ -205,6 +236,7 @@ func (w *Window) View(c *ui.Context) {
 	w.renderConnectModal(c)
 	w.renderChannelPasswordModal(c)
 	w.renderDetailModal(c)
+	w.renderAudioSettingsModal(c)
 }
 
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
@@ -420,6 +452,98 @@ func (w *Window) openServerDetail() {
 		open: true,
 		kind: detailTargetServer,
 	}
+}
+
+func (w *Window) openAudioSettings() {
+	settings := storage.DefaultAudioSettings()
+	var inputs, outputs []audioengine.Device
+
+	if w.audioService != nil {
+		settings = w.audioService.Settings()
+		if list, err := w.audioService.InputDevices(); err == nil {
+			inputs = list
+		}
+		if list, err := w.audioService.OutputDevices(); err == nil {
+			outputs = list
+		}
+	}
+
+	inputLabels, selectedIn := buildDeviceOptions(inputs, settings.InputDeviceID)
+	outputLabels, selectedOut := buildDeviceOptions(outputs, settings.OutputDeviceID)
+
+	w.audioModal = audioSettingsModalState{
+		open:                true,
+		inputDevices:        inputs,
+		outputDevices:       outputs,
+		inputLabels:         inputLabels,
+		outputLabels:        outputLabels,
+		selectedInputLabel:  selectedIn,
+		selectedOutputLabel: selectedOut,
+		noiseSuppression:    settings.NoiseSuppression,
+		autoLeveling:        settings.AutoLeveling,
+		targetLUFS:          settings.TargetLUFS,
+	}
+}
+
+func (w *Window) applyAudioModalSettings() {
+	next := storage.AudioSettings{
+		InputDeviceID:    resolveDeviceID(w.audioModal.inputDevices, w.audioModal.inputLabels, w.audioModal.selectedInputLabel),
+		OutputDeviceID:   resolveDeviceID(w.audioModal.outputDevices, w.audioModal.outputLabels, w.audioModal.selectedOutputLabel),
+		NoiseSuppression: w.audioModal.noiseSuppression,
+		AutoLeveling:     w.audioModal.autoLeveling,
+		TargetLUFS:       w.audioModal.targetLUFS,
+	}
+	if next.TargetLUFS == 0 {
+		next.TargetLUFS = storage.DefaultTargetLUFS
+	}
+
+	if w.audioStore != nil {
+		if err := w.audioStore.Save(next); err != nil {
+			w.notifyError("保存音频设置失败", err)
+		}
+	}
+	if w.audioService != nil {
+		go func() {
+			if err := w.audioService.ApplySettings(next); err != nil {
+				w.notifyError("应用音频设置失败", err)
+			}
+		}()
+	}
+}
+
+const defaultDeviceOptionLabel = "系统默认"
+
+func buildDeviceOptions(devices []audioengine.Device, selectedID string) ([]string, string) {
+	labels := make([]string, 0, len(devices)+1)
+	labels = append(labels, defaultDeviceOptionLabel)
+	selected := defaultDeviceOptionLabel
+
+	for _, dev := range devices {
+		label := dev.Name
+		if label == "" {
+			label = dev.ID
+		}
+		if dev.IsDefault {
+			label += " (默认)"
+		}
+		labels = append(labels, label)
+		if selectedID != "" && dev.ID == selectedID {
+			selected = label
+		}
+	}
+	return labels, selected
+}
+
+func resolveDeviceID(devices []audioengine.Device, labels []string, selectedLabel string) string {
+	if selectedLabel == "" || selectedLabel == defaultDeviceOptionLabel {
+		return ""
+	}
+	for i := 1; i < len(labels) && i-1 < len(devices); i++ {
+		if labels[i] == selectedLabel {
+			return devices[i-1].ID
+		}
+	}
+	return ""
 }
 
 func (w *Window) openMemberDetail(clientID ts.ClientID) {

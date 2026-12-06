@@ -57,3 +57,34 @@ func TestIdentityStorePersistsSameIdentity(t *testing.T) {
 		t.Fatalf("expected stable UID, got %s vs %s", first.UID(identity.UIDSHA1), second.UID(identity.UIDSHA1))
 	}
 }
+
+func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
+	store := NewAudioSettingsStore(t.TempDir())
+
+	got, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if !got.NoiseSuppression || !got.AutoLeveling || got.TargetLUFS != DefaultTargetLUFS {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+
+	want := AudioSettings{
+		InputDeviceID:    "mic-1",
+		OutputDeviceID:   "spk-1",
+		NoiseSuppression: false,
+		AutoLeveling:     true,
+		TargetLUFS:       -16.0,
+	}
+	if err := store.Save(want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load saved: %v", err)
+	}
+	if reloaded != want {
+		t.Fatalf("got %+v, want %+v", reloaded, want)
+	}
+}
