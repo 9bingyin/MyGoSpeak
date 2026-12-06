@@ -38,6 +38,10 @@ type fakeAudioEngine struct {
 	outputDeviceID   string
 	startCaptureErr  error
 	closed           bool
+	audioApps        []audioengine.AudioApp
+	appAudioID       string
+	appAudioVolume   float64
+	appAudioStopCnt  int
 }
 
 func newFakeAudioEngine() *fakeAudioEngine {
@@ -135,6 +139,30 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
 func (f *fakeAudioEngine) SpeakerLevels() ([]audioengine.SpeakerLevel, error) {
 	return nil, nil
+}
+func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]audioengine.AudioApp(nil), f.audioApps...), nil
+}
+func (f *fakeAudioEngine) StartAppAudio(appID string) error {
+	f.mu.Lock()
+	f.appAudioID = appID
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) StopAppAudio() error {
+	f.mu.Lock()
+	f.appAudioID = ""
+	f.appAudioStopCnt++
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetAppAudioVolume(volume float64) error {
+	f.mu.Lock()
+	f.appAudioVolume = volume
+	f.mu.Unlock()
+	return nil
 }
 
 func (f *fakeAudioEngine) ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error) {
@@ -354,5 +382,42 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	eng.mu.Unlock()
 	if gotID != "usb-mic" {
 		t.Fatalf("expected StartCapture(\"usb-mic\") on retry, got %q", gotID)
+	}
+}
+
+func TestPipelineAppAudioLifecycleAndDetachCleanup(t *testing.T) {
+	eng := newFakeAudioEngine()
+	eng.audioApps = []audioengine.AudioApp{{ID: "app:music", Name: "NetEase Music", Active: true}}
+	tr := newFakeTransport(42)
+
+	p := NewPipeline(eng)
+	p.Attach(tr)
+
+	apps, err := p.AudioApps()
+	if err != nil || len(apps) != 1 || apps[0].ID != "app:music" {
+		t.Fatalf("unexpected AudioApps: %+v, err=%v", apps, err)
+	}
+	if err := p.SetAppAudioVolume(0.75); err != nil {
+		t.Fatalf("SetAppAudioVolume: %v", err)
+	}
+	if err := p.StartAppAudio("app:music"); err != nil {
+		t.Fatalf("StartAppAudio: %v", err)
+	}
+
+	activeID, vol := p.AppAudioState()
+	if activeID != "app:music" || vol != 0.75 {
+		t.Fatalf("expected state (app:music, 0.75), got (%q, %v)", activeID, vol)
+	}
+
+	p.Detach()
+	activeID, _ = p.AppAudioState()
+	if activeID != "" {
+		t.Fatalf("expected Detach to clear active app audio, got %q", activeID)
+	}
+	eng.mu.Lock()
+	stopCnt := eng.appAudioStopCnt
+	eng.mu.Unlock()
+	if stopCnt == 0 {
+		t.Fatalf("expected Detach to call StopAppAudio on engine")
 	}
 }

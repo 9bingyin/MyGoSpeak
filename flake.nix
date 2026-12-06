@@ -39,6 +39,7 @@
             libopus
             libpulseaudio
             pango
+            pipewire
           ];
         in
         {

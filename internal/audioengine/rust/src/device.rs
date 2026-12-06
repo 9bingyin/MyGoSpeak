@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,17 +12,20 @@ use cpal::{
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use crate::app_capture::{AppAudioCapture, list_audio_apps};
 use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::mixer::SpeakerMixer;
-use crate::mygo::{Device, SpeakerLevel};
+use crate::mygo::{AudioApp, Device, SpeakerLevel};
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK};
 use crate::stats::AtomicStats;
 
 const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC capture ring
 const PLAYBACK_RING_SAMPLES: usize = FRAME_SAMPLES * 4; // 80ms lock-free SPSC playback ring
 const RENDER_REF_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC AEC far-end reference ring
+const APP_AUDIO_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC shared app audio ring
+const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const PLAYBACK_TARGET_RING_SAMPLES: usize = PLAYBACK_CHUNK_SAMPLES * 2; // keep <= 20ms buffered ahead
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
@@ -37,6 +40,7 @@ pub struct SharedState {
     pub echo_cancellation: AtomicBool,
     pub auto_leveling: AtomicBool,
     pub playback_active: AtomicBool,
+    app_audio_volume_bits: AtomicU32,
     pub speaker_levels: Mutex<Vec<SpeakerLevel>>,
 }
 
@@ -50,14 +54,30 @@ impl SharedState {
             echo_cancellation: AtomicBool::new(true),
             auto_leveling: AtomicBool::new(true),
             playback_active: AtomicBool::new(false),
+            app_audio_volume_bits: AtomicU32::new(DEFAULT_APP_AUDIO_VOLUME.to_bits()),
             speaker_levels: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn set_app_audio_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_APP_AUDIO_VOLUME
+        };
+        self.app_audio_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn app_audio_volume(&self) -> f32 {
+        f32::from_bits(self.app_audio_volume_bits.load(Ordering::Relaxed))
     }
 }
 
 pub enum Command {
     InputDevices(Sender<Result<Vec<Device>, AudioError>>),
     OutputDevices(Sender<Result<Vec<Device>, AudioError>>),
+    AudioApps(Sender<Result<Vec<AudioApp>, AudioError>>),
     StartPlayback {
         device_id: String,
         reply: Sender<Result<(), AudioError>>,
@@ -68,6 +88,11 @@ pub enum Command {
         reply: Sender<Result<(), AudioError>>,
     },
     StopCapture(Sender<Result<(), AudioError>>),
+    StartAppAudio {
+        app_id: String,
+        reply: Sender<Result<(), AudioError>>,
+    },
+    StopAppAudio(Sender<Result<(), AudioError>>),
     Shutdown,
 }
 
@@ -223,6 +248,7 @@ pub fn run_controller(
     let host = cpal::default_host();
     let mut playback_stream: Option<Stream> = None;
     let mut capture_stream: Option<Stream> = None;
+    let mut app_capture: Option<AppAudioCapture> = None;
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
@@ -231,6 +257,9 @@ pub fn run_controller(
             }
             Command::OutputDevices(reply) => {
                 let _ = reply.send(list_output_devices(&host));
+            }
+            Command::AudioApps(reply) => {
+                let _ = reply.send(list_audio_apps());
             }
             Command::StartPlayback { device_id, reply } => {
                 let rb = HeapRb::<f32>::new(PLAYBACK_RING_SAMPLES);
@@ -277,10 +306,42 @@ pub fn run_controller(
                 }
                 let _ = reply.send(Ok(()));
             }
+            Command::StartAppAudio { app_id, reply } => {
+                // Stop any previous app capture before opening the new one.
+                if let Some(mut old) = app_capture.take() {
+                    old.stop();
+                }
+                if let Ok(mut cap) = capture.lock() {
+                    cap.detach_app_audio();
+                }
+
+                let rb = HeapRb::<f32>::new(APP_AUDIO_RING_SAMPLES);
+                let (prod, cons) = rb.split();
+                let res = AppAudioCapture::start(&app_id, prod).and_then(|new_cap| {
+                    let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                    cap.attach_app_audio(cons);
+                    app_capture = Some(new_cap);
+                    Ok(())
+                });
+                let _ = reply.send(res);
+            }
+            Command::StopAppAudio(reply) => {
+                if let Some(mut old) = app_capture.take() {
+                    old.stop();
+                }
+                if let Ok(mut cap) = capture.lock() {
+                    cap.detach_app_audio();
+                }
+                let _ = reply.send(Ok(()));
+            }
             Command::Shutdown => {
+                if let Some(mut old) = app_capture.take() {
+                    old.stop();
+                }
                 drop(capture_stream.take());
                 drop(playback_stream.take());
                 if let Ok(mut cap) = capture.lock() {
+                    cap.detach_app_audio();
                     cap.detach_consumer();
                     cap.detach_render_ref();
                 }

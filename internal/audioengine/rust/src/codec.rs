@@ -1,4 +1,4 @@
-use opus2::{Application, Channels, Decoder, Encoder, packet};
+use opus2::{Application, Bitrate, Channels, Decoder, Encoder, Signal, packet};
 
 use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
@@ -21,6 +21,7 @@ pub fn packet_sample_count(packet_bytes: &[u8]) -> Result<usize, AudioError> {
 /// Wraps official libopus VoIP mono encoder tuned for TeamSpeak's 484-byte wire budget.
 pub struct VoiceEncoder {
     inner: Encoder,
+    music_mode: bool,
 }
 
 impl VoiceEncoder {
@@ -30,7 +31,25 @@ impl VoiceEncoder {
         // and expected packet loss percentage is > 0.
         inner.set_inband_fec(true)?;
         inner.set_packet_loss_perc(5)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            music_mode: false,
+        })
+    }
+
+    /// Switches between speech-tuned VoIP coding and higher-bitrate music coding when sharing app audio.
+    pub fn set_music_mode(&mut self, music: bool) {
+        if self.music_mode == music {
+            return;
+        }
+        self.music_mode = music;
+        if music {
+            let _ = self.inner.set_signal(Signal::Music);
+            let _ = self.inner.set_bitrate(Bitrate::Bits(64_000));
+        } else {
+            let _ = self.inner.set_signal(Signal::Voice);
+            let _ = self.inner.set_bitrate(Bitrate::Auto);
+        }
     }
 
     /// Encodes one 20ms mono f32 frame into `out` (within TeamSpeak's 484-byte payload budget).

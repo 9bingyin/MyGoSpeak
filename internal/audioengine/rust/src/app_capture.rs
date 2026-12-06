@@ -1,0 +1,181 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use capture_system_or_process_audio::{
+    ByteOrder, Cancellation, CaptureManager, CaptureTarget, Channel, DiscoveryQuery, DitherMode,
+    Format, Layout, OutputConverterConfig, PartialReason, SampleType, Stop, discover_query,
+    request,
+};
+use ringbuf::HeapProd;
+use ringbuf::traits::Producer;
+
+use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+use crate::error::AudioError;
+use crate::mygo::AudioApp;
+
+const READ_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn app_discovery_query() -> DiscoveryQuery {
+    DiscoveryQuery {
+        include_applications: true,
+        include_processes: false,
+        include_output_devices: false,
+        include_input_devices: false,
+        ..DiscoveryQuery::default()
+    }
+}
+
+/// Lists discoverable applications whose audio output can be captured, excluding this process.
+pub fn list_audio_apps() -> Result<Vec<AudioApp>, AudioError> {
+    let catalog = discover_query(&app_discovery_query())
+        .map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+    let self_pid = std::process::id();
+
+    let mut seen = HashSet::new();
+    let mut apps = Vec::new();
+
+    for target in &catalog.applications {
+        if target.pid() == Some(self_pid) {
+            continue;
+        }
+        let id = target.logical_id();
+        if id.is_empty() || !seen.insert(id.to_string()) {
+            continue;
+        }
+        let name = target
+            .name()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| target.app_id().map(|s| s.to_string()))
+            .unwrap_or_else(|| id.to_string());
+        let active = target.active_audio().unwrap_or(false);
+        apps.push(AudioApp {
+            id: id.to_string(),
+            name,
+            active,
+        });
+    }
+
+    apps.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    Ok(apps)
+}
+
+/// Manages a cross-platform single-application audio capture session feeding a lock-free SPSC ring.
+pub struct AppAudioCapture {
+    cancel: Cancellation,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl AppAudioCapture {
+    /// Opens an application audio stream for `app_id` and streams 48kHz mono f32 PCM into `prod`.
+    pub fn start(app_id: &str, mut prod: HeapProd<f32>) -> Result<Self, AudioError> {
+        let target = find_target(app_id)?;
+        let mono_48k = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            TARGET_SAMPLE_RATE,
+            1,
+            Layout::Known(Arc::from([Channel::Mono])),
+        )
+        .map_err(|e| AudioError::InvalidBuffer(format!("format: {e:?}")))?;
+
+        let req = request(vec![target])
+            .with_output_converter(Some(OutputConverterConfig::new(mono_48k, DitherMode::None)));
+        let mut manager =
+            CaptureManager::open(req).map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+
+        let cancel = Cancellation::new();
+        let worker_cancel = cancel.clone();
+        let worker = thread::Builder::new()
+            .name("audioengine-appcap".to_string())
+            .spawn(move || {
+                let mut sample_buf = Vec::<f32>::with_capacity(FRAME_SAMPLES * 2);
+                while !worker_cancel.is_cancelled() {
+                    match manager.read_with_cancel(
+                        FRAME_SAMPLES,
+                        READ_TIMEOUT,
+                        worker_cancel.clone(),
+                    ) {
+                        Ok(result) => {
+                            sample_buf.clear();
+                            for chunk in &result.chunks {
+                                for raw in chunk.bytes().as_chunks::<4>().0 {
+                                    sample_buf.push(f32::from_le_bytes(*raw));
+                                }
+                            }
+                            if !sample_buf.is_empty() {
+                                let _ = prod.push_slice(&sample_buf);
+                            }
+                            if matches!(
+                                result.reason,
+                                PartialReason::Eof
+                                    | PartialReason::Cancelled
+                                    | PartialReason::Failure(_)
+                            ) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                manager.stop(Stop::Abort);
+                let _ = manager.wait_cleanup(Duration::from_millis(500));
+            })
+            .map_err(AudioError::from)?;
+
+        Ok(Self {
+            cancel,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.cancel.cancel();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for AppAudioCapture {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn find_target(app_id: &str) -> Result<CaptureTarget, AudioError> {
+    let catalog = discover_query(&app_discovery_query())
+        .map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+    let self_pid = std::process::id();
+
+    for target in &catalog.applications {
+        if target.pid() == Some(self_pid) {
+            continue;
+        }
+        if target.logical_id() == app_id {
+            return Ok(target.clone());
+        }
+    }
+    Err(AudioError::DeviceNotFound(app_id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a live desktop audio daemon (PipeWire/PulseAudio/WASAPI/CoreAudio)"]
+    fn host_discovery_smoke() {
+        match list_audio_apps() {
+            Ok(apps) => {
+                eprintln!("discovered {} audio apps:", apps.len());
+                for app in apps.iter().take(15) {
+                    eprintln!("  [active={}] {} ({})", app.active, app.name, app.id);
+                }
+            }
+            Err(err) => panic!("list_audio_apps failed: {err}"),
+        }
+    }
+}

@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	speakerExpiryWindow = 450 * time.Millisecond
-	speakerPollInterval = 150 * time.Millisecond
+	speakerExpiryWindow   = 450 * time.Millisecond
+	speakerPollInterval   = 150 * time.Millisecond
+	defaultAppAudioVolume = 0.5
 )
 
 // VoiceStream is the minimal receive interface implemented by *tsclient.VoiceReceiver.
@@ -81,6 +82,8 @@ type Pipeline struct {
 	publishedLevels map[ts.ClientID]audioengine.SpeakerLevel
 	selfSpeaking    bool
 	selfID          ts.ClientID
+	appAudioID      string
+	appAudioVolume  float64
 }
 
 // NewPipeline creates a voice Pipeline backed by a non-nil audioengine.Engine.
@@ -94,6 +97,7 @@ func NewPipeline(engine audioengine.Engine) *Pipeline {
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 		publishedLevels: make(map[ts.ClientID]audioengine.SpeakerLevel),
+		appAudioVolume:  defaultAppAudioVolume,
 	}
 	return p
 }
@@ -176,6 +180,64 @@ func (p *Pipeline) OutputDevices() ([]audioengine.Device, error) {
 // Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 func (p *Pipeline) Stats() (audioengine.Stats, error) {
 	return p.engine.Stats()
+}
+
+// AudioApps lists discoverable applications whose audio output can be shared.
+func (p *Pipeline) AudioApps() ([]audioengine.AudioApp, error) {
+	return p.engine.AudioApps()
+}
+
+// StartAppAudio captures audio from appID and mixes it into the outgoing voice stream.
+func (p *Pipeline) StartAppAudio(appID string) error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	p.mu.Lock()
+	vol := p.appAudioVolume
+	p.mu.Unlock()
+
+	if err := p.engine.SetAppAudioVolume(vol); err != nil {
+		return err
+	}
+	if err := p.engine.StartAppAudio(appID); err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	p.appAudioID = appID
+	p.mu.Unlock()
+	return nil
+}
+
+// StopAppAudio stops sharing application audio and restores voice-mode encoding.
+func (p *Pipeline) StopAppAudio() error {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+
+	err := p.engine.StopAppAudio()
+	p.mu.Lock()
+	p.appAudioID = ""
+	p.mu.Unlock()
+	return err
+}
+
+// SetAppAudioVolume updates the linear mix gain (0.0 to 1.0) for shared application audio.
+func (p *Pipeline) SetAppAudioVolume(volume float64) error {
+	volume = max(0.0, min(1.0, volume))
+	if err := p.engine.SetAppAudioVolume(volume); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.appAudioVolume = volume
+	p.mu.Unlock()
+	return nil
+}
+
+// AppAudioState returns the currently shared application ID (empty if stopped) and mix volume.
+func (p *Pipeline) AppAudioState() (string, float64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.appAudioID, p.appAudioVolume
 }
 
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
@@ -303,10 +365,12 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	run.cancel()
 	<-run.done
 
+	_ = p.engine.StopAppAudio()
 	_ = p.engine.StopCapture()
 	_ = p.engine.StopPlayback()
 
 	p.mu.Lock()
+	p.appAudioID = ""
 	p.selfSpeaking = false
 	clear(p.speakingLastAt)
 	changed := len(p.publishedActive) > 0 || len(p.publishedLevels) > 0

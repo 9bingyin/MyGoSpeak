@@ -11,6 +11,7 @@
 mod mygo;
 
 mod aec;
+mod app_capture;
 mod capture;
 mod codec;
 mod denoise;
@@ -33,7 +34,7 @@ use codec::MAX_OPUS_FRAME_BYTES;
 use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
-use mygo::{Buffer, Context, Device, Engine, Error, SpeakerLevel, Stats};
+use mygo::{AudioApp, Buffer, Context, Device, Engine, Error, SpeakerLevel, Stats};
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
@@ -176,6 +177,23 @@ impl Engine for NativeAudioEngine {
 
     fn stop_capture(&self) -> Result<(), Error> {
         self.send_command(Command::StopCapture)
+    }
+
+    fn audio_apps(&self) -> Result<Vec<AudioApp>, Error> {
+        self.send_command(Command::AudioApps)
+    }
+
+    fn start_app_audio(&self, app_id: String) -> Result<(), Error> {
+        self.send_command(|reply| Command::StartAppAudio { app_id, reply })
+    }
+
+    fn stop_app_audio(&self) -> Result<(), Error> {
+        self.send_command(Command::StopAppAudio)
+    }
+
+    fn set_app_audio_volume(&self, volume: f64) -> Result<(), Error> {
+        self.shared.set_app_audio_volume(volume as f32);
+        Ok(())
     }
 
     fn set_output_muted(&self, muted: bool) -> Result<(), Error> {

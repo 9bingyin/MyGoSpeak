@@ -46,6 +46,13 @@ type Stats struct {
 	JitterBufferMs       uint64
 }
 
+// AudioApp describes a running application or process whose audio output can be captured.
+type AudioApp struct {
+	ID     string
+	Name   string
+	Active bool
+}
+
 // SpeakerLevel reports real-time loudness, gain, and active limiter diagnostics
 // for a single speaker track inside the audio mixer.
 type SpeakerLevel struct {
@@ -75,6 +82,14 @@ type Engine interface {
 	StartCapture(deviceID string) error
 	// StopCapture closes the active microphone stream.
 	StopCapture() error
+	// AudioApps lists running applications whose audio output can be shared.
+	AudioApps() ([]AudioApp, error)
+	// StartAppAudio captures audio from the selected application ID and mixes it into outgoing audio.
+	StartAppAudio(appID string) error
+	// StopAppAudio stops any active application audio capture.
+	StopAppAudio() error
+	// SetAppAudioVolume sets the outgoing mix gain (0.0..=1.0) for captured application audio.
+	SetAppAudioVolume(volume float64) error
 	// SetOutputMuted mutes or unmutes playback output inside the audio mixer.
 	SetOutputMuted(muted bool) error
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.

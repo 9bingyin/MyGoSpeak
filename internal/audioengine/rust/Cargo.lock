@@ -40,6 +40,7 @@ checksum = "3d62b7694a562cdf5a74227903507c56ab2cc8bdd1f781ed5cb4cf9c9f810bfc"
 name = "audioengine"
 version = "0.1.0"
 dependencies = [
+ "capture-system-or-process-audio",
  "cpal",
  "nnnoiseless",
  "opus2",
@@ -107,6 +108,57 @@ name = "bytes"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "capture-system-or-process-audio"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73629acc7c9226425be3907460216fcb81e04520e6a4d111f04e51795bb05540"
+dependencies = [
+ "capture-system-or-process-audio-core",
+ "capture-system-or-process-audio-linux",
+ "capture-system-or-process-audio-macos",
+ "capture-system-or-process-audio-windows",
+]
+
+[[package]]
+name = "capture-system-or-process-audio-core"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89fe260e47bf916cc6b04dd914380ecdfe5e120007867605d3ce98e06d6dfb89"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "capture-system-or-process-audio-linux"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "279fb5a0f3e7674ddcf17974ea8fb4db3be286fd129dbdb945d635d1b3b882bd"
+dependencies = [
+ "capture-system-or-process-audio-core",
+ "libloading",
+]
+
+[[package]]
+name = "capture-system-or-process-audio-macos"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72aeaf13c5873f82682b81d8c24f3c9a783c69b87127fee3dea7c0a17da73c24"
+dependencies = [
+ "capture-system-or-process-audio-core",
+]
+
+[[package]]
+name = "capture-system-or-process-audio-windows"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c8785797eda59522c4312dc5a81e27bbcc5cd1c4fd997b762d56dad770e17d9"
+dependencies = [
+ "capture-system-or-process-audio-core",
+ "windows",
+ "windows-core",
+]
 
 [[package]]
 name = "cc"
@@ -467,6 +519,16 @@ name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
 
 [[package]]
 name = "libopus_sys"

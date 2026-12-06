@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -37,13 +38,18 @@ type Service interface {
 	OnChange(fn func(teamspeak.ServerSnapshot)) func()
 }
 
-// AudioSettingsService exposes live audio device enumeration, DSP settings, and diagnostics.
+// AudioSettingsService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
 type AudioSettingsService interface {
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioSettings
 	ApplySettings(settings storage.AudioSettings) error
 	Stats() (audioengine.Stats, error)
+	AudioApps() ([]audioengine.AudioApp, error)
+	StartAppAudio(appID string) error
+	StopAppAudio() error
+	SetAppAudioVolume(volume float64) error
+	AppAudioState() (string, float64)
 }
 
 type treeNodeKind uint8
@@ -113,6 +119,16 @@ type audioSettingsModalState struct {
 	autoLeveling        bool
 	stats               audioengine.Stats
 	hasStats            bool
+}
+
+type appAudioPopoverState struct {
+	open       bool
+	loading    bool
+	loadGen    uint64
+	apps       []audioengine.AudioApp
+	activeID   string
+	activeName string
+	volume     float64
 }
 
 type inspectorState struct {
@@ -214,12 +230,14 @@ type Window struct {
 	micMuted     bool
 	speakerMuted bool
 
-	inspector      inspectorState
-	connectForm    connectFormState
-	passwordPrompt passwordPromptState
-	deleteConfirm  deleteBookmarkState
-	audioModal     audioSettingsModalState
-	paletteState   command.State
+	inspector         inspectorState
+	connectForm       connectFormState
+	passwordPrompt    passwordPromptState
+	deleteConfirm     deleteBookmarkState
+	audioModal        audioSettingsModalState
+	appAudio          appAudioPopoverState
+	appAudioVolTarget atomic.Uint64
+	paletteState      command.State
 
 	pendingToasts []pendingToast
 }
@@ -252,6 +270,9 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 		inspector: inspectorState{
 			kind:         detailTargetServer,
 			channelCache: make(map[ts.ChannelID]ts.Channel),
+		},
+		appAudio: appAudioPopoverState{
+			volume: 0.5,
 		},
 		paletteState: command.State{
 			Label:       "快速跳转",
@@ -648,11 +669,17 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.inspector.loadingChannel = 0
 		w.inspector.loadError = ""
 		clear(w.inspector.channelCache)
+		w.appAudio.activeID = ""
+		w.appAudio.activeName = ""
 	}
 
 	w.snapshot = snap
 	w.micMuted = snap.MicrophoneMuted
 	w.speakerMuted = snap.SpeakerMuted
+	if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
+		w.appAudio.activeID = ""
+		w.appAudio.activeName = ""
+	}
 
 	if snap.View.Revision != w.lastViewRev || snap.SelfChannelID != w.lastSelfChannel {
 		w.lastViewRev = snap.View.Revision
@@ -1099,6 +1126,120 @@ func (w *Window) applyAudioModalSettings() {
 			}
 		}
 	}()
+}
+
+func (w *Window) toggleAppAudioPopover() {
+	if w.appAudio.open {
+		w.appAudio.open = false
+		return
+	}
+	w.appAudio.open = true
+	w.refreshAppAudioList()
+}
+
+func (w *Window) refreshAppAudioList() {
+	w.appAudio.loadGen++
+	gen := w.appAudio.loadGen
+	if w.audioService == nil {
+		w.appAudio.loading = false
+		w.appAudio.apps = nil
+		return
+	}
+	w.appAudio.loading = true
+	svc := w.audioService
+	go func() {
+		apps, err := svc.AudioApps()
+		activeID, vol := svc.AppAudioState()
+		w.dispatch(func() {
+			if w.appAudio.loadGen != gen {
+				return
+			}
+			w.appAudio.loading = false
+			w.appAudio.activeID = activeID
+			w.appAudio.volume = vol
+			if err != nil {
+				w.notifyError("枚举音频应用失败", err)
+				return
+			}
+			w.appAudio.apps = apps
+			w.appAudio.activeName = appDisplayName(apps, activeID, w.appAudio.activeName)
+		})
+	}()
+}
+
+func (w *Window) selectAppAudio(app audioengine.AudioApp) {
+	if app.ID == "" {
+		return
+	}
+	if app.ID == w.appAudio.activeID {
+		w.stopAppAudio()
+		return
+	}
+	if w.audioService == nil {
+		w.notifyError("音频引擎未就绪", errors.New("audio engine unavailable"))
+		return
+	}
+	svc := w.audioService
+	go func() {
+		if err := svc.StartAppAudio(app.ID); err != nil {
+			w.notifyError("共享应用音频失败", err)
+			return
+		}
+		w.dispatch(func() {
+			w.appAudio.activeID = app.ID
+			w.appAudio.activeName = app.Name
+		})
+	}()
+}
+
+func (w *Window) stopAppAudio() {
+	if w.audioService == nil {
+		w.appAudio.activeID = ""
+		w.appAudio.activeName = ""
+		return
+	}
+	svc := w.audioService
+	go func() {
+		if err := svc.StopAppAudio(); err != nil {
+			w.notifyError("停止共享失败", err)
+			return
+		}
+		w.dispatch(func() {
+			w.appAudio.activeID = ""
+			w.appAudio.activeName = ""
+		})
+	}()
+}
+
+func (w *Window) setAppAudioVolume(volume float64) {
+	volume = max(0.0, min(1.0, volume))
+	w.appAudio.volume = volume
+	if w.audioService == nil {
+		return
+	}
+	w.appAudioVolTarget.Store(math.Float64bits(volume))
+	svc := w.audioService
+	go func() {
+		latest := math.Float64frombits(w.appAudioVolTarget.Load())
+		if err := svc.SetAppAudioVolume(latest); err != nil {
+			w.notifyError("调节应用音量失败", err)
+		}
+	}()
+}
+
+func appDisplayName(apps []audioengine.AudioApp, id, fallback string) string {
+	if id == "" {
+		return ""
+	}
+	for _, app := range apps {
+		if app.ID == id {
+			return app.Name
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return id
 }
 
 const defaultDeviceOptionLabel = "系统默认"

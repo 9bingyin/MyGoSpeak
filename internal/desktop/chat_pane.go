@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -144,6 +145,49 @@ func (w *Window) renderUnifiedToolbar(c *ui.Context, p palette, t *ui.Theme) {
 			w.setSpeakerMuted(w.speakerMuted)
 		}
 
+		shareActive := w.appAudio.activeID != ""
+		shareTip := "共享应用音频"
+		if shareActive {
+			name := w.appAudio.activeName
+			if name == "" {
+				name = w.appAudio.activeID
+			}
+			if w.micMuted {
+				shareTip = "正在共享：" + name + "（闭麦已静音）"
+			} else {
+				shareTip = "正在共享：" + name
+			}
+		}
+		shareBtn := ui.Button(c.Key("share-app-audio"), "").
+			Size(30, 30).
+			Padding(0).
+			Center().
+			Label("共享应用音频").
+			Tooltip(shareTip).
+			Children(func() {
+				ic := ui.Icon(c, iconMusic).FontSize(14).TextColor(t.TextMuted)
+				if shareActive {
+					if w.micMuted {
+						ic.TextColor(t.Warning)
+					} else {
+						ic.TextColor(t.Accent)
+					}
+				}
+			})
+		if shareActive {
+			if w.micMuted {
+				shareBtn.Background(p.warningSurface)
+			} else {
+				shareBtn.Background(p.activeChannelFill)
+			}
+		}
+		if shareBtn.Clicked() {
+			w.toggleAppAudioPopover()
+		}
+		ui.Popover(c.Key("app-audio-popover"), shareBtn, &w.appAudio.open, func() {
+			w.renderAppAudioPopover(c, p, t)
+		})
+
 		audioBtn := ui.Button(c.Key("audio-settings"), "").
 			Size(30, 30).
 			Padding(0).
@@ -184,6 +228,93 @@ func (w *Window) renderUnifiedToolbar(c *ui.Context, p palette, t *ui.Theme) {
 		Gap(4).
 		BorderWidth(0, 0, 1, 0).
 		BorderColor(p.hairline)
+}
+
+func (w *Window) renderAppAudioPopover(c *ui.Context, p palette, t *ui.Theme) {
+	ui.Column(c).Width(284).Padding(4).Gap(10).AlignItems(ui.Stretch).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, "共享应用音频").FontSize(13).FontWeight(600)
+			ui.Spacer(c)
+			refreshBtn := ui.Button(c.Key("refresh-app-audio"), "刷新").
+				FontSize(12).
+				Padding(4, 8).
+				Disabled(w.appAudio.loading)
+			if refreshBtn.Clicked() {
+				w.refreshAppAudioList()
+			}
+		})
+
+		if w.appAudio.loading && len(w.appAudio.apps) == 0 {
+			ui.Text(c, "正在扫描音频应用…").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
+		} else if len(w.appAudio.apps) == 0 {
+			ui.Text(c, "未发现可捕获的音频应用").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
+		} else {
+			ui.Scroll(c).FillWidth().MaxHeight(200).Children(func() {
+				ui.Column(c).FillWidth().Gap(3).AlignItems(ui.Stretch).Children(func() {
+					for _, app := range w.appAudio.apps {
+						selected := app.ID == w.appAudio.activeID
+						dotColor := t.TextMuted.Alpha(0.35)
+						if selected {
+							dotColor = t.Accent
+						} else if app.Active {
+							dotColor = t.Success
+						}
+
+						row := ui.Button(c.Key(app.ID), "").
+							FillWidth().
+							Padding(6, 8).
+							Radius(6).
+							Label(app.Name).
+							Children(func() {
+								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+									ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
+									ui.Text(c, app.Name).FontSize(13).SingleLine().Grow(1)
+									if selected {
+										ui.Text(c, "共享中").FontSize(11).TextColor(t.Accent).Shrink(0)
+									}
+								})
+							})
+						if selected {
+							row.Background(p.activeChannelFill)
+						}
+						if row.Clicked() {
+							w.selectAppAudio(app)
+						}
+					}
+				})
+			})
+		}
+
+		ui.Column(c).FillWidth().Gap(4).AlignItems(ui.Stretch).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "应用音量").FontSize(12).TextColor(t.TextMuted)
+				ui.Spacer(c)
+				ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(w.appAudio.volume*100)))).
+					FontSize(12).
+					FontFeatures("tnum").
+					TextColor(t.TextMuted)
+			})
+			slider := ui.Slider(c.Key("app-audio-volume"), &w.appAudio.volume, 0, 1).
+				Label("应用音量").
+				FillWidth()
+			if slider.Changed() {
+				w.setAppAudioVolume(w.appAudio.volume)
+			}
+		})
+
+		if w.micMuted && w.appAudio.activeID != "" {
+			ui.Text(c, "当前已闭麦，应用音频同步静音").FontSize(11).TextColor(t.Warning)
+		} else {
+			ui.Text(c, "绕过降噪与回声消除 · 闭麦时同步静音").FontSize(11).TextColor(t.TextMuted)
+		}
+
+		if w.appAudio.activeID != "" {
+			stopBtn := ui.Button(c.Key("stop-app-audio"), "停止共享").FillWidth()
+			if stopBtn.Clicked() {
+				w.stopAppAudio()
+			}
+		}
+	})
 }
 
 func (w *Window) renderConnectionBanner(c *ui.Context, p palette, t *ui.Theme) {
