@@ -425,15 +425,6 @@ func (s *Session) SetSpeakerMuted(ctx context.Context, muted bool) error {
 	return cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsOutputMuted: &muted})
 }
 
-// ChannelDetails fetches the full channel record including its description on demand.
-func (s *Session) ChannelDetails(ctx context.Context, sessionGen uint64, channelID ts.ChannelID) (ts.Channel, error) {
-	cli, err := s.activeConnectedClient(sessionGen)
-	if err != nil {
-		return ts.Channel{}, err
-	}
-	return cli.GetChannelInfo(ctx, channelID)
-}
-
 func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, error) {
 	s.mu.RLock()
 	cli := s.client

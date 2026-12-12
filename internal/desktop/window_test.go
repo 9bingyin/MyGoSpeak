@@ -192,12 +192,8 @@ func (f *fakeService) SetSpeakerMuted(_ context.Context, muted bool) error {
 	return nil
 }
 
-func (f *fakeService) ChannelDetails(_ context.Context, _ uint64, channelID ts.ChannelID) (ts.Channel, error) {
-	desc := "测试频道描述"
-	return ts.Channel{ID: channelID, Name: "Lobby", Description: &desc}, nil
-}
-
-func newTestHarness(svc Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
+func newTestHarness(t *testing.T, svc Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
+	t.Helper()
 	var mu sync.Mutex
 	var queued []func()
 
@@ -217,20 +213,33 @@ func newTestHarness(svc Service, bookmarks *storage.BookmarkStore) (*Window, *ui
 		}
 	}
 
-	tester := ui.NewTester(func(c *ui.Context) {
+	tester := ui.NewTester(win.View, 1120, 720)
+	flush := func() {
 		drain()
-		win.View(c)
-	}, 1120, 720)
+		tester.Frame()
+	}
+	t.Cleanup(func() {
+		if u := tester.Untracked(); len(u) > 0 {
+			t.Errorf("untracked signal reads: %v", u)
+		}
+		if se := tester.StaticEffects(); len(se) > 0 {
+			t.Errorf("static effects: %v", se)
+		}
+		if ow := tester.OwnedWrites(); len(ow) > 0 {
+			t.Errorf("owned signal writes: %v", ow)
+		}
+		win.Close()
+		tester.Close()
+	})
 
-	return win, tester, tester.Frame
+	return win, tester, flush
 }
 
 func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
 	bookmarks := storage.NewBookmarkStore(t.TempDir())
 
-	win, tester, flush := newTestHarness(svc, bookmarks)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
 	if _, ok := tester.Find("连接服务器"); !ok {
 		t.Fatalf("expected empty state connect button")
@@ -239,13 +248,13 @@ func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
 	if err := tester.Click("连接服务器"); err != nil {
 		t.Fatalf("click connect button: %v", err)
 	}
-	if !win.connectForm.open {
+	if !win.connectForm.open.Peek() {
 		t.Fatalf("expected connect modal to open")
 	}
 
-	win.connectForm.address = "127.0.0.1:9987"
-	win.connectForm.nickname = "Alice"
-	win.connectForm.name = "My Server"
+	win.connectForm.address.Set("127.0.0.1:9987")
+	win.connectForm.nickname.Set("Alice")
+	win.connectForm.name.Set("My Server")
 	flush()
 
 	if err := tester.Click("连接"); err != nil {
@@ -291,15 +300,14 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		},
 	})
 
-	win, tester, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, nil)
 
 	if _, ok := tester.Find("欢迎加入频道"); !ok {
 		t.Fatalf("expected existing channel message to render")
 	}
 
 	// Send a message into the current channel.
-	win.composerText = "你好 TeamSpeak"
+	win.composerText.Set("你好 TeamSpeak")
 	flush()
 	if err := tester.Click("发送"); err != nil {
 		t.Fatalf("click send: %v", err)
@@ -352,21 +360,9 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 	}
 	svc.mu.Unlock()
 
-	// Toggle the on-demand right-hand inspector via the toolbar button.
-	if err := tester.Click("显示检查器"); err != nil {
-		t.Fatalf("open inspector: %v", err)
-	}
-	if !win.inspectorOpen {
-		t.Fatalf("expected inspector to open")
-	}
-	if _, ok := tester.Find("服务器信息"); !ok {
-		t.Fatalf("expected server inspector heading to render")
-	}
-	if err := tester.Click("关闭检查器"); err != nil {
-		t.Fatalf("close inspector: %v", err)
-	}
-	if win.inspectorOpen {
-		t.Fatalf("expected inspector to close")
+	// Right-hand inspector has been completely removed.
+	if _, ok := tester.Find("显示检查器"); ok {
+		t.Fatalf("must not render removed right-hand inspector toggle")
 	}
 }
 
@@ -534,16 +530,32 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 	audioStore := storage.NewAudioSettingsStore(t.TempDir())
 
-	win, tester, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, nil)
 	win.SetAudioControls(audioSvc, audioStore)
 	flush()
 
 	if err := tester.Click("音频设置"); err != nil {
 		t.Fatalf("open audio settings: %v", err)
 	}
-	if !win.audioModal.open {
+	if !win.audioModal.open.Peek() {
 		t.Fatalf("expected audio settings modal to open")
+	}
+	panelBox, ok := tester.Find("设置")
+	if !ok {
+		t.Fatalf("expected settings dialog with accessibility label '设置'")
+	}
+	if panelBox.W < 950 || panelBox.W > 1050 || panelBox.H < 600 {
+		t.Fatalf("expected Discord-proportioned settings dialog in 1120x720 window (~1024x632), got %.0fx%.0f", panelBox.W, panelBox.H)
+	}
+	if advBox, ok := tester.Find("显示高级语音设置"); !ok {
+		t.Fatalf("expected advanced settings collapsible trigger")
+	} else if navBox, ok := tester.Find("设置导航"); ok {
+		contentLeft := navBox.X + navBox.W
+		leftGap := advBox.X - contentLeft
+		rightGap := (panelBox.X + panelBox.W) - (advBox.X + advBox.W)
+		if rightGap > leftGap+32 {
+			t.Fatalf("expected centered balanced content margins, got left=%.0f right=%.0f", leftGap, rightGap)
+		}
 	}
 
 	// Wait for async device & stats load to settle.
@@ -556,20 +568,27 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		flush()
-		if win.audioModal.hasStats {
+		if win.audioModal.hasStats.Peek() {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	if _, ok := tester.Find("自动平衡成员音量"); !ok {
-		t.Fatalf("expected auto leveling toggle label")
+	for _, want := range []string{"语音", "麦克风", "扬声器", "麦克风音量", "扬声器音量", "噪音抑制", "回声抵消", "自动平衡成员音量", "显示高级语音设置"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q in voice settings tab", want)
+		}
 	}
-	if _, ok := tester.Find("回声消除"); !ok {
-		t.Fatalf("expected echo cancellation toggle label")
+	if _, ok := tester.Find("输入配置文件"); ok {
+		t.Fatalf("must not render input profile section in voice settings")
+	}
+
+	// Expand collapsible advanced voice settings to reveal live diagnostics.
+	if err := tester.Click("显示高级语音设置"); err != nil {
+		t.Fatalf("expand advanced voice settings: %v", err)
 	}
 	if _, ok := tester.Find("语音引擎诊断"); !ok {
-		t.Fatalf("expected audio diagnostics section")
+		t.Fatalf("expected audio diagnostics section after expanding advanced settings")
 	}
 
 	if err := tester.Click("启用麦克风降噪"); err != nil {
@@ -607,10 +626,30 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatalf("expected persisted NoiseSuppression=false, got %+v", saved)
 	}
 
+	// Switch tabs inside the Discord-style two-column settings modal.
+	if _, ok := tester.Find("快捷键"); ok {
+		t.Fatalf("must not render removed shortcuts settings tab")
+	}
+	if err := tester.Click("外观"); err != nil {
+		t.Fatalf("switch to appearance settings tab: %v", err)
+	}
+	if _, ok := tester.Find("外观模式"); !ok {
+		t.Fatalf("expected appearance theme mode control")
+	}
+	if _, ok := tester.Find("界面布局"); ok {
+		t.Fatalf("must not render removed layout section inside appearance settings")
+	}
+	if err := tester.Click("关于"); err != nil {
+		t.Fatalf("switch to about settings tab: %v", err)
+	}
+	if _, ok := tester.Find("协议栈"); !ok {
+		t.Fatalf("expected about settings content")
+	}
+
 	if err := tester.Click("完成"); err != nil {
 		t.Fatalf("close audio settings: %v", err)
 	}
-	if win.audioModal.open {
+	if win.audioModal.open.Peek() {
 		t.Fatalf("expected audio settings modal closed")
 	}
 }
@@ -639,7 +678,7 @@ func TestBuildDeviceOptionsDisambiguatesNamesAndPreservesOfflineSelection(t *tes
 	}
 }
 
-func TestWindowSessionSwitchResetsPrivatePeerAndSendFailurePreservesDraft(t *testing.T) {
+func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{
 		SessionGen: 1,
 		Status:     ts.StatusConnected,
@@ -647,39 +686,29 @@ func TestWindowSessionSwitchResetsPrivatePeerAndSendFailurePreservesDraft(t *tes
 	})
 	svc.sendErr = errors.New("network down")
 
-	win, _, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, nil)
 
-	win.openPrivateChat(ts.ClientEntry{ID: 99, Nickname: "Bob"})
-	win.composerText = "unsent draft"
+	if _, ok := tester.Find("服务器"); ok {
+		t.Fatalf("must not render removed server chat scope tab")
+	}
+
+	win.composerText.Set("unsent draft")
 	win.sendCurrentMessage()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		flush()
-		if win.composerText == "unsent draft" {
+		if win.composerText.Peek() == "unsent draft" {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if win.composerText != "unsent draft" {
-		t.Fatalf("expected failed send to restore draft, got %q", win.composerText)
-	}
-
-	// Switching to a new session generation must clear private peer state.
-	svc.publish(teamspeak.ServerSnapshot{
-		SessionGen: 2,
-		Status:     ts.StatusConnected,
-		Nickname:   "Alice",
-	})
-	flush()
-
-	if win.privatePeerID != 0 || win.chatTab == 2 {
-		t.Fatalf("expected session switch to reset private peer, got peer=%d tab=%d", win.privatePeerID, win.chatTab)
+	if got := win.composerText.Peek(); got != "unsent draft" {
+		t.Fatalf("expected failed send to restore draft, got %q", got)
 	}
 }
 
-func TestWindowHIGSidebarShortcutsPaletteAndDeleteAlert(t *testing.T) {
+func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
 	bookmarks := storage.NewBookmarkStore(t.TempDir())
 	initialBM := []storage.Bookmark{
 		{ID: "bm-1", Name: "Work TS", Address: "ts.work.local:9987", Nickname: "Alice"},
@@ -689,8 +718,7 @@ func TestWindowHIGSidebarShortcutsPaletteAndDeleteAlert(t *testing.T) {
 	}
 
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
-	win, tester, flush := newTestHarness(svc, bookmarks)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
 	// Welcome view should surface saved bookmarks directly for one-click connection.
 	if _, ok := tester.Find("已保存的服务器"); !ok {
@@ -700,47 +728,30 @@ func TestWindowHIGSidebarShortcutsPaletteAndDeleteAlert(t *testing.T) {
 		t.Fatalf("expected seeded bookmark in welcome view")
 	}
 
-	// Toggle sidebar and inspector via toolbar & shortcuts.
+	// Toggle sidebar via toolbar button.
 	if err := tester.Click("隐藏侧边栏"); err != nil {
 		t.Fatalf("hide sidebar: %v", err)
 	}
-	if win.sidebarOpen {
+	if win.sidebarOpen.Peek() {
 		t.Fatalf("expected sidebar closed")
 	}
-	tester.Key(ui.Cmd, ui.KeyB)
-	if !win.sidebarOpen {
-		t.Fatalf("expected Cmd+B to reopen sidebar")
+	if err := tester.Click("显示侧边栏"); err != nil {
+		t.Fatalf("reopen sidebar: %v", err)
+	}
+	if !win.sidebarOpen.Peek() {
+		t.Fatalf("expected toolbar button to reopen sidebar")
 	}
 
-	tester.Key(ui.Cmd, ui.KeyI)
-	if !win.inspectorOpen {
-		t.Fatalf("expected Cmd+I to open inspector")
-	}
-	tester.Key(ui.Cmd, ui.KeyI)
-	if win.inspectorOpen {
-		t.Fatalf("expected Cmd+I to close inspector")
-	}
-
-	// Open command palette with Cmd+K and close with Escape.
-	tester.Key(ui.Cmd, ui.KeyK)
-	if !win.paletteState.Open {
-		t.Fatalf("expected Cmd+K to open command palette")
-	}
-	tester.Key(0, ui.KeyEscape)
-	if win.paletteState.Open {
-		t.Fatalf("expected Escape to close command palette")
-	}
-
-	// Destructive delete alert must default to Cancel on Enter (Apple HIG),
+	// Destructive delete alert must default to Cancel on Enter,
 	// and only delete when explicitly clicking "删除".
 	win.requestDeleteBookmark(initialBM[0])
 	flush()
-	if !win.deleteConfirm.open {
+	if !win.deleteConfirm.open.Peek() {
 		t.Fatalf("expected delete confirmation alert open")
 	}
 	tester.Key(0, ui.KeyEnter)
-	if len(win.savedBookmarks) != 1 {
-		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.savedBookmarks))
+	if len(win.savedBookmarks.Peek()) != 1 {
+		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.savedBookmarks.Peek()))
 	}
 
 	win.requestDeleteBookmark(initialBM[0])
@@ -748,8 +759,8 @@ func TestWindowHIGSidebarShortcutsPaletteAndDeleteAlert(t *testing.T) {
 	if err := tester.Click("删除"); err != nil {
 		t.Fatalf("click destructive delete button: %v", err)
 	}
-	if len(win.savedBookmarks) != 0 {
-		t.Fatalf("expected bookmark deleted, got %+v", win.savedBookmarks)
+	if len(win.savedBookmarks.Peek()) != 0 {
+		t.Fatalf("expected bookmark deleted, got %+v", win.savedBookmarks.Peek())
 	}
 }
 
@@ -764,8 +775,7 @@ func TestWindowConnectingShowsRawDebugLogsAndDisconnectReturnsWelcome(t *testing
 		},
 	})
 
-	win, tester, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	_, tester, flush := newTestHarness(t, svc, nil)
 
 	if _, ok := tester.Find("正在连接到 voice01.example.com"); !ok {
 		t.Fatalf("expected connecting progress header")
@@ -825,15 +835,14 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 		appVolCh:     make(chan float64, 4),
 	}
 
-	win, tester, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	win, tester, flush := newTestHarness(t, svc, nil)
 	win.SetAudioControls(audioSvc, nil)
 	flush()
 
 	if err := tester.Click("共享应用音频"); err != nil {
 		t.Fatalf("open app audio popover: %v", err)
 	}
-	if !win.appAudio.open {
+	if !win.appAudio.open.Peek() {
 		t.Fatalf("expected app audio popover to open")
 	}
 
@@ -845,7 +854,7 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		flush()
-		if len(win.appAudio.apps) == 2 {
+		if len(win.appAudio.apps.Peek()) == 2 {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -868,7 +877,7 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		flush()
-		if win.appAudio.activeID == "app:netease" {
+		if win.appAudio.activeID.Peek() == "app:netease" {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -898,13 +907,13 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		flush()
-		if win.appAudio.activeID == "" {
+		if win.appAudio.activeID.Peek() == "" {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if win.appAudio.activeID != "" {
-		t.Fatalf("expected activeID cleared after stopping, got %q", win.appAudio.activeID)
+	if win.appAudio.activeID.Peek() != "" {
+		t.Fatalf("expected activeID cleared after stopping, got %q", win.appAudio.activeID.Peek())
 	}
 }
 
@@ -924,8 +933,7 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 		appStoppedCh: make(chan struct{}, 4),
 	}
 
-	win, _, flush := newTestHarness(svc, nil)
-	defer win.Close()
+	win, _, flush := newTestHarness(t, svc, nil)
 	win.SetAudioControls(audioSvc, nil)
 	flush()
 
@@ -963,13 +971,13 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 		t.Fatalf("expected stale StartAppAudio after session switch to trigger StopAppAudio")
 	}
 	flush()
-	if win.appAudio.activeID != "" {
-		t.Fatalf("expected stale StartAppAudio not to re-light UI, got %q", win.appAudio.activeID)
+	if win.appAudio.activeID.Peek() != "" {
+		t.Fatalf("expected stale StartAppAudio not to re-light UI, got %q", win.appAudio.activeID.Peek())
 	}
 
 	// Natural exit callback from voice pipeline must clear activeID on UI thread.
-	win.appAudio.activeID = "app:netease"
-	win.appAudio.activeName = "网易云音乐"
+	win.appAudio.activeID.Set("app:netease")
+	win.appAudio.activeName.Set("网易云音乐")
 	audioSvc.mu.Lock()
 	cb := audioSvc.appAudioCb
 	audioSvc.mu.Unlock()
@@ -978,7 +986,213 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 	}
 	cb("")
 	flush()
-	if win.appAudio.activeID != "" || win.appAudio.activeName != "" {
-		t.Fatalf("expected natural exit callback to clear UI state, got (%q, %q)", win.appAudio.activeID, win.appAudio.activeName)
+	if win.appAudio.activeID.Peek() != "" || win.appAudio.activeName.Peek() != "" {
+		t.Fatalf("expected natural exit callback to clear UI state, got (%q, %q)", win.appAudio.activeID.Peek(), win.appAudio.activeName.Peek())
+	}
+}
+
+func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
+	bookmarks := storage.NewBookmarkStore(t.TempDir())
+	seed := []storage.Bookmark{
+		{ID: "bm-1", Name: "Alpha Guild", Address: "alpha.ts.local:9987", Nickname: "Bingyin"},
+		{ID: "bm-2", Name: "Beta Lounge", Address: "beta.ts.local:9987", Nickname: "Bingyin"},
+	}
+	if err := bookmarks.Save(seed); err != nil {
+		t.Fatalf("seed bookmarks: %v", err)
+	}
+
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
+	win, tester, flush := newTestHarness(t, svc, bookmarks)
+
+	// Disconnected home must show TS6-style bookmarks + quick-connect with zero community clutter.
+	for _, want := range []string{"书签", "快速连接", "已保存的服务器", "Alpha Guild", "Beta Lounge", "Bingyin", "离线"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q on redesigned home screen", want)
+		}
+	}
+	for _, forbidden := range []string{"热门服务器", "创建 TeamSpeak 社区", "探索所有社区", "添加联系人", "加入群聊"} {
+		if _, ok := tester.Find(forbidden); ok {
+			t.Fatalf("must not render community feature %q", forbidden)
+		}
+	}
+
+	// Sidebar search filters bookmarks live.
+	win.sidebarSearch.Set("beta")
+	flush()
+	filtered := win.filteredBookmarks()
+	if len(filtered) != 1 || filtered[0].ID != "bm-2" {
+		t.Fatalf("expected sidebar search 'beta' to match only bm-2, got %+v", filtered)
+	}
+
+	// Quick-connect bar connects directly with the entered address and nickname.
+	win.quickAddress.Set("voice.example.com:9987")
+	win.quickNickname.Set("Bingyin")
+	flush()
+	if err := tester.Click("快速连接"); err != nil {
+		t.Fatalf("click quick connect: %v", err)
+	}
+	select {
+	case <-svc.connectedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for quick Connect call")
+	}
+	flush()
+
+	// Connected state must show Discord-style voice strip & online status in bottom-left dock.
+	if _, ok := tester.Find("语音已连接"); !ok {
+		t.Fatalf("expected Discord-style voice connected strip in bottom-left dock")
+	}
+	if _, ok := tester.Find("在线"); !ok {
+		t.Fatalf("expected online status in bottom-left dock")
+	}
+	if err := tester.Click("闭麦"); err != nil {
+		t.Fatalf("click dock mic mute: %v", err)
+	}
+	select {
+	case <-svc.micCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for dock mic mute")
+	}
+	flush()
+	if _, ok := tester.Find("已闭麦"); !ok {
+		t.Fatalf("expected dock status subtitle to reflect muted state")
+	}
+}
+
+func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
+	audioSvc := &fakeAudioSettingsService{
+		settings: storage.DefaultAudioSettings(),
+		inputs: []audioengine.Device{
+			{ID: "mic-1", Name: "PD200X Podcast Mic", IsDefault: true},
+			{ID: "mic-2", Name: "Studio USB Mic"},
+		},
+		outputs: []audioengine.Device{
+			{ID: "spk-1", Name: "Fosi Audio SK02", IsDefault: true},
+			{ID: "spk-2", Name: "ADAM Audio D3V"},
+		},
+		appliedCh: make(chan storage.AudioSettings, 8),
+	}
+	audioStore := storage.NewAudioSettingsStore(t.TempDir())
+
+	win, tester, flush := newTestHarness(t, svc, nil)
+	win.SetAudioControls(audioSvc, audioStore)
+	flush()
+
+	// 1. Open Discord-style Mic popover via the chevron button.
+	if err := tester.Click("选择麦克风"); err != nil {
+		t.Fatalf("open mic popover: %v", err)
+	}
+	if !win.micPopoverOpen.Peek() {
+		t.Fatalf("expected mic popover open")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if len(win.quickInputDevices.Peek()) == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	for _, want := range []string{"输入设备", "默认 - PD200X Podcast Mic", "输入音量", "语音设置"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q in mic popover", want)
+		}
+	}
+	if _, ok := tester.Find("输入配置文件"); ok {
+		t.Fatalf("must not render input profile inside mic popover")
+	}
+
+	// Open right-side input device radio submenu and pick Studio USB Mic.
+	if err := tester.Click("输入设备"); err != nil {
+		t.Fatalf("open input device submenu: %v", err)
+	}
+	if !win.micDeviceMenuOpen.Peek() {
+		t.Fatalf("expected input device submenu open")
+	}
+	if err := tester.Click("Studio USB Mic"); err != nil {
+		t.Fatalf("select input device from submenu: %v", err)
+	}
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.InputDeviceID != "mic-2" {
+			t.Fatalf("expected InputDeviceID=mic-2, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for input device ApplySettings")
+	}
+	flush()
+	if win.micDeviceMenuOpen.Peek() {
+		t.Fatalf("expected input device submenu to close after selection")
+	}
+
+	// Adjust input volume (150%) and confirm live apply + percentage text.
+	win.setInputVolume(1.5)
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.InputVolume != 1.5 {
+			t.Fatalf("expected InputVolume=1.5, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for input volume ApplySettings")
+	}
+	flush()
+	if _, ok := tester.Find("150%"); !ok {
+		t.Fatalf("expected 150%% input volume readout in mic popover")
+	}
+
+	// Click "语音设置" -> must close popover and jump straight to Settings Modal (Voice tab).
+	if err := tester.Click("语音设置"); err != nil {
+		t.Fatalf("click voice settings jump: %v", err)
+	}
+	if win.micPopoverOpen.Peek() {
+		t.Fatalf("expected mic popover to close when jumping to voice settings")
+	}
+	if !win.audioModal.open.Peek() || win.audioModal.activeTab.Peek() != settingsTabVoice {
+		t.Fatalf("expected settings modal open on voice tab, got open=%v tab=%v", win.audioModal.open.Peek(), win.audioModal.activeTab.Peek())
+	}
+	if err := tester.Click("完成"); err != nil {
+		t.Fatalf("close settings modal: %v", err)
+	}
+
+	// 2. Open Speaker popover, switch output device, and adjust output volume.
+	if err := tester.Click("选择扬声器"); err != nil {
+		t.Fatalf("open speaker popover: %v", err)
+	}
+	if !win.spkPopoverOpen.Peek() {
+		t.Fatalf("expected speaker popover open")
+	}
+	for _, want := range []string{"输出设备", "默认 - Fosi Audio SK02", "输出音量", "语音设置"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q in speaker popover", want)
+		}
+	}
+	if err := tester.Click("输出设备"); err != nil {
+		t.Fatalf("open output device submenu: %v", err)
+	}
+	if err := tester.Click("ADAM Audio D3V"); err != nil {
+		t.Fatalf("select output device from submenu: %v", err)
+	}
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.OutputDeviceID != "spk-2" {
+			t.Fatalf("expected OutputDeviceID=spk-2, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for output device ApplySettings")
+	}
+	win.setOutputVolume(0.75)
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.OutputVolume != 0.75 {
+			t.Fatalf("expected OutputVolume=0.75, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for output volume ApplySettings")
+	}
+	flush()
+	if _, ok := tester.Find("75%"); !ok {
+		t.Fatalf("expected 75%% output volume readout in speaker popover")
 	}
 }

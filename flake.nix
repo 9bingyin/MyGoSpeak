@@ -32,14 +32,16 @@
             fontconfig
             gdk-pixbuf
             glib
-            gtk3
+            gtk4
             harfbuzz
-            libayatana-appindicator
             libepoxy
+            libglvnd
             libopus
             libpulseaudio
+            libx11
             pango
             pipewire
+            vulkan-loader
           ];
         in
         {

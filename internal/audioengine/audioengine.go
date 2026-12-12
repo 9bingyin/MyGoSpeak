@@ -92,6 +92,10 @@ type Engine interface {
 	AppAudioActive() (bool, error)
 	// SetAppAudioVolume sets the outgoing mix gain (0.0..=1.0) for captured application audio.
 	SetAppAudioVolume(volume float64) error
+	// SetInputVolume sets the post-DSP microphone gain (0.0..=2.0, default 1.0).
+	SetInputVolume(volume float64) error
+	// SetOutputVolume sets the playback master gain (0.0..=2.0, default 1.0).
+	SetOutputVolume(volume float64) error
 	// SetOutputMuted mutes or unmutes playback output inside the audio mixer.
 	SetOutputMuted(muted bool) error
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.

@@ -26,6 +26,8 @@ const PLAYBACK_RING_SAMPLES: usize = FRAME_SAMPLES * 4; // 80ms lock-free SPSC p
 const RENDER_REF_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC AEC far-end reference ring
 const APP_AUDIO_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC shared app audio ring
 const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
+const DEFAULT_GAIN: f32 = 1.0;
+const MAX_GAIN: f32 = 2.0;
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const PLAYBACK_TARGET_RING_SAMPLES: usize = PLAYBACK_CHUNK_SAMPLES * 2; // keep <= 20ms buffered ahead
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
@@ -41,6 +43,8 @@ pub struct SharedState {
     pub auto_leveling: AtomicBool,
     pub playback_active: AtomicBool,
     app_audio_volume_bits: AtomicU32,
+    input_volume_bits: AtomicU32,
+    output_volume_bits: AtomicU32,
     app_audio_alive: Mutex<Option<Arc<AtomicBool>>>,
     pub speaker_levels: Mutex<Vec<SpeakerLevel>>,
 }
@@ -56,6 +60,8 @@ impl SharedState {
             auto_leveling: AtomicBool::new(true),
             playback_active: AtomicBool::new(false),
             app_audio_volume_bits: AtomicU32::new(DEFAULT_APP_AUDIO_VOLUME.to_bits()),
+            input_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
+            output_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
             app_audio_alive: Mutex::new(None),
             speaker_levels: Mutex::new(Vec::new()),
         }
@@ -87,6 +93,34 @@ impl SharedState {
 
     pub fn app_audio_volume(&self) -> f32 {
         f32::from_bits(self.app_audio_volume_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_input_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, MAX_GAIN)
+        } else {
+            DEFAULT_GAIN
+        };
+        self.input_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn input_volume(&self) -> f32 {
+        f32::from_bits(self.input_volume_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_output_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, MAX_GAIN)
+        } else {
+            DEFAULT_GAIN
+        };
+        self.output_volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn output_volume(&self) -> f32 {
+        f32::from_bits(self.output_volume_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -217,6 +251,12 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 let produced = mixer.mix_into(&mut mix_buf, muted, auto_leveling, &shared.stats);
                 if produced {
                     produced_any = true;
+                    let out_vol = shared.output_volume();
+                    if (out_vol - 1.0).abs() > 1e-4 {
+                        for sample in &mut mix_buf {
+                            *sample = (*sample * out_vol).clamp(-1.0, 1.0);
+                        }
+                    }
                     let _ = prod.push_slice(&mix_buf);
                 } else {
                     break;

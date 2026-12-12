@@ -9,16 +9,20 @@ import (
 
 // AudioSettings holds persisted audio device and DSP preferences.
 type AudioSettings struct {
-	InputDeviceID    string `json:"input_device_id,omitempty"`
-	OutputDeviceID   string `json:"output_device_id,omitempty"`
-	NoiseSuppression bool   `json:"noise_suppression"`
-	EchoCancellation bool   `json:"echo_cancellation"`
-	AutoLeveling     bool   `json:"auto_leveling"`
+	InputDeviceID    string  `json:"input_device_id,omitempty"`
+	OutputDeviceID   string  `json:"output_device_id,omitempty"`
+	InputVolume      float64 `json:"input_volume"`
+	OutputVolume     float64 `json:"output_volume"`
+	NoiseSuppression bool    `json:"noise_suppression"`
+	EchoCancellation bool    `json:"echo_cancellation"`
+	AutoLeveling     bool    `json:"auto_leveling"`
 }
 
 // DefaultAudioSettings returns recommended out-of-the-box voice DSP settings.
 func DefaultAudioSettings() AudioSettings {
 	return AudioSettings{
+		InputVolume:      1.0,
+		OutputVolume:     1.0,
 		NoiseSuppression: true,
 		EchoCancellation: true,
 		AutoLeveling:     true,

@@ -56,10 +56,10 @@ func main() {
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title:     "TeamSpeak",
 			StateKey:  "main",
-			Width:     1080,
-			Height:    700,
-			MinWidth:  740,
-			MinHeight: 480,
+			Width:     1200,
+			Height:    780,
+			MinWidth:  800,
+			MinHeight: 540,
 			Content:   ui.View(view.View),
 		})
 

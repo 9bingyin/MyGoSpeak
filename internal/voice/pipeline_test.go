@@ -43,6 +43,8 @@ type fakeAudioEngine struct {
 	appAudioID       string
 	appAudioActive   bool
 	appAudioVolume   float64
+	inputVolume      float64
+	outputVolume     float64
 	appAudioStopCnt  int
 	startAppErr      error
 }
@@ -174,6 +176,18 @@ func (f *fakeAudioEngine) AppAudioActive() (bool, error) {
 func (f *fakeAudioEngine) SetAppAudioVolume(volume float64) error {
 	f.mu.Lock()
 	f.appAudioVolume = volume
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetInputVolume(volume float64) error {
+	f.mu.Lock()
+	f.inputVolume = volume
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetOutputVolume(volume float64) error {
+	f.mu.Lock()
+	f.outputVolume = volume
 	f.mu.Unlock()
 	return nil
 }

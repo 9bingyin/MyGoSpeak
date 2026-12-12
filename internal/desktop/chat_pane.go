@@ -6,770 +6,910 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
 
-func (w *Window) renderMainWorkspace(c *ui.Context, p palette) {
-	t := c.Theme()
+type workspaceMode uint8
 
-	ui.Column(c).Fill().AlignItems(ui.Stretch).Background(p.contentBg).Children(func() {
-		w.renderUnifiedToolbar(c, p, t)
+const (
+	workspaceWelcome workspaceMode = iota
+	workspaceConnecting
+	workspaceConnected
+)
 
-		if w.snapshot.Status == ts.StatusDisconnected && !w.snapshot.Reconnecting {
-			w.renderWelcomeState(c, p, t)
-			return
+type chatListItem struct {
+	msg     teamspeak.ChatMessage
+	compact bool
+}
+
+type logListItem struct {
+	index int
+	line  string
+}
+
+func (w *Window) renderMainWorkspace() {
+	mode := func() workspaceMode {
+		snap := w.snapshot.Get()
+		if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
+			return workspaceWelcome
 		}
-		if w.snapshot.Status == ts.StatusConnecting && !w.snapshot.Reconnecting {
-			w.renderConnectingState(c, p, t)
-			return
+		if snap.Status == ts.StatusConnecting && !snap.Reconnecting {
+			return workspaceConnecting
 		}
+		return workspaceConnected
+	}
 
-		w.renderConnectionBanner(c, p, t)
-		w.renderMessageList(c, p, t)
-		w.renderComposer(c, p, t)
+	ui.Column().Style(
+		s.Width(s.Fill),
+		s.Height(s.Fill),
+		s.Align(s.Stretch),
+		s.Background(colorContentBg),
+	).Children(func() {
+		w.renderUnifiedToolbar()
+
+		ui.DynamicOn(mode, func(m workspaceMode) {
+			switch m {
+			case workspaceWelcome:
+				w.renderWelcomeState()
+			case workspaceConnecting:
+				w.renderConnectingState()
+			default:
+				w.renderConnectionBanner()
+				w.renderMessageList()
+				w.renderComposer()
+			}
+		})
 	})
 }
 
-func (w *Window) renderUnifiedToolbar(c *ui.Context, p palette, t *ui.Theme) {
-	showChatTabs := w.snapshot.Status == ts.StatusConnected || w.snapshot.Reconnecting
-
-	labels := []string{"频道", "服务器"}
-	if w.privatePeerID != 0 {
-		peerLabel := w.privatePeer
-		if peerLabel == "" {
-			peerLabel = "私聊"
+func (w *Window) renderUnifiedToolbar() {
+	ui.Toolbar(func() {
+		sidebarLabel := func() string {
+			return ternaryString(w.sidebarOpen.Get(), "隐藏侧边栏", "显示侧边栏")
 		}
-		if w.unreadPrivate > 0 && w.chatTab != 2 {
-			peerLabel = fmt.Sprintf("@ %s (%d)", peerLabel, w.unreadPrivate)
-		} else {
-			peerLabel = "@ " + peerLabel
-		}
-		labels = append(labels, peerLabel)
-	} else if w.chatTab >= 2 {
-		w.chatTab = 0
-	}
-
-	ui.Toolbar(c, func() {
-		sidebarTip := ternaryString(w.sidebarOpen, "隐藏侧边栏", "显示侧边栏")
-		sidebarBtn := ui.Button(c.Key("toggle-sidebar"), "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label(sidebarTip).
-			Tooltip(sidebarTip+" (Ctrl+B)").
-			KeyShortcuts(ui.Cmd, ui.KeyB).
+		ui.Button("").
+			Label(sidebarLabel).
+			Tooltip(sidebarLabel).
+			OnClick(func() { w.sidebarOpen.Set(!w.sidebarOpen.Peek()) }).
+			Style(
+				s.Width(30),
+				s.Height(30),
+				s.Padding(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).
 			Children(func() {
-				ic := ui.Icon(c, iconSidebarLeft).FontSize(15)
-				if w.sidebarOpen {
-					ic.TextColor(t.TextMuted)
-				}
+				ui.Icon(iconSidebarLeft).Style(
+					s.FontSize(15),
+					s.When(w.sidebarOpen, s.TextColor(s.Palette.TextMuted)),
+				)
 			})
-		if sidebarBtn.Clicked() {
-			w.sidebarOpen = !w.sidebarOpen
-		}
 
-		heading := w.chatHeading()
-		title := ui.Text(c, heading).
-			FontSize(14).
-			FontWeight(600).
-			SingleLine().
-			MaxWidth(200).
-			Margin(0, 4, 0, 4)
-		if title.Truncated() {
-			title.Tooltip(heading)
-		}
-
-		ui.Spacer(c)
-
-		if showChatTabs {
-			seg := ui.Segmented(c.Key("chat-scope"), &w.chatTab, labels...)
-			if seg.Changed() && w.chatTab == 2 {
-				w.unreadPrivate = 0
+		title := ui.Text(w.chatHeading).Style(
+			s.FontSize(14),
+			s.FontWeight(s.Semibold),
+			s.SingleLine(true),
+			s.MaxWidth(220),
+			s.Margin(0, 4, 0, 4),
+		)
+		title.Tooltip(func() string {
+			if title.Truncated().Get() {
+				return w.chatHeading()
 			}
-			ui.Spacer(c)
-		}
-
-		micIcon := iconMic
-		micTip := "闭麦"
-		if w.micMuted {
-			micIcon = iconMicOff
-			micTip = "取消闭麦"
-		}
-		micToggle := ui.Toggle(c.Key("toggle-mic"), &w.micMuted, "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label(micTip).
-			Tooltip(micTip+" (Ctrl+M)").
-			KeyShortcuts(ui.Cmd, ui.KeyM).
-			Children(func() {
-				ic := ui.Icon(c, micIcon).FontSize(15)
-				if w.micMuted {
-					ic.TextColor(t.Danger)
-				}
-			})
-		if w.micMuted {
-			micToggle.Background(p.dangerSurface)
-		}
-		if micToggle.Changed() {
-			w.setMicrophoneMuted(w.micMuted)
-		}
-
-		speakerIcon := iconHeadphones
-		speakerTip := "静音"
-		if w.speakerMuted {
-			speakerIcon = iconHeadphonesOff
-			speakerTip = "取消静音"
-		}
-		speakerToggle := ui.Toggle(c.Key("toggle-speaker"), &w.speakerMuted, "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label(speakerTip).
-			Tooltip(speakerTip+" (Ctrl+Shift+D)").
-			KeyShortcuts(ui.Cmd|ui.Shift, ui.KeyD).
-			Children(func() {
-				ic := ui.Icon(c, speakerIcon).FontSize(15)
-				if w.speakerMuted {
-					ic.TextColor(t.Danger)
-				}
-			})
-		if w.speakerMuted {
-			speakerToggle.Background(p.dangerSurface)
-		}
-		if speakerToggle.Changed() {
-			w.setSpeakerMuted(w.speakerMuted)
-		}
-
-		shareActive := w.appAudio.activeID != ""
-		shareTip := "共享应用音频"
-		if shareActive {
-			name := w.appAudio.activeName
-			if name == "" {
-				name = w.appAudio.activeID
-			}
-			if w.micMuted {
-				shareTip = "正在共享：" + name + "（闭麦已静音）"
-			} else {
-				shareTip = "正在共享：" + name
-			}
-		}
-		shareBtn := ui.Button(c.Key("share-app-audio"), "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label("共享应用音频").
-			Tooltip(shareTip).
-			Children(func() {
-				ic := ui.Icon(c, iconMusic).FontSize(14).TextColor(t.TextMuted)
-				if shareActive {
-					if w.micMuted {
-						ic.TextColor(t.Warning)
-					} else {
-						ic.TextColor(t.Accent)
-					}
-				}
-			})
-		if shareActive {
-			if w.micMuted {
-				shareBtn.Background(p.warningSurface)
-			} else {
-				shareBtn.Background(p.activeChannelFill)
-			}
-		}
-		if shareBtn.Clicked() {
-			w.toggleAppAudioPopover()
-		}
-		ui.Popover(c.Key("app-audio-popover"), shareBtn, &w.appAudio.open, func() {
-			w.renderAppAudioPopover(c, p, t)
+			return ""
 		})
 
-		audioBtn := ui.Button(c.Key("audio-settings"), "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label("音频设置").
-			Tooltip("音频设置 (Ctrl+,)").
-			KeyShortcuts(ui.Cmd, ui.KeyComma).
-			Children(func() {
-				ui.Icon(c, iconSliders).FontSize(14).TextColor(t.TextMuted)
-			})
-		if audioBtn.Clicked() {
-			w.openAudioSettings()
-		}
+		ui.Spacer()
 
-		inspectorTip := ternaryString(w.inspectorOpen, "隐藏检查器", "显示检查器")
-		inspectorToggle := ui.Toggle(c.Key("toggle-inspector"), &w.inspectorOpen, "").
-			Size(30, 30).
-			Padding(0).
-			Center().
-			Label(inspectorTip).
-			Tooltip(inspectorTip+" (Ctrl+I)").
-			KeyShortcuts(ui.Cmd, ui.KeyI).
-			Children(func() {
-				ic := ui.Icon(c, iconInspector).FontSize(15).TextColor(t.TextMuted)
-				if w.inspectorOpen {
-					ic.TextColor(t.Accent)
-				}
-			})
-		if inspectorToggle.Changed() && w.inspectorOpen {
-			w.syncInspectorWithSelection()
-		}
+		// When the sidebar (and its Discord dock) is collapsed, surface compact voice controls here.
+		ui.Show(func() bool { return !w.sidebarOpen.Get() }, func() {
+			micLabel := func() string {
+				return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
+			}
+			ui.Toggle(w.micMuted, "").
+				Label(micLabel).
+				Tooltip(micLabel).
+				OnChange(func() { w.setMicrophoneMuted(w.micMuted.Peek()) }).
+				Style(
+					s.Width(30),
+					s.Height(30),
+					s.Padding(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.When(w.micMuted, s.Background(colorMutedPillBg)),
+				).
+				Children(func() {
+					ui.Icon(func() *ui.SVG {
+						if w.micMuted.Get() {
+							return iconMicOff
+						}
+						return iconMic
+					}).Style(
+						s.FontSize(15),
+						s.When(w.micMuted, s.TextColor(colorMutedIcon)),
+					)
+				})
+
+			speakerLabel := func() string {
+				return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
+			}
+			ui.Toggle(w.speakerMuted, "").
+				Label(speakerLabel).
+				Tooltip(speakerLabel).
+				OnChange(func() { w.setSpeakerMuted(w.speakerMuted.Peek()) }).
+				Style(
+					s.Width(30),
+					s.Height(30),
+					s.Padding(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
+				).
+				Children(func() {
+					ui.Icon(func() *ui.SVG {
+						if w.speakerMuted.Get() {
+							return iconHeadphonesOff
+						}
+						return iconHeadphones
+					}).Style(
+						s.FontSize(15),
+						s.When(w.speakerMuted, s.TextColor(colorMutedIcon)),
+					)
+				})
+
+			ui.Button("").
+				Label("音频设置").
+				Tooltip("音频设置").
+				OnClick(w.openAudioSettings).
+				Style(
+					s.Width(30),
+					s.Height(30),
+					s.Padding(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+				).
+				Children(func() {
+					ui.Icon(iconSettings).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
+				})
+		})
 	}).
 		Label("主工具栏").
-		FillWidth().
-		Height(topBarHeight).
-		Shrink(0).
-		Padding(0, 12).
-		Gap(4).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(p.hairline)
+		Style(
+			s.Width(s.Fill),
+			s.Height(topBarHeight),
+			s.NoShrink(true),
+			s.Padding(0, 12),
+			s.Gap(4),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(colorHairline),
+		)
 }
 
-func (w *Window) renderAppAudioPopover(c *ui.Context, p palette, t *ui.Theme) {
-	ui.Column(c).Width(284).Padding(4).Gap(10).AlignItems(ui.Stretch).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			ui.Text(c, "共享应用音频").FontSize(13).FontWeight(600)
-			ui.Spacer(c)
-			refreshBtn := ui.Button(c.Key("refresh-app-audio"), "刷新").
-				FontSize(12).
-				Padding(4, 8).
-				Disabled(w.appAudio.loading)
-			if refreshBtn.Clicked() {
-				w.refreshAppAudioList()
-			}
+func (w *Window) renderAppAudioPopover() {
+	ui.Column().Style(
+		s.Width(284),
+		s.Padding(4),
+		s.Gap(10),
+		s.Align(s.Stretch),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text("共享应用音频").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+			ui.Spacer()
+			ui.Button("刷新").
+				Disabled(w.appAudio.loading).
+				OnClick(w.refreshAppAudioList).
+				Style(s.FontSize(12), s.Padding(4, 8))
 		})
 
-		if w.appAudio.loading && len(w.appAudio.apps) == 0 {
-			ui.Text(c, "正在扫描音频应用…").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
-		} else if w.appAudio.loadError != "" {
-			ui.Text(c, "枚举失败："+w.appAudio.loadError).FontSize(12).TextColor(t.Danger).Padding(8, 2)
-		} else if len(w.appAudio.apps) == 0 {
-			ui.Text(c, "未发现可捕获的音频应用").FontSize(12).TextColor(t.TextMuted).Padding(8, 2)
-		} else {
-			connected := w.snapshot.Status == ts.StatusConnected
-			ui.Scroll(c).FillWidth().MaxHeight(200).Children(func() {
-				ui.Column(c).FillWidth().Gap(3).AlignItems(ui.Stretch).Children(func() {
-					for _, app := range w.appAudio.apps {
-						selected := app.ID == w.appAudio.activeID
-						dotColor := t.TextMuted.Alpha(0.35)
-						if selected {
-							dotColor = t.Accent
-						} else if app.Active {
-							dotColor = t.Success
+		ui.Dynamic(func() {
+			loading := w.appAudio.loading.Get()
+			loadErr := w.appAudio.loadError.Get()
+			apps := w.appAudio.apps.Get()
+
+			if loading && len(apps) == 0 {
+				ui.Text("正在扫描音频应用…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				return
+			}
+			if loadErr != "" {
+				ui.Text("枚举失败："+loadErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Padding(8, 2))
+				return
+			}
+			if len(apps) == 0 {
+				ui.Text("未发现可捕获的音频应用").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				return
+			}
+
+			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(200)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(3), s.Align(s.Stretch)).Children(func() {
+					ui.For(w.appAudio.apps, func(app audioengine.AudioApp) string { return app.ID }, func(app audioengine.AudioApp) {
+						selected := func() bool { return w.appAudio.activeID.Get() == app.ID }
+						disabled := func() bool {
+							if w.appAudio.busy.Get() {
+								return true
+							}
+							return w.snapshot.Get().Status != ts.StatusConnected && !selected()
 						}
 
-						row := ui.Button(c.Key(app.ID), "").
-							FillWidth().
-							Padding(6, 8).
-							Radius(6).
+						ui.Button("").
 							Label(app.Name).
-							Disabled(w.appAudio.busy || (!connected && !selected)).
+							Disabled(disabled).
+							OnClick(func() { w.selectAppAudio(app) }).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(6, 8),
+								s.Radius(6),
+								s.When(selected, s.Background(colorActiveChannelFill)),
+							).
 							Children(func() {
-								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-									ui.Box(c).Size(6, 6).Radius(3).Background(dotColor).Shrink(0)
-									ui.Text(c, app.Name).FontSize(13).SingleLine().Grow(1)
-									if selected {
-										ui.Text(c, "共享中").FontSize(11).TextColor(t.Accent).Shrink(0)
-									}
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Box().Style(
+										s.Width(6),
+										s.Height(6),
+										s.Radius(3),
+										s.NoShrink(true),
+										s.Background(func() s.Color {
+											if selected() {
+												return s.Palette.Accent
+											}
+											if app.Active {
+												return colorOnlineGreen
+											}
+											return s.Palette.TextMuted.Alpha(0.35)
+										}),
+									)
+									ui.Text(app.Name).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+									ui.Show(selected, func() {
+										ui.Text("共享中").Style(s.FontSize(11), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+									})
 								})
 							})
-						if selected {
-							row.Background(p.activeChannelFill)
-						}
-						if row.Clicked() {
-							w.selectAppAudio(app)
-						}
-					}
+					})
 				})
 			})
-		}
-
-		ui.Column(c).FillWidth().Gap(4).AlignItems(ui.Stretch).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "应用音量").FontSize(12).TextColor(t.TextMuted)
-				ui.Spacer(c)
-				ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(w.appAudio.volume*100)))).
-					FontSize(12).
-					FontFeatures("tnum").
-					TextColor(t.TextMuted)
-			})
-			slider := ui.Slider(c.Key("app-audio-volume"), &w.appAudio.volume, 0, 1).
-				Label("应用音量").
-				FillWidth()
-			if slider.Changed() {
-				w.setAppAudioVolume(w.appAudio.volume)
-			}
 		})
 
-		if w.snapshot.Status != ts.StatusConnected {
-			ui.Text(c, "连接语音频道后可开始共享").FontSize(11).TextColor(t.TextMuted)
-		} else if w.micMuted && w.appAudio.activeID != "" {
-			ui.Text(c, "当前已闭麦，应用音频同步静音").FontSize(11).TextColor(t.Warning)
-		} else {
-			ui.Text(c, "绕过降噪与回声消除 · 闭麦时同步静音").FontSize(11).TextColor(t.TextMuted)
-		}
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Stretch)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+				ui.Text("应用音量").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Spacer()
+				ui.Text(func() string {
+					return fmt.Sprintf("%d%%", int(math.Round(w.appAudio.volume.Get()*100)))
+				}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Slider(w.appAudio.volume, 0, 1).
+				Label("应用音量").
+				OnChange(func() { w.setAppAudioVolume(w.appAudio.volume.Peek()) }).
+				Style(s.Width(s.Fill))
+		})
 
-		if w.appAudio.activeID != "" {
-			stopBtn := ui.Button(c.Key("stop-app-audio"), "停止共享").
-				FillWidth().
-				Disabled(w.appAudio.busy)
-			if stopBtn.Clicked() {
-				w.stopAppAudio()
+		ui.Text(func() string {
+			if w.snapshot.Get().Status != ts.StatusConnected {
+				return "连接语音频道后可开始共享"
 			}
-		}
+			if w.micMuted.Get() && w.appAudio.activeID.Get() != "" {
+				return "当前已闭麦，应用音频同步静音"
+			}
+			return "绕过降噪与回声消除 · 闭麦时同步静音"
+		}).Style(
+			s.FontSize(11),
+			s.TextColor(func() s.Color {
+				if w.snapshot.Get().Status == ts.StatusConnected && w.micMuted.Get() && w.appAudio.activeID.Get() != "" {
+					return s.Palette.Warning
+				}
+				return s.Palette.TextMuted
+			}),
+		)
+
+		ui.Show(func() bool { return w.appAudio.activeID.Get() != "" }, func() {
+			ui.Button("停止共享").
+				Disabled(w.appAudio.busy).
+				OnClick(w.stopAppAudio).
+				Style(s.Width(s.Fill))
+		})
 	})
 }
 
-func (w *Window) renderConnectionBanner(c *ui.Context, p palette, t *ui.Theme) {
-	if !w.snapshot.Reconnecting {
-		return
-	}
-	latestLog := ""
-	if n := len(w.snapshot.ConnectLogs); n > 0 {
-		latestLog = w.snapshot.ConnectLogs[n-1]
-	}
+func (w *Window) renderConnectionBanner() {
+	ui.Show(func() bool { return w.snapshot.Get().Reconnecting }, func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.NoShrink(true),
+			s.Padding(8, 16),
+			s.Align(s.Center),
+			s.Gap(10),
+			s.Background(colorWarningSurface),
+			s.BorderWidth(0, 0, 1, 0),
+			s.BorderColor(colorHairline),
+		).Children(func() {
+			ui.Spinner()
+			ui.Text("连接已中断，正在自动重连…").Style(s.FontSize(12), s.NoShrink(true))
 
-	ui.Row(c).
-		FillWidth().
-		Shrink(0).
-		Padding(7, 16).
-		AlignItems(ui.Center).
-		Gap(8).
-		Background(p.warningSurface).
-		BorderWidth(0, 0, 1, 0).
-		BorderColor(p.hairline).
-		Children(func() {
-			ui.Spinner(c)
-			ui.Text(c, "正在重新连接…").FontSize(12).Shrink(0)
-			if latestLog != "" {
-				ui.Text(c, latestLog).
-					Font("monospace").
-					FontSize(11).
-					TextColor(t.TextMuted).
-					SingleLine().
-					Grow(1)
-			} else {
-				ui.Spacer(c)
-			}
-			if ui.Button(c, "取消").FontSize(11).Padding(3, 8).Shrink(0).Clicked() {
-				w.disconnect()
-			}
+			ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) > 0 }, func() {
+				ui.Text(func() string {
+					logs := w.snapshot.Get().ConnectLogs
+					if len(logs) == 0 {
+						return ""
+					}
+					return logs[len(logs)-1]
+				}).Style(
+					s.Font("monospace"),
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+					s.Grow(1),
+				)
+			}, func() {
+				ui.Spacer()
+			})
+
+			ui.Button("取消").
+				OnClick(w.disconnect).
+				Style(s.FontSize(11), s.Padding(3, 8), s.NoShrink(true))
 		})
+	})
 }
 
-func (w *Window) renderConnectingState(c *ui.Context, p palette, t *ui.Theme) {
-	target := w.snapshot.Address
-	if bm := w.currentBookmark(); bm != nil {
-		name := bookmarkDisplayName(*bm)
-		if name != bm.Address {
-			target = name + " (" + bm.Address + ")"
+func (w *Window) renderConnectingState() {
+	targetText := func() string {
+		snap := w.snapshot.Get()
+		target := snap.Address
+		if bm := w.findBookmark(w.savedBookmarks.Get(), snap.BookmarkID); bm != nil {
+			name := bookmarkDisplayName(*bm)
+			if name != bm.Address {
+				target = name + " (" + bm.Address + ")"
+			}
 		}
-	}
-	if target == "" {
-		target = "服务器"
+		if target == "" {
+			target = "服务器"
+		}
+		return "正在连接到 " + target
 	}
 
-	logs := w.snapshot.ConnectLogs
+	logItems := func() []logListItem {
+		logs := w.snapshot.Get().ConnectLogs
+		out := make([]logListItem, len(logs))
+		for i, line := range logs {
+			out[i] = logListItem{index: i, line: line}
+		}
+		return out
+	}
 
-	ui.Column(c).
-		Grow(1).
-		FillWidth().
-		AlignItems(ui.Center).
-		Padding(32, 24).
-		Gap(16).
-		Children(func() {
-			ui.Row(c).
-				Width(640).
-				MaxWidth(640).
-				Shrink(0).
-				AlignItems(ui.Center).
-				Gap(10).
-				Children(func() {
-					ui.Spinner(c)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, "正在连接到 "+target).FontSize(15).FontWeight(600).SingleLine()
-						ui.Text(c, "实时显示 TeamSpeak 连接调试日志").FontSize(12).TextColor(t.TextMuted)
+	ui.Column().Style(
+		s.Grow(1),
+		s.Width(s.Fill),
+		s.Align(s.Center),
+		s.Padding(32, 24),
+		s.Gap(16),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(640),
+			s.MaxWidth(640),
+			s.NoShrink(true),
+			s.Align(s.Center),
+			s.Gap(10),
+		).Children(func() {
+			ui.Spinner()
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text(targetText).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.SingleLine(true))
+				ui.Text("实时显示 TeamSpeak 连接调试日志").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+			ui.Button("取消").OnClick(w.disconnect)
+		})
+
+		ui.Box().Style(
+			s.Width(640),
+			s.MaxWidth(640),
+			s.Grow(1),
+			s.Radius(10),
+			s.Background(colorElevatedBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorHairline),
+		).Children(func() {
+			ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) == 0 }, func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.Padding(20),
+				).Children(func() {
+					ui.Text("等待连接日志…").Style(s.Font("monospace"), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				})
+			}, func() {
+				ui.List(
+					logItems,
+					func(it logListItem) int { return it.index },
+					func(it logListItem, _ ui.ListRow) {
+						ui.Text(it.line).
+							Selectable().
+							Style(
+								s.Font("monospace"),
+								s.FontSize(11),
+								s.FontFeatures("tnum"),
+								s.LineHeight(1.4),
+								s.TextColor(s.Palette.TextMuted),
+							)
+					},
+				).
+					FollowEnd().
+					Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(12, 14), s.Gap(4))
+			})
+		})
+	})
+}
+
+// renderWelcomeState implements the TS6-inspired disconnected home screen
+// with all community, discover, contacts, and group-chat chrome stripped out.
+func (w *Window) renderWelcomeState() {
+	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Padding(28, 28, 36, 28),
+		).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.MaxWidth(760),
+				s.Gap(22),
+			).Children(func() {
+				// Direct quick-connect bar inspired by TS6's "IP / 域 / 服务器昵称 [▶]".
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Padding(20, 22),
+					s.Gap(14),
+					s.Radius(14),
+					s.Background(colorElevatedBg),
+					s.BorderWidth(1),
+					s.BorderColor(colorHairline),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+							ui.Text("快速连接").Style(s.FontSize(16), s.FontWeight(s.Semibold))
+							ui.Text("输入 TeamSpeak 3 或 6 服务器地址直接加入，或配置密码与默认频道。").
+								Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+						})
+						ui.Button("连接服务器").
+							Tooltip("打开完整连接与书签弹窗").
+							OnClick(func() { w.openConnectDialog(nil) }).
+							Style(s.NoShrink(true), s.FontSize(12.5))
 					})
-					if ui.Button(c, "取消").Clicked() {
-						w.disconnect()
-					}
+
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.TextInput(w.quickAddress).
+							Placeholder("IP / 域名 / 端口（例如 ts.example.com:9987）").
+							OnSubmit(w.submitQuickConnect).
+							Label("服务器地址").
+							Style(s.Grow(1))
+
+						ui.TextInput(w.quickNickname).
+							Placeholder("昵称").
+							OnSubmit(w.submitQuickConnect).
+							Label("昵称").
+							Style(s.Width(156), s.NoShrink(true))
+
+						ui.PrimaryButton("").
+							Label("快速连接").
+							Tooltip("立即连接 (Enter)").
+							Disabled(func() bool { return strings.TrimSpace(w.quickAddress.Get()) == "" }).
+							OnClick(w.submitQuickConnect).
+							Style(
+								s.Height(34),
+								s.Padding(0, 14),
+								s.Radius(8),
+								s.NoShrink(true),
+							).
+							Children(func() {
+								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+									ui.Text("连接").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+									ui.Icon(iconArrowRight).Style(s.FontSize(14), s.TextColor(s.Palette.AccentText))
+								})
+							})
+					})
 				})
 
-			ui.Box(c).
-				Width(640).
-				MaxWidth(640).
-				Grow(1).
-				Radius(10).
-				Background(p.elevatedBg).
-				Border(1, p.hairline).
-				Children(func() {
-					if len(logs) == 0 {
-						ui.Column(c).Fill().Center().Padding(20).Children(func() {
-							ui.Text(c, "等待连接日志…").Font("monospace").FontSize(12).TextColor(t.TextMuted)
+				// Connection failure + debug logs panel (when last connect failed).
+				ui.Show(func() bool { return w.snapshot.Get().LastError != "" }, func() {
+					ui.Column().Style(
+						s.Width(s.Fill),
+						s.MaxHeight(180),
+						s.Padding(12, 14),
+						s.Gap(6),
+						s.Radius(12),
+						s.Background(colorDangerSurface),
+						s.BorderWidth(1),
+						s.BorderColor(s.Palette.Danger.Alpha(0.35)),
+					).Children(func() {
+						ui.Text(func() string { return "连接失败：" + w.snapshot.Get().LastError }).
+							Selectable().
+							Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.Danger))
+
+						ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) > 0 }, func() {
+							ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+								ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+									ui.For(func() []logListItem {
+										logs := w.snapshot.Get().ConnectLogs
+										out := make([]logListItem, len(logs))
+										for i, line := range logs {
+											out[i] = logListItem{index: i, line: line}
+										}
+										return out
+									}, func(it logListItem) int { return it.index }, func(it logListItem) {
+										ui.Text(it.line).
+											Selectable().
+											Style(
+												s.Font("monospace"),
+												s.FontSize(10.5),
+												s.FontFeatures("tnum"),
+												s.TextColor(s.Palette.TextMuted),
+											)
+									})
+								})
+							})
+						})
+					})
+				})
+
+				// Saved servers card grid (clean replacement for TS6's community discovery cards).
+				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Text("已保存的服务器").Style(s.FontSize(14), s.FontWeight(s.Semibold))
+						ui.Show(func() bool { return len(w.savedBookmarks.Get()) > 0 }, func() {
+							ui.Badge(func() string {
+								return fmt.Sprintf("%d", len(w.savedBookmarks.Get()))
+							}).Style(s.FontFeatures("tnum"))
+						})
+						ui.Spacer()
+						ui.Button("新建书签").
+							OnClick(func() { w.openConnectDialog(nil) }).
+							Style(s.FontSize(12), s.Padding(4, 10))
+					})
+
+					ui.Show(func() bool { return len(w.savedBookmarks.Get()) == 0 }, func() {
+						ui.Column().Style(
+							s.Width(s.Fill),
+							s.Padding(32, 24),
+							s.Gap(10),
+							s.Radius(14),
+							s.Background(colorElevatedBg),
+							s.BorderWidth(1),
+							s.BorderColor(colorHairline),
+							s.Align(s.Center),
+						).Children(func() {
+							ui.Box().Style(
+								s.Width(42),
+								s.Height(42),
+								s.Radius(10),
+								s.Align(s.Center),
+								s.Justify(s.Center),
+								s.Background(colorActiveChannelFill),
+							).Children(func() {
+								ui.Icon(iconServer).Style(s.FontSize(20), s.TextColor(s.Palette.Accent))
+							})
+							ui.Text("还没有保存的服务器书签").Style(s.FontSize(14), s.FontWeight(s.Medium))
+							ui.Text("保存常用服务器后可在这里或左侧书签栏一键直连。").
+								Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						})
+					}, func() {
+						ui.Box().Style(
+							s.Width(s.Fill),
+							s.Columns(s.Repeat(2, s.Fr(1))),
+							s.Gap(12),
+						).Children(func() {
+							ui.For(w.savedBookmarks, func(bm storage.Bookmark) string { return bm.ID }, func(bm storage.Bookmark) {
+								w.renderWelcomeBookmarkCard(bm)
+							})
+						})
+					})
+				})
+			})
+		})
+	})
+}
+
+func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
+	name := bookmarkDisplayName(bm)
+	card := ui.ButtonBase().
+		Label("连接 "+name).
+		OnClick(func() { w.connectBookmark(bm) }).
+		Style(
+			s.Width(s.Fill),
+			s.Padding(14, 16),
+			s.Radius(12),
+			s.Direction(s.Vertical),
+			s.Align(s.Stretch),
+			s.Gap(10),
+			s.Background(colorElevatedBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorHairline),
+			s.Hover(s.Background(colorElevatedHover), s.BorderColor(s.Palette.Accent.Alpha(0.45))),
+			s.Pressed(s.Background(colorElevatedHover)),
+		)
+
+	card.ContextMenu(func(m *ui.Menu) {
+		m.Item("连接").OnClick(func() { w.connectBookmark(bm) })
+		m.Item("编辑书签…").OnClick(func() {
+			copyBM := bm
+			w.openConnectDialog(&copyBM)
+		})
+		m.Separator()
+		m.Item("删除书签…").Danger().OnClick(func() {
+			w.requestDeleteBookmark(bm)
+		})
+	})
+
+	card.Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Avatar(name, nil).Style(s.Width(36), s.Height(36), s.FontSize(13), s.NoShrink(true))
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text(name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
+				ui.Text(bm.Address).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+			})
+			ui.Icon(iconChevronRight).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			nick := bm.Nickname
+			if nick == "" {
+				nick = "TeamSpeakUser"
+			}
+			ui.Text("昵称："+nick).Style(
+				s.FontSize(11),
+				s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true),
+			)
+			if bm.DefaultChannel != "" {
+				ui.Text("·").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+				ui.Text("# "+bm.DefaultChannel).Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			}
+		})
+	})
+}
+
+func (w *Window) renderMessageList() {
+	msgItems := func() []chatListItem {
+		msgs := w.filteredMessages()
+		out := make([]chatListItem, len(msgs))
+		for i, msg := range msgs {
+			out[i] = chatListItem{
+				msg:     msg,
+				compact: i > 0 && sameMessageGroup(msgs[i-1], msg),
+			}
+		}
+		return out
+	}
+
+	ui.Show(func() bool { return len(w.filteredMessages()) == 0 }, func() {
+		ui.Column().Style(
+			s.Grow(1),
+			s.Width(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.Padding(24),
+			s.Gap(4),
+		).Children(func() {
+			ui.Text("暂无消息").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text("发送第一条消息开始聊天。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		})
+	}, func() {
+		ui.Box().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+			list := ui.List(
+				msgItems,
+				func(it chatListItem) uint64 { return it.msg.ID },
+				func(it chatListItem, _ ui.ListRow) {
+					msg := it.msg
+					if msg.System {
+						ui.Row().Style(
+							s.Width(s.Fill),
+							s.Padding(8, 0),
+							s.Justify(s.Center),
+						).Children(func() {
+							ui.Text(msg.Body).Style(
+								s.FontSize(11),
+								s.TextColor(s.Palette.TextMuted),
+								s.Padding(3, 10),
+								s.Radius(999),
+								s.Background(colorRowSelectFill),
+							)
 						})
 						return
 					}
-					ui.List(c, &w.connectLogList, len(logs)).
-						ItemKey(func(i int) any { return i }).
-						Fill().
-						Padding(12, 14).
-						Gap(4).
-						Rows(func(r ui.ListRow) {
-							ui.Text(c, logs[r.Index]).
-								Font("monospace").
-								FontSize(11).
-								FontFeatures("tnum").
-								LineHeight(1.4).
-								TextColor(t.TextMuted).
-								Selectable()
-						})
-				})
-		})
-}
 
-func (w *Window) renderWelcomeState(c *ui.Context, p palette, t *ui.Theme) {
-	ui.Column(c).
-		Grow(1).
-		FillWidth().
-		Center().
-		Padding(32).
-		Gap(18).
-		Children(func() {
-			ui.Column(c).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Box(c).
-					Size(48, 48).
-					Radius(12).
-					Center().
-					Background(p.activeChannelFill).
-					Children(func() {
-						ui.Icon(c, iconServer).FontSize(22).TextColor(t.Accent)
-					})
-				ui.Text(c, "TeamSpeak").FontSize(22).FontWeight(600)
-				ui.Text(c, "连接服务器以加入语音频道或收发消息。").
-					FontSize(13).
-					TextColor(t.TextMuted)
-			})
-
-			ui.Row(c).Gap(10).Children(func() {
-				if ui.PrimaryButton(c, "连接服务器").Clicked() {
-					w.openConnectDialog(nil)
-				}
-				if ui.Button(c, "音频设置").Clicked() {
-					w.openAudioSettings()
-				}
-			})
-
-			if w.snapshot.LastError != "" {
-				ui.Column(c).
-					Width(440).
-					MaxHeight(160).
-					Padding(10, 12).
-					Gap(6).
-					Radius(10).
-					Background(p.dangerSurface).
-					Border(1, t.Danger.Alpha(0.35)).
-					Children(func() {
-						ui.Text(c, "连接失败："+w.snapshot.LastError).
-							FontSize(12).
-							FontWeight(500).
-							TextColor(t.Danger).
-							Selectable()
-						if len(w.snapshot.ConnectLogs) > 0 {
-							ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-								ui.Column(c).FillWidth().Gap(2).Children(func() {
-									for _, line := range w.snapshot.ConnectLogs {
-										ui.Text(c, line).
-											Font("monospace").
-											FontSize(10.5).
-											FontFeatures("tnum").
-											TextColor(t.TextMuted).
-											Selectable()
-									}
-								})
-							})
-						}
-					})
-			}
-
-			if len(w.savedBookmarks) > 0 {
-				ui.Column(c).
-					Width(380).
-					MaxHeight(260).
-					Gap(6).
-					Margin(8, 0, 0, 0).
-					Children(func() {
-						ui.Text(c, "已保存的服务器").
-							FontSize(11).
-							FontWeight(600).
-							TextColor(t.TextMuted).
-							Padding(0, 4)
-
-						ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-							ui.Column(c).
-								FillWidth().
-								Radius(10).
-								Background(p.elevatedBg).
-								Border(1, p.hairline).
-								Padding(4).
-								Gap(2).
-								Children(func() {
-									for i := range w.savedBookmarks {
-										bm := w.savedBookmarks[i]
-										w.renderWelcomeBookmarkRow(c, bm, p, t)
-									}
-								})
-						})
-					})
-			}
-		})
-}
-
-func (w *Window) renderWelcomeBookmarkRow(c *ui.Context, bm storage.Bookmark, p palette, t *ui.Theme) {
-	name := bookmarkDisplayName(bm)
-	row := ui.ButtonBase(c.Key("welcome-bm-"+bm.ID)).
-		FillWidth().
-		Padding(8, 10).
-		Radius(7).
-		AlignItems(ui.Center).
-		Gap(10).
-		Label("连接 " + name)
-	if row.Hovered() || row.Pressed() {
-		row.Background(p.rowSelectFill)
-	}
-	if row.Clicked() {
-		w.connectBookmark(bm)
-	}
-	row.ContextMenu(func(m *ui.Menu) {
-		if m.Item("连接").Chosen() {
-			w.connectBookmark(bm)
-		}
-		if m.Item("编辑书签…").Chosen() {
-			copyBM := bm
-			w.openConnectDialog(&copyBM)
-		}
-		m.Separator()
-		if m.Item("删除书签…").Danger().Chosen() {
-			w.requestDeleteBookmark(bm)
-		}
-	})
-
-	row.Children(func() {
-		ui.Avatar(c, name, nil).Size(28, 28).FontSize(11).Shrink(0)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-			ui.Text(c, name).FontSize(13).FontWeight(500).SingleLine()
-			ui.Text(c, bm.Address).FontSize(11).TextColor(t.TextMuted).SingleLine()
-		})
-		ui.Icon(c, iconChevronRight).FontSize(13).TextColor(t.TextMuted).Shrink(0)
-	})
-}
-
-func (w *Window) renderMessageList(c *ui.Context, p palette, t *ui.Theme) {
-	msgs := w.filteredMessages()
-	if len(msgs) == 0 {
-		ui.Column(c).Grow(1).FillWidth().Center().Padding(24).Gap(4).Children(func() {
-			ui.Text(c, "暂无消息").FontSize(13).TextColor(t.TextMuted)
-			if w.chatTab == 0 {
-				ui.Text(c, "发送第一条消息开始聊天。").FontSize(12).TextColor(t.TextMuted)
-			}
-		})
-		return
-	}
-
-	ui.Box(c).Grow(1).FillWidth().Children(func() {
-		ui.List(c, &w.chatList, len(msgs)).
-			ItemKey(func(i int) any { return msgs[i].ID }).
-			Fill().
-			Padding(14, 20).
-			Gap(2).
-			Justify(ui.End).
-			Rows(func(r ui.ListRow) {
-				msg := msgs[r.Index]
-				if msg.System {
-					ui.Row(c).FillWidth().Padding(8, 0).Justify(ui.Center).Children(func() {
-						ui.Text(c, msg.Body).
-							FontSize(11).
-							TextColor(t.TextMuted).
-							Padding(3, 10).
-							Radius(999).
-							Background(p.rowSelectFill)
-					})
-					return
-				}
-
-				compact := r.Index > 0 && sameMessageGroup(msgs[r.Index-1], msg)
-				topPad := float32(10)
-				if compact {
-					topPad = 1
-				}
-
-				msgRow := ui.Row(c).
-					FillWidth().
-					Padding(topPad, 6, 2, 6).
-					Radius(6).
-					AlignItems(ui.Start).
-					Gap(10)
-				if r.Hovered() {
-					msgRow.Background(p.rowSelectFill.Alpha(0.5))
-				}
-
-				msgRow.Children(func() {
-					if !compact {
-						ui.Avatar(c, msg.SenderName, nil).Size(26, 26).FontSize(10).Margin(2, 0, 0, 0).Shrink(0)
-					} else {
-						ui.Box(c).Width(26).Shrink(0)
+					topPad := float32(10)
+					if it.compact {
+						topPad = 1
 					}
 
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						if !compact {
-							ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-								sender := ui.Text(c, msg.SenderName).FontSize(13).FontWeight(600)
-								if msg.SenderID == w.snapshot.SelfID {
-									sender.TextColor(t.Accent)
-								}
-								ui.Text(c, msg.SentAt.Format("15:04")).
-									FontSize(11).
-									FontFeatures("tnum").
-									TextColor(t.TextMuted)
-							})
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Padding(topPad, 6, 2, 6),
+						s.Radius(6),
+						s.Align(s.Start),
+						s.Gap(10),
+						s.Hover(s.Background(colorRowHoverSoft)),
+					).Children(func() {
+						if !it.compact {
+							ui.Avatar(msg.SenderName, nil).Style(
+								s.Width(26),
+								s.Height(26),
+								s.FontSize(10),
+								s.Margin(2, 0, 0, 0),
+								s.NoShrink(true),
+							)
+						} else {
+							ui.Box().Style(s.Width(26), s.NoShrink(true))
 						}
 
-						body := ui.Text(c, msg.Body).FontSize(13).LineHeight(1.45).Selectable()
-						body.ContextMenu(func(m *ui.Menu) {
-							m.EditItems()
-							if msg.SenderID != 0 && msg.SenderID != w.snapshot.SelfID {
-								if member, ok := w.snapshot.View.Client(msg.SenderID); ok {
-									m.Separator()
-									if m.Item("与 " + member.Nickname + " 私聊").Chosen() {
-										w.openPrivateChat(member)
-									}
-									if m.Item("查看成员信息").Chosen() {
-										w.openMemberInspector(member.ID)
-									}
-								}
+						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+							if !it.compact {
+								ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+									ui.Text(msg.SenderName).Style(
+										s.FontSize(13),
+										s.FontWeight(s.Semibold),
+										s.When(func() bool { return msg.SenderID == w.snapshot.Get().SelfID },
+											s.TextColor(s.Palette.Accent)),
+									)
+									ui.Text(msg.SentAt.Format("15:04")).Style(
+										s.FontSize(11),
+										s.FontFeatures("tnum"),
+										s.TextColor(s.Palette.TextMuted),
+									)
+								})
 							}
+
+							ui.Text(msg.Body).
+								ContextMenu(func(m *ui.Menu) {
+									m.EditItems()
+								}).
+								Selectable().
+								Style(s.FontSize(13), s.LineHeight(1.45))
 						})
 					})
-				})
-			})
+				},
+			).
+				FollowEnd().
+				FollowAnimation(ui.Smooth).
+				Style(
+					s.Width(s.Fill),
+					s.Height(s.Fill),
+					s.Padding(14, 20),
+					s.Gap(2),
+					s.Justify(s.End),
+				)
 
-		if !w.chatList.AtEnd() {
-			scrollBtn := ui.Button(c.Key("scroll-to-end"), "").
-				Absolute().
-				Bottom(12).
-				Right(20).
-				Padding(6, 12).
-				Radius(999).
-				Background(p.elevatedBg).
-				Border(1, p.hairline).
-				Shadow(0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.14)).
-				Label("回到最新消息").
-				Children(func() {
-					ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
-						ui.Icon(c, iconArrowDown).FontSize(12)
-						ui.Text(c, "最新消息").FontSize(12)
+			ui.Show(func() bool { return !list.AtEnd() }, func() {
+				ui.Button("").
+					Label("回到最新消息").
+					OnClick(list.ScrollToEnd).
+					Style(
+						s.Position(s.Absolute),
+						s.Bottom(12),
+						s.Right(20),
+						s.Padding(6, 12),
+						s.Radius(999),
+						s.Background(colorElevatedBg),
+						s.BorderWidth(1),
+						s.BorderColor(colorHairline),
+						s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.14)}),
+					).
+					Children(func() {
+						ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+							ui.Icon(iconArrowDown).Style(s.FontSize(12))
+							ui.Text("最新消息").Style(s.FontSize(12))
+						})
 					})
-				})
-			if scrollBtn.Clicked() {
-				w.chatList.ScrollToEnd()
-			}
-		}
+			})
+		})
 	})
 }
 
-func (w *Window) renderComposer(c *ui.Context, p palette, t *ui.Theme) {
-	connected := w.snapshot.Status == ts.StatusConnected
-	_, _, targetValid := w.activeChatTarget()
-	canSend := connected && targetValid
-	placeholder := fmt.Sprintf("给 %s 发消息…", w.chatHeading())
-	if !connected {
-		placeholder = "连接服务器后即可发送消息"
-	} else if !targetValid {
-		placeholder = "请先在左侧选择成员发起私聊"
+func (w *Window) renderComposer() {
+	canSend := func() bool {
+		return w.snapshot.Get().Status == ts.StatusConnected
+	}
+	hasText := func() bool {
+		return strings.TrimSpace(w.composerText.Get()) != ""
+	}
+	placeholder := func() string {
+		if w.snapshot.Get().Status != ts.StatusConnected {
+			return "连接服务器后即可发送消息"
+		}
+		return "发送消息"
 	}
 
-	borderColor := p.hairline
-	if w.composerHandle.Focused(c) {
-		borderColor = t.Accent.Alpha(0.75)
-	}
-
-	ui.Row(c).
-		Shrink(0).
-		Margin(10, 18, 14, 18).
-		Padding(5, 6, 5, 12).
-		Radius(10).
-		Background(p.composerBg).
-		Border(1, borderColor).
-		AlignItems(ui.Center).
-		Gap(8).
-		Children(func() {
-			input := ui.TextInput(c, &w.composerText).
-				Bind(&w.composerHandle).
+	ui.Box().Style(
+		s.Width(s.Fill),
+		s.NoShrink(true),
+		s.Padding(6, 12, 10, 12),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(46),
+			s.Padding(0, 10, 0, 16),
+			s.Radius(10),
+			s.Background(colorComposerBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorUserDockBorder),
+			s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Color: s.RGBA(0, 0, 0, 0.16)}),
+			s.FocusWithin(s.BorderColor(s.Palette.Accent.Alpha(0.7))),
+			s.Align(s.Center),
+			s.Gap(8),
+		).Children(func() {
+			ui.TextInput(w.composerText).
 				Placeholder(placeholder).
-				Disabled(!canSend).
-				Grow(1)
-			if input.Submitted() {
-				w.sendCurrentMessage()
-			}
+				OnSubmit(w.sendCurrentMessage).
+				Disabled(func() bool { return !canSend() }).
+				Label("发送消息").
+				FocusRing(false).
+				Style(
+					s.Grow(1),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Padding(0),
+					s.FontSize(13.5),
+				)
 
-			sendBtn := ui.PrimaryButton(c.Key("send-message"), "").
-				Size(28, 28).
-				Radius(999).
-				Padding(0).
-				Center().
-				Disabled(!canSend || strings.TrimSpace(w.composerText) == "").
+			ui.ButtonBase().
 				Label("发送").
 				Tooltip("发送 (Enter)").
+				Disabled(func() bool { return !canSend() || !hasText() }).
+				OnClick(w.sendCurrentMessage).
+				Style(
+					s.Width(32),
+					s.Height(32),
+					s.Radius(7),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.NoShrink(true),
+					s.Hover(s.Background(colorRowSelectFill)),
+					s.Pressed(s.Background(colorRowSelectFill)),
+				).
 				Children(func() {
-					ui.Icon(c, iconSend).FontSize(14)
+					ui.Icon(iconSend).Style(
+						s.FontSize(18),
+						s.TextColor(func() s.Color {
+							if canSend() && hasText() {
+								return s.Palette.Accent
+							}
+							return s.Palette.Accent.Alpha(0.45)
+						}),
+					)
 				})
-			if sendBtn.Clicked() {
-				w.sendCurrentMessage()
-			}
 		})
+	})
 }
 
 func (w *Window) chatHeading() string {
-	if w.snapshot.Status == ts.StatusDisconnected && !w.snapshot.Reconnecting {
-		return "TeamSpeak"
+	snap := w.snapshot.Get()
+	if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
+		return "主页"
 	}
-	if w.snapshot.Status == ts.StatusConnecting && !w.snapshot.Reconnecting {
+	if snap.Status == ts.StatusConnecting && !snap.Reconnecting {
 		return "正在连接"
 	}
-	switch w.chatTab {
-	case 1:
-		return "服务器消息"
-	case 2:
-		if w.privatePeer != "" {
-			return "@ " + w.privatePeer
-		}
-		return "私聊"
-	default:
-		if ch, ok := w.snapshot.View.Channel(w.snapshot.SelfChannelID); ok && ch.Name != "" {
-			return "# " + ch.Name
-		}
-		return "当前频道"
+	if ch, ok := snap.View.Channel(snap.SelfChannelID); ok && ch.Name != "" {
+		return "# " + ch.Name
 	}
+	return "当前频道"
 }
 
 func (w *Window) filteredMessages() []teamspeak.ChatMessage {
-	target, peerID, ok := w.activeChatTarget()
-	if !ok {
-		return nil
-	}
-	out := make([]teamspeak.ChatMessage, 0, len(w.snapshot.Messages))
-	for _, m := range w.snapshot.Messages {
-		if m.Target != target {
+	snap := w.snapshot.Get()
+	out := make([]teamspeak.ChatMessage, 0, len(snap.Messages))
+	for _, m := range snap.Messages {
+		if m.Target != ts.TextMessageTargetChannel {
 			continue
 		}
-		if target == ts.TextMessageTargetChannel && m.ChannelID != 0 && m.ChannelID != w.snapshot.SelfChannelID {
-			continue
-		}
-		if target == ts.TextMessageTargetClient && m.PeerID != peerID {
+		if m.ChannelID != 0 && m.ChannelID != snap.SelfChannelID {
 			continue
 		}
 		out = append(out, m)

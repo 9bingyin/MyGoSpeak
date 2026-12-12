@@ -130,6 +130,15 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 	attached := p.run != nil
 	p.mu.Unlock()
 
+	if math.IsNaN(next.InputVolume) || math.IsInf(next.InputVolume, 0) {
+		next.InputVolume = 1.0
+	}
+	if math.IsNaN(next.OutputVolume) || math.IsInf(next.OutputVolume, 0) {
+		next.OutputVolume = 1.0
+	}
+	next.InputVolume = max(0.0, min(2.0, next.InputVolume))
+	next.OutputVolume = max(0.0, min(2.0, next.OutputVolume))
+
 	if err := p.engine.SetNoiseSuppression(next.NoiseSuppression); err != nil {
 		return err
 	}
@@ -137,6 +146,12 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 		return err
 	}
 	if err := p.engine.SetAutoLeveling(next.AutoLeveling); err != nil {
+		return err
+	}
+	if err := p.engine.SetInputVolume(next.InputVolume); err != nil {
+		return err
+	}
+	if err := p.engine.SetOutputVolume(next.OutputVolume); err != nil {
 		return err
 	}
 
@@ -359,6 +374,12 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 		p.emitError(err)
 	}
 	if err := p.engine.SetAutoLeveling(settings.AutoLeveling); err != nil {
+		p.emitError(err)
+	}
+	if err := p.engine.SetInputVolume(settings.InputVolume); err != nil {
+		p.emitError(err)
+	}
+	if err := p.engine.SetOutputVolume(settings.OutputVolume); err != nil {
 		p.emitError(err)
 	}
 	p.volMu.Lock()

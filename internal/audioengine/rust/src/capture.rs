@@ -373,6 +373,7 @@ impl CapturePipeline {
             return self.finish_talkspurt();
         }
 
+        let input_vol = shared.input_volume();
         let mut mix = [0.0f32; FRAME_SAMPLES];
         match (mic_active, app_active) {
             (true, true) => {
@@ -381,12 +382,19 @@ impl CapturePipeline {
                     .zip(self.frame_scratch.iter())
                     .zip(self.app_scratch.iter())
                 {
-                    *dst = mic_s + app_s * app_vol;
+                    *dst = mic_s * input_vol + app_s * app_vol;
                 }
                 self.tx_limiter.process_in_place(&mut mix);
             }
             (true, false) => {
-                mix = self.frame_scratch;
+                if (input_vol - 1.0).abs() <= 1e-4 {
+                    mix = self.frame_scratch;
+                } else {
+                    for (dst, &mic_s) in mix.iter_mut().zip(self.frame_scratch.iter()) {
+                        *dst = mic_s * input_vol;
+                    }
+                    self.tx_limiter.process_in_place(&mut mix);
+                }
             }
             (false, true) => {
                 // Pure bypassed app audio: never leak idle mic background noise.

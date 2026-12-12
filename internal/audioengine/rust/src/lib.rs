@@ -200,6 +200,16 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn set_input_volume(&self, volume: f64) -> Result<(), Error> {
+        self.shared.set_input_volume(volume as f32);
+        Ok(())
+    }
+
+    fn set_output_volume(&self, volume: f64) -> Result<(), Error> {
+        self.shared.set_output_volume(volume as f32);
+        Ok(())
+    }
+
     fn set_output_muted(&self, muted: bool) -> Result<(), Error> {
         self.shared.output_muted.store(muted, Ordering::Relaxed);
         Ok(())
