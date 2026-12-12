@@ -2,6 +2,7 @@
 package myteamspeak
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -13,17 +14,24 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
+	"io"
+	"net/http"
 	"regexp"
 	"strings"
 )
 
 type Account struct {
-	Name, Email, Avatar string
-	session             string
-	owner               string
-	itemKey             []byte
-	pending             cipher.AEAD
-	block               cipher.Block
+	Name, Email, Avatar       string
+	certificate, signedAvatar message
+	session                   string
+	owner                     string
+	itemKey                   []byte
+	pending                   cipher.AEAD
+	block                     cipher.Block
 }
 
 func Login(ctx context.Context, email, password string) (*Account, error) {
@@ -47,6 +55,8 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 	}
 	switch code := reply.num(5); code {
 	case 200:
+	case 201:
+		return nil, ErrUnavailable
 	case 202:
 		return nil, errors.New("登录失败，请检查邮箱、密码及账号验证方式")
 	case 203:
@@ -55,7 +65,9 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 		return nil, fmt.Errorf("myTeamSpeak 登录失败（%d）", code)
 	}
 	a := &Account{Name: reply.str(8), Email: email, session: reply.str(2), owner: reply.str(4)}
-	for _, image := range reply.get(11).get(1).all(1) {
+	a.certificate = bytes.Clone(reply.get(10).get(1))
+	a.signedAvatar = bytes.Clone(reply.get(11))
+	for _, image := range a.signedAvatar.get(1).all(1) {
 		if url := AvatarURL(image.str(2)); url != "" {
 			a.Avatar = url
 			if image.num(1) == 2 {
@@ -81,7 +93,7 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 // SessionData contains the cloud decryption key. Store it only in the OS keyring.
 func (a *Account) SessionData() []byte {
 	return message{}.text(1, a.session).text(2, a.owner).add(3, a.itemKey).
-		text(4, a.Email).text(5, a.Name).text(6, a.Avatar)
+		text(4, a.Email).text(5, a.Name).text(6, a.Avatar).add(7, a.certificate).add(8, a.signedAvatar)
 }
 
 func Resume(data []byte) (*Account, error) {
@@ -90,6 +102,7 @@ func Resume(data []byte) (*Account, error) {
 		return nil, errors.New("保存的登录信息损坏，请重新登录")
 	}
 	a := &Account{session: m.str(1), owner: m.str(2), Email: m.str(4), Name: m.str(5), Avatar: AvatarURL(m.str(6))}
+	a.certificate, a.signedAvatar = m.get(7), m.get(8)
 	return a.unlock(m.get(3))
 }
 
@@ -116,8 +129,14 @@ func (a *Account) unlock(itemKey []byte) (*Account, error) {
 }
 
 func (a *Account) Logout(ctx context.Context) error {
-	_, err := call(ctx, "authentication", "deleteSession", message{}.text(1, a.session))
-	return err
+	reply, err := call(ctx, "authentication", "deleteSession", message{}.text(1, a.session))
+	if err != nil {
+		return err
+	}
+	if code := reply.num(1); code != 204 && code != 103 {
+		return fmt.Errorf("注销会话失败（%d）", code)
+	}
+	return nil
 }
 
 // The v2 key envelope puts the GCM tag before the nonce and ciphertext.
@@ -191,4 +210,33 @@ func AvatarURL(value string) string {
 		return ""
 	}
 	return "https://storage.googleapis.com/ts-sys-myts-avatars/" + match[1]
+}
+
+func (a *Account) AvatarImage(ctx context.Context) ([]byte, error) {
+	url := AvatarURL(a.Avatar)
+	if url == "" {
+		return nil, errors.New("账户头像地址无效")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("读取账户头像失败（HTTP %d）", resp.StatusCode)
+	}
+	const limit = 16 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || len(data) > limit || int64(cfg.Width)*int64(cfg.Height) > limit {
+		return nil, errors.New("账户头像格式或尺寸无效")
+	}
+	return data, nil
 }

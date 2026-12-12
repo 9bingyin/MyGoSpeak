@@ -1,50 +1,84 @@
-use nnnoiseless::{DenoiseState, FRAME_SIZE as RNNOISE_FRAME_SIZE};
+use dfn3_rs::FRAME_SIZE;
+use nnnoiseless::DenoiseState;
 
-use crate::dsp::FRAME_SAMPLES;
+use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+
+const _: () = assert!(
+    TARGET_SAMPLE_RATE == dfn3_rs::SAMPLE_RATE
+        && FRAME_SAMPLES == 2 * FRAME_SIZE
+        && FRAME_SIZE == nnnoiseless::FRAME_SIZE
+);
 
 const PCM16_SCALE: f32 = 32_768.0;
 const INV_PCM16_SCALE: f32 = 1.0 / PCM16_SCALE;
 
-/// Real-time 48kHz mono microphone noise suppressor backed by RNNoise (nnnoiseless).
-pub struct NoiseSuppressor {
-    state: Box<DenoiseState<'static>>,
-    in_chunk: [f32; RNNOISE_FRAME_SIZE],
-    out_chunk: [f32; RNNOISE_FRAME_SIZE],
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NoiseMode {
+    RnNoise,
+    DeepFilterNet3,
+    WebRtc,
+    Off,
 }
 
-impl NoiseSuppressor {
-    pub fn new() -> Self {
-        Self {
-            state: DenoiseState::new(),
-            in_chunk: [0.0; RNNOISE_FRAME_SIZE],
-            out_chunk: [0.0; RNNOISE_FRAME_SIZE],
+#[derive(Clone, Copy)]
+pub enum VoiceEstimate {
+    Probability(f32),
+    LocalSnr(f32),
+    None,
+}
+
+pub enum Denoiser {
+    RnNoise(Box<DenoiseState<'static>>),
+    DeepFilterNet3(Box<dfn3_rs::Denoiser>),
+    Bypass,
+}
+
+impl Denoiser {
+    pub fn new(mode: NoiseMode) -> Self {
+        match mode {
+            NoiseMode::RnNoise => Self::RnNoise(DenoiseState::new()),
+            NoiseMode::DeepFilterNet3 => {
+                let mut ns = Box::<dfn3_rs::Denoiser>::default();
+                // Retain quiet consonants with the model's delay-aligned dry signal.
+                ns.set_attenuation_limit(12.0);
+                Self::DeepFilterNet3(ns)
+            }
+            NoiseMode::WebRtc | NoiseMode::Off => Self::Bypass,
         }
     }
 
-    /// Resets recurrent neural state when toggling denoising on or restarting capture.
     pub fn reset(&mut self) {
-        self.state = DenoiseState::new();
+        match self {
+            Self::RnNoise(ns) => *ns = DenoiseState::new(),
+            Self::DeepFilterNet3(ns) => ns.reset(),
+            Self::Bypass => {}
+        }
     }
 
-    /// Denoises a 20ms (960-sample = 2x480 RNNoise chunks) 48kHz mono f32 frame in place.
-    /// Returns the maximum RNNoise speech probability `[0.0, 1.0]` across the two chunks.
-    pub fn process_in_place(&mut self, frame: &mut [f32; FRAME_SAMPLES]) -> f32 {
-        let mut max_vad = 0.0_f32;
-        for chunk in frame.as_chunks_mut::<RNNOISE_FRAME_SIZE>().0 {
-            for (dst, &src) in self.in_chunk.iter_mut().zip(chunk.iter()) {
-                *dst = (src * PCM16_SCALE).clamp(-PCM16_SCALE, PCM16_SCALE - 1.0);
+    pub fn process_in_place(&mut self, frame: &mut [f32; FRAME_SAMPLES]) -> VoiceEstimate {
+        let chunks = frame.as_chunks_mut::<FRAME_SIZE>().0;
+        match self {
+            Self::RnNoise(ns) => {
+                let mut max_vad = 0.0_f32;
+                for chunk in chunks {
+                    let input =
+                        chunk.map(|s| (s * PCM16_SCALE).clamp(-PCM16_SCALE, PCM16_SCALE - 1.0));
+                    max_vad = max_vad.max(ns.process_frame(chunk, &input));
+                    for sample in chunk {
+                        *sample = (*sample * INV_PCM16_SCALE).clamp(-1.0, 1.0);
+                    }
+                }
+                VoiceEstimate::Probability(max_vad)
             }
-            let vad = self
-                .state
-                .process_frame(&mut self.out_chunk, &self.in_chunk);
-            if vad > max_vad {
-                max_vad = vad;
+            Self::DeepFilterNet3(ns) => {
+                let mut snr = f32::NEG_INFINITY;
+                for chunk in chunks {
+                    snr = snr.max(ns.process_frame(chunk));
+                }
+                VoiceEstimate::LocalSnr(snr)
             }
-            for (dst, &src) in chunk.iter_mut().zip(self.out_chunk.iter()) {
-                *dst = (src * INV_PCM16_SCALE).clamp(-1.0, 1.0);
-            }
+            Self::Bypass => VoiceEstimate::None,
         }
-        max_vad
     }
 }
 
@@ -54,52 +88,50 @@ mod tests {
 
     #[test]
     fn attenuates_steady_white_noise() {
-        let mut ns = NoiseSuppressor::new();
-        let mut seed: u32 = 0x1234_5678;
-        let mut next_sample = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let norm = (seed >> 8) as f32 / ((1u32 << 24) as f32);
-            (norm * 2.0 - 1.0) * 0.05
-        };
-
-        let mut in_energy = 0.0_f64;
-        let mut out_energy = 0.0_f64;
-        for frame_idx in 0..40 {
-            let mut frame = [0.0f32; FRAME_SAMPLES];
-            for s in &mut frame {
-                *s = next_sample();
+        let energy = |frame: &[f32]| frame.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>();
+        for mode in [NoiseMode::RnNoise, NoiseMode::DeepFilterNet3] {
+            let mut ns = Denoiser::new(mode);
+            let mut seed = 0x1234_5678_u32;
+            let mut in_energy = 0.0;
+            let mut out_energy = 0.0;
+            for i in 0..40 {
+                let input = std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed as f32 / u32::MAX as f32 - 0.5) * 0.1
+                });
+                let mut output = input;
+                let vad = ns.process_in_place(&mut output);
+                assert!(matches!(
+                    (mode, vad),
+                    (NoiseMode::RnNoise, VoiceEstimate::Probability(_))
+                        | (NoiseMode::DeepFilterNet3, VoiceEstimate::LocalSnr(_))
+                ));
+                if i >= 15 {
+                    in_energy += energy(&input);
+                    out_energy += energy(&output);
+                }
             }
-            if frame_idx >= 15 {
-                in_energy += frame
-                    .iter()
-                    .map(|&s| f64::from(s) * f64::from(s))
-                    .sum::<f64>();
-            }
-            ns.process_in_place(&mut frame);
-            if frame_idx >= 15 {
-                out_energy += frame
-                    .iter()
-                    .map(|&s| f64::from(s) * f64::from(s))
-                    .sum::<f64>();
-            }
+            assert!(
+                out_energy < in_energy * 0.35,
+                "in={in_energy}, out={out_energy}"
+            );
+            ns.reset();
+            let mut silence = [0.0; FRAME_SAMPLES];
+            ns.process_in_place(&mut silence);
+            assert_eq!(energy(&silence), 0.0);
         }
-
-        assert!(
-            out_energy < in_energy * 0.35,
-            "expected RNNoise to attenuate steady noise: in={in_energy}, out={out_energy}"
-        );
     }
 
     #[test]
     fn preserves_finite_output_for_speech_band_signal() {
-        let mut ns = NoiseSuppressor::new();
+        let mut ns = Denoiser::new(NoiseMode::RnNoise);
         let mut frame = [0.0f32; FRAME_SAMPLES];
         for (i, s) in frame.iter_mut().enumerate() {
             let t = i as f32 / 48_000.0;
             *s = 0.25 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
         }
         let vad = ns.process_in_place(&mut frame);
-        assert!((0.0..=1.0).contains(&vad));
+        assert!(matches!(vad, VoiceEstimate::Probability(p) if (0.0..=1.0).contains(&p)));
         assert!(frame.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 }

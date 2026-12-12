@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/myteamspeak"
@@ -21,6 +23,7 @@ import (
 )
 
 const (
+	AppName                       = "MyGoSpeak"
 	defaultSidebarWidth   float32 = 372
 	minSidebarWidth       float32 = 310
 	maxSidebarWidth       float32 = 480
@@ -51,7 +54,15 @@ var (
 
 // Service defines the TeamSpeak session operations consumed by the desktop UI.
 type Service interface {
+	DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
+	SendImage(context.Context, uint64, ts.ChannelID, *teamspeak.ImageUpload) error
+	DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error)
+	PublishProfile(context.Context, teamspeak.MemberTarget, myteamspeak.VoiceProfile) error
+	UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error
+	MemberConnection(context.Context, teamspeak.MemberTarget) (ts.ClientConnectionInfo, error)
+	ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error
 	Snapshot() teamspeak.ServerSnapshot
+	RoundTrip() (tsclient.RoundTripEstimate, bool)
 	Connect(ctx context.Context, params teamspeak.ConnectParams) error
 	Reconnect(ctx context.Context) error
 	Disconnect(ctx context.Context) error
@@ -65,10 +76,13 @@ type Service interface {
 
 // AudioSettingsService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
 type AudioSettingsService interface {
+	SetMemberGains(uint64, map[ts.ClientID]float64)
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioSettings
 	ApplySettings(settings storage.AudioSettings) error
+	MonitorMicrophone(context.Context, func(float64)) error
+	SetDiagnostics(bool) error
 	Stats() (audioengine.Stats, error)
 	AudioApps() ([]audioengine.AudioApp, error)
 	StartAppAudio(appID string) error
@@ -123,30 +137,6 @@ type deviceOption struct {
 	label string
 }
 
-const (
-	settingsTabAccount    = "account"
-	settingsTabIdentity   = "identity"
-	settingsTabVoice      = "voice"
-	settingsTabAppearance = "appearance"
-	settingsTabAbout      = "about"
-)
-
-type audioSettingsModalState struct {
-	open             *ui.Signal[bool]
-	activeTab        *ui.Signal[string]
-	searchQuery      *ui.Signal[string]
-	advancedOpen     *ui.Signal[bool]
-	loadGen          uint64
-	inputVolume      *ui.Signal[float64]
-	outputVolume     *ui.Signal[float64]
-	noiseSuppression *ui.Signal[bool]
-	echoCancellation *ui.Signal[bool]
-	autoLeveling     *ui.Signal[bool]
-	targetLUFS       *ui.Signal[float64]
-	stats            *ui.Signal[audioengine.Stats]
-	hasStats         *ui.Signal[bool]
-}
-
 type appAudioPopoverState struct {
 	open       *ui.Signal[bool]
 	loading    *ui.Signal[bool]
@@ -166,6 +156,8 @@ type pendingToast struct {
 
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
+	memberVolumes *ui.Signal[map[string]storage.MemberVolume]
+	memberPrompt  *ui.Signal[*memberPrompt]
 	service       Service
 	store         *storage.ProfileStore
 	profile       *ui.Signal[storage.Profile]
@@ -173,9 +165,10 @@ type Window struct {
 	mediaCtx      context.Context
 	cancelMedia   context.CancelFunc
 	serverIcons   map[string]ui.ImageSource
-	artwork       map[teamspeak.Artwork]*ui.Signal[ui.ImageSource]
+	artwork       map[teamspeak.Artwork]*artworkLoad
 	downloadSlots chan struct{}
 	badges        *ui.Signal[map[string]myteamspeak.Badge]
+	loadingBadges bool
 	audioService  AudioSettingsService
 	audioStore    *storage.AudioSettingsStore
 	rawDispatch   func(func())
@@ -187,6 +180,7 @@ type Window struct {
 
 	unsubscribe func()
 	snapshot    *ui.Signal[teamspeak.ServerSnapshot]
+	serverView  *ui.Signal[tsclient.ServerView]
 
 	sidebarOpen       *ui.Signal[bool]
 	sidebarWidth      *ui.Signal[float32]
@@ -203,18 +197,18 @@ type Window struct {
 	quickOutputDevices *ui.Signal[[]audioengine.Device]
 	quickInputID       *ui.Signal[string]
 	quickOutputID      *ui.Signal[string]
-	quickAudioSettings *ui.Signal[storage.AudioSettings]
 	themeMode          *ui.Signal[int]
 	flushPreferences   func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
 	selectedTreeKey *ui.Signal[treeNodeKey]
 	seenChannels    map[ts.ChannelID]bool
-	lastSessionGen  uint64
-	lastViewRev     uint64
-	lastSelfChannel ts.ChannelID
 
 	composerText *ui.Signal[string]
+	draftImage   *ui.Signal[*draftImage]
+	zoomImage    *ui.Signal[*chatImage]
+	imageBusy    *ui.Signal[bool]
+	cancelImage  context.CancelFunc
 
 	micMuted     *ui.Signal[bool]
 	speakerMuted *ui.Signal[bool]
@@ -228,7 +222,7 @@ type Window struct {
 	connectForm          connectFormState
 	passwordPrompt       passwordPromptState
 	deleteConfirm        deleteBookmarkState
-	audioModal           audioSettingsModalState
+	settings             settingsState
 	appAudio             appAudioPopoverState
 	deviceListGen        uint64
 	audioApplyMu         sync.Mutex
@@ -250,18 +244,20 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	defaults := storage.DefaultAudioSettings()
 	w := &Window{
 		service:            service,
 		store:              store,
 		profile:            ui.NewSignalFunc(storage.Profile{}, nil),
 		account:            newAccountState(),
 		serverIcons:        make(map[string]ui.ImageSource),
-		artwork:            make(map[teamspeak.Artwork]*ui.Signal[ui.ImageSource]),
+		artwork:            make(map[teamspeak.Artwork]*artworkLoad),
 		downloadSlots:      make(chan struct{}, 3),
 		rawDispatch:        dispatch,
 		ctx:                ctx,
 		cancel:             cancel,
 		snapshot:           ui.NewSignalFunc(teamspeak.ServerSnapshot{}, nil),
+		serverView:         ui.NewSignalFunc(tsclient.ServerView{}, nil),
 		sidebarOpen:        ui.NewSignal(true),
 		sidebarWidth:       ui.NewSignal(defaultSidebarWidth),
 		sidebarSearch:      ui.NewSignal(""),
@@ -276,12 +272,16 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		quickOutputDevices: ui.NewSignalFunc([]audioengine.Device(nil), nil),
 		quickInputID:       ui.NewSignal(""),
 		quickOutputID:      ui.NewSignal(""),
-		quickAudioSettings: ui.NewSignal(storage.DefaultAudioSettings()),
 		themeMode:          ui.NewSignal(0),
 		treeExpanded:       ui.NewSet[treeNodeKey](),
 		selectedTreeKey:    ui.NewSignal(treeNodeKey{}),
 		seenChannels:       make(map[ts.ChannelID]bool),
 		composerText:       ui.NewSignal(""),
+		draftImage:         ui.NewSignal[*draftImage](nil),
+		zoomImage:          ui.NewSignal[*chatImage](nil),
+		imageBusy:          ui.NewSignal(false),
+		memberVolumes:      ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
+		memberPrompt:       ui.NewSignal[*memberPrompt](nil),
 		micMuted:           ui.NewSignal(false),
 		speakerMuted:       ui.NewSignal(false),
 		away:               ui.NewSignal(false),
@@ -309,19 +309,18 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			open:         ui.NewSignal(false),
 			bookmarkName: ui.NewSignal(""),
 		},
-		audioModal: audioSettingsModalState{
+		settings: settingsState{
 			open:             ui.NewSignal(false),
 			activeTab:        ui.NewSignal(settingsTabVoice),
+			debugSection:     ui.NewSignal(debugMetrics),
 			searchQuery:      ui.NewSignal(""),
-			advancedOpen:     ui.NewSignal(false),
-			inputVolume:      ui.NewSignal(1.0),
-			outputVolume:     ui.NewSignal(1.0),
-			noiseSuppression: ui.NewSignal(true),
-			echoCancellation: ui.NewSignal(true),
-			autoLeveling:     ui.NewSignal(true),
-			targetLUFS:       ui.NewSignal(float64(storage.DefaultTargetLUFS)),
-			stats:            ui.NewSignal(audioengine.Stats{}),
-			hasStats:         ui.NewSignal(false),
+			inputDB:          ui.NewSignal(gainDB(defaults.InputVolume)),
+			outputDB:         ui.NewSignal(gainDB(defaults.OutputVolume)),
+			noiseSuppression: ui.NewSignal(defaults.NoiseSuppression),
+			micLeveling:      ui.NewSignal(defaults.MicLeveling),
+			echoCancellation: ui.NewSignal(defaults.EchoCancellation),
+			autoLeveling:     ui.NewSignal(defaults.AutoLeveling),
+			targetLUFS:       ui.NewSignal(defaults.TargetLUFS),
 		},
 		appAudio: appAudioPopoverState{
 			open:       ui.NewSignal(false),
@@ -331,7 +330,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			apps:       ui.NewSignalFunc([]audioengine.AudioApp(nil), nil),
 			activeID:   ui.NewSignal(""),
 			activeName: ui.NewSignal(""),
-			volume:     ui.NewSignal(storage.DefaultAudioSettings().AppAudioVolume),
+			volume:     ui.NewSignal(defaults.AppAudioVolume),
 		},
 	}
 
@@ -433,7 +432,9 @@ func (w *Window) View() {
 	}
 	w.flushToasts(c)
 
-	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg))
+	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
+		s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
+	)
 	rootSize := rootRow.Size()
 	clampSidebarWidth := func(target, total float32) float32 {
 		hi := maxSidebarWidth
@@ -478,10 +479,13 @@ func (w *Window) View() {
 		})
 	})
 
+	w.renderImageViewer()
 	w.renderConnectModal()
 	w.renderChannelPasswordModal()
-	w.renderAudioSettingsModal()
+	w.renderSettingsDialog()
 	w.renderDeleteBookmarkAlert()
+	w.renderMemberPrompt()
+	w.watchMemberGains()
 	w.renderToastViewport()
 }
 
@@ -600,13 +604,20 @@ func (w *Window) renderToastViewport() {
 }
 
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
-	if snap.SessionGen != w.lastSessionGen {
+	previous := w.snapshot.Peek()
+	newSession := snap.SessionGen != previous.SessionGen
+	newConnection := newSession || snap.ConnectionID != previous.ConnectionID
+	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
+		w.clearImage()
+		w.zoomImage.Set(nil)
+	}
+	if newConnection {
+		w.memberPrompt.Set(nil)
 		w.cancelMedia()
 		w.mediaCtx, w.cancelMedia = context.WithCancel(w.ctx)
 		clear(w.artwork)
-		w.lastSessionGen = snap.SessionGen
-		w.lastViewRev = 0
-		w.lastSelfChannel = 0
+	}
+	if newSession {
 		w.selectedTreeKey.Set(treeNodeKey{})
 		clear(w.seenChannels)
 		w.treeExpanded.Clear()
@@ -616,6 +627,21 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.appAudio.activeName.Set("")
 	}
 
+	if !newSession && w.uiCtx != nil {
+		var lastID uint64
+		if n := len(previous.Messages); n > 0 {
+			lastID = previous.Messages[n-1].ID
+		}
+		start := len(snap.Messages)
+		for start > 0 && snap.Messages[start-1].ID > lastID {
+			start--
+		}
+		for _, msg := range snap.Messages[start:] {
+			if msg.Poke {
+				w.uiCtx.AddToast(ui.Toast{Title: msg.Body})
+			}
+		}
+	}
 	w.snapshot.Set(snap)
 	w.micMuted.Set(snap.MicrophoneMuted)
 	w.speakerMuted.Set(snap.SpeakerMuted)
@@ -629,9 +655,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.appAudio.activeName.Set("")
 	}
 
-	if snap.View.Revision != w.lastViewRev || snap.SelfChannelID != w.lastSelfChannel {
-		w.lastViewRev = snap.View.Revision
-		w.lastSelfChannel = snap.SelfChannelID
+	if newConnection || snap.View.Revision != previous.View.Revision || snap.View.Status != previous.View.Status || snap.SelfChannelID != previous.SelfChannelID {
+		w.serverView.Set(snap.View)
 
 		channels := snap.View.Channels()
 		present := make(map[ts.ChannelID]bool, len(channels))
@@ -801,14 +826,17 @@ func (w *Window) submitAFKMessage() {
 }
 
 func (w *Window) sendCurrentMessage() {
+	snap := w.snapshot.Peek()
+	if snap.Status != ts.StatusConnected || w.imageBusy.Peek() {
+		return
+	}
+	if image := w.draftImage.Peek(); image != nil {
+		w.sendImage(snap, image)
+		return
+	}
 	draft := w.composerText.Peek()
 	body := strings.TrimSpace(draft)
 	if body == "" {
-		return
-	}
-
-	snap := w.snapshot.Peek()
-	if snap.Status != ts.StatusConnected {
 		return
 	}
 	sessionGen := snap.SessionGen
@@ -900,25 +928,25 @@ func (w *Window) toggleSpkPopover() {
 	w.refreshQuickAudioDevices()
 }
 
-func (w *Window) openAudioSettings() {
+func (w *Window) openSettings() {
+	w.settings.debugSection.Set(debugMetrics)
+	w.showSettings(settingsTabVoice)
+}
+
+func (w *Window) openConnectionLogs() {
+	w.settings.debugSection.Set(debugLogs)
+	w.showSettings(settingsTabDebug)
+}
+
+func (w *Window) showSettings(tab string) {
 	w.closeQuickAudioPopovers()
 	w.appAudio.open.Set(false)
 	w.afkPopoverOpen.Set(false)
 	w.afkEditingMsg.Set(false)
 
-	// Read from the UI's latest pending/applied audio settings so an in-flight
-	// ApplySettings call cannot flash stale values back into the modal.
-	settings := w.quickAudioSettings.Peek()
-
-	w.audioModal.loadGen++
-	w.audioModal.activeTab.Set(settingsTabVoice)
-	w.audioModal.searchQuery.Set("")
-	w.syncQuickAudioSignals(settings)
-	w.audioModal.hasStats.Set(false)
-	w.audioModal.open.Set(true)
-
-	w.refreshQuickAudioDevices()
-	w.refreshAudioStats()
+	w.settings.activeTab.Set(tab)
+	w.settings.searchQuery.Set("")
+	w.settings.open.Set(true)
 }
 
 func (w *Window) loadPreferences() {
@@ -933,6 +961,7 @@ func (w *Window) loadPreferences() {
 	if prefs.SidebarWidth > 0 {
 		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
 	}
+	w.memberVolumes.Set(prefs.MemberVolumes)
 	w.sidebarOpen.Set(!prefs.SidebarHidden)
 	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
 	// Apply manual mute before the first connection can start capturing audio.
@@ -946,8 +975,9 @@ func (w *Window) loadPreferences() {
 
 func (w *Window) watchPreferences(c *ui.Context) {
 	first := true
-	ui.Watch(func() storage.Preferences {
+	ui.WatchFunc(func() storage.Preferences {
 		return storage.Preferences{
+			MemberVolumes:      w.memberVolumes.Get(),
 			Theme:              w.themeMode.Get(),
 			SidebarWidth:       w.sidebarWidth.Get(),
 			SidebarHidden:      !w.sidebarOpen.Get(),
@@ -964,14 +994,14 @@ func (w *Window) watchPreferences(c *ui.Context) {
 			w.flushPreferences = nil
 			w.notifyError("保存偏好设置失败", w.store.SavePreferences(next))
 		}
-		if next.SidebarWidth != prev.SidebarWidth {
+		if next.SidebarWidth != prev.SidebarWidth || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
 			cancel := c.After(200*time.Millisecond, save)
 			ui.OnCleanup(cancel)
 			w.flushPreferences = save
 			return
 		}
 		save()
-	})
+	}, nil)
 }
 
 func (w *Window) applyThemeMode(mode int) {
@@ -985,77 +1015,50 @@ func (w *Window) applyThemeMode(mode int) {
 	}
 }
 
-func (w *Window) refreshAudioStats() {
-	if w.audioService == nil {
-		return
-	}
-	gen := w.audioModal.loadGen
-	svc := w.audioService
-	go func() {
-		st, err := svc.Stats()
-		if err != nil {
-			w.notifyError("读取音频诊断失败", err)
-			return
-		}
-		w.dispatch(func() {
-			if !w.audioModal.open.Peek() || w.audioModal.loadGen != gen {
-				return
-			}
-			w.audioModal.stats.Set(st)
-			w.audioModal.hasStats.Set(true)
-		})
-	}()
-}
-
 func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
-	w.quickAudioSettings.Set(cur)
 	w.quickInputID.Set(cur.InputDeviceID)
 	w.quickOutputID.Set(cur.OutputDeviceID)
-	w.audioModal.inputVolume.Set(cur.InputVolume)
-	w.audioModal.outputVolume.Set(cur.OutputVolume)
-	w.audioModal.noiseSuppression.Set(cur.NoiseSuppression)
-	w.audioModal.echoCancellation.Set(cur.EchoCancellation)
-	w.audioModal.autoLeveling.Set(cur.AutoLeveling)
-	w.audioModal.targetLUFS.Set(cur.TargetLUFS)
+	w.settings.inputDB.Set(gainDB(cur.InputVolume))
+	w.settings.outputDB.Set(gainDB(cur.OutputVolume))
+	w.settings.noiseSuppression.Set(noiseLabel(cur.NoiseSuppression))
+	w.settings.micLeveling.Set(cur.MicLeveling)
+	w.settings.echoCancellation.Set(cur.EchoCancellation)
+	w.settings.autoLeveling.Set(cur.AutoLeveling)
+	w.settings.targetLUFS.Set(cur.TargetLUFS)
 	w.appAudio.volume.Set(cur.AppAudioVolume)
 }
 
-func (w *Window) applyAudioModalSettings() {
+func (w *Window) applyAudioSettings() {
+	noise := w.settings.noiseSuppression.Peek()
+	if noise == "关闭" {
+		noise = storage.NoiseOff
+	}
 	next := storage.AudioSettings{
 		InputDeviceID:    w.quickInputID.Peek(),
 		OutputDeviceID:   w.quickOutputID.Peek(),
-		InputVolume:      w.audioModal.inputVolume.Peek(),
-		OutputVolume:     w.audioModal.outputVolume.Peek(),
-		NoiseSuppression: w.audioModal.noiseSuppression.Peek(),
-		EchoCancellation: w.audioModal.echoCancellation.Peek(),
-		AutoLeveling:     w.audioModal.autoLeveling.Peek(),
-		TargetLUFS:       w.audioModal.targetLUFS.Peek(),
+		InputVolume:      linearGain(w.settings.inputDB.Peek()),
+		OutputVolume:     linearGain(w.settings.outputDB.Peek()),
+		NoiseSuppression: noise,
+		MicLeveling:      w.settings.micLeveling.Peek(),
+		EchoCancellation: w.settings.echoCancellation.Peek(),
+		AutoLeveling:     w.settings.autoLeveling.Peek(),
+		TargetLUFS:       w.settings.targetLUFS.Peek(),
 		AppAudioVolume:   w.appAudio.volume.Peek(),
 	}.Normalized()
 	w.syncQuickAudioSignals(next)
 	w.enqueueAudioSettingsApply(next)
 }
 
-func (w *Window) setInputVolume(volume float64) {
-	w.audioModal.inputVolume.Set(volume)
-	w.applyAudioModalSettings()
-}
-
-func (w *Window) setOutputVolume(volume float64) {
-	w.audioModal.outputVolume.Set(volume)
-	w.applyAudioModalSettings()
-}
-
 func (w *Window) selectQuickInputDevice(id string) {
 	w.quickInputID.Set(id)
 	w.micDeviceMenuOpen.Set(false)
-	w.applyAudioModalSettings()
+	w.applyAudioSettings()
 }
 
 func (w *Window) selectQuickOutputDevice(id string) {
 	w.quickOutputID.Set(id)
 	w.spkDeviceMenuOpen.Set(false)
-	w.applyAudioModalSettings()
+	w.applyAudioSettings()
 }
 
 func (w *Window) refreshQuickAudioDevices() {
@@ -1164,11 +1167,11 @@ func activeDeviceDisplayName(devices []audioengine.Device, selectedID string) st
 }
 
 func (w *Window) activeInputDeviceName() string {
-	return activeDeviceDisplayName(w.quickInputDevices.Get(), w.quickAudioSettings.Get().InputDeviceID)
+	return activeDeviceDisplayName(w.quickInputDevices.Get(), w.quickInputID.Get())
 }
 
 func (w *Window) activeOutputDeviceName() string {
-	return activeDeviceDisplayName(w.quickOutputDevices.Get(), w.quickAudioSettings.Get().OutputDeviceID)
+	return activeDeviceDisplayName(w.quickOutputDevices.Get(), w.quickOutputID.Get())
 }
 
 func (w *Window) filteredBookmarks() []storage.Bookmark {
@@ -1429,8 +1432,7 @@ func (w *Window) findBookmark(bookmarks []storage.Bookmark, bookmarkID string) *
 	}
 	for i := range bookmarks {
 		if bookmarks[i].ID == bookmarkID {
-			bm := bookmarks[i]
-			return &bm
+			return &bookmarks[i]
 		}
 	}
 	return nil

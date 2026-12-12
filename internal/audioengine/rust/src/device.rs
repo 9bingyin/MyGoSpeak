@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use crate::app_capture::{AppAudioCapture, list_audio_apps};
 use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
-use crate::mixer::SpeakerMixer;
+use crate::mixer::{SpeakerMixer, TRACK_IDLE_TIMEOUT};
 use crate::mygo::{AudioApp, Device};
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK, fixed_resampler};
 use crate::stats::AtomicStats;
@@ -29,7 +29,7 @@ const RENDER_REF_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPS
 const APP_AUDIO_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC shared app audio ring
 const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
 const DEFAULT_GAIN: f32 = 1.0;
-const MAX_GAIN: f32 = 2.0;
+const MAX_GAIN: f32 = 10.0; // +20 dB
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
 const CALLBACK_CHUNK_FRAMES: usize = 480; // bounded chunk size inside CPAL callbacks
@@ -38,8 +38,6 @@ pub struct SharedState {
     pub stats: AtomicStats,
     pub output_muted: AtomicBool,
     pub input_muted: AtomicBool,
-    pub noise_suppression: AtomicBool,
-    pub echo_cancellation: AtomicBool,
     pub auto_leveling: AtomicBool,
     pub playback_active: AtomicBool,
     app_audio_volume_bits: AtomicU32,
@@ -54,8 +52,6 @@ impl SharedState {
             stats: AtomicStats::new(),
             output_muted: AtomicBool::new(false),
             input_muted: AtomicBool::new(false),
-            noise_suppression: AtomicBool::new(true),
-            echo_cancellation: AtomicBool::new(true),
             auto_leveling: AtomicBool::new(true),
             playback_active: AtomicBool::new(false),
             app_audio_volume_bits: AtomicU32::new(DEFAULT_APP_AUDIO_VOLUME.to_bits()),
@@ -149,6 +145,7 @@ pub enum MixerEvent {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
+        gain: f32,
         packet: Vec<u8>,
     },
     Pcm {
@@ -177,18 +174,22 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     speaker_key,
                     seq,
                     arrival_us,
+                    gain,
                     packet,
                 } => {
                     if sink.is_some() {
-                        mixer.push_opus(speaker_key, seq, arrival_us, &packet, &shared.stats);
+                        mixer.push_opus(speaker_key, seq, arrival_us, gain, &packet, &shared.stats);
                     }
                 }
                 MixerEvent::Pcm {
                     speaker_key,
                     mut samples,
                 } => {
-                    let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
-                    mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
+                    if sink.is_some() {
+                        let auto_leveling =
+                            speaker_key != 0 && shared.auto_leveling.load(Ordering::Relaxed);
+                        mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
+                    }
                 }
                 MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
                 MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
@@ -201,7 +202,6 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     *sink = None;
                     mixer.clear();
                     shared.playback_active.store(false, Ordering::Relaxed);
-                    shared.stats.set_jitter_buffer_ms(0);
                 }
                 MixerEvent::Shutdown => return false,
             }
@@ -236,25 +236,27 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 .store(!mixer.is_idle(), Ordering::Relaxed);
         }
 
-        if sink.is_none() || !mixer.has_pending() {
-            match rx.recv() {
-                Ok(ev) => {
-                    if !apply_event(ev, &mut mixer, &mut sink) {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
+        let idle = !mixer.has_pending();
+        if idle && shared.stats.enabled() {
+            shared.stats.set_playback_metrics(0, None);
+        }
+        // Once every speaker is silent, mix_into no longer advances the idle timers.
+        let event = if !idle {
+            rx.recv_timeout(Duration::from_millis(2))
+        } else if mixer.has_tracks() {
+            rx.recv_timeout(TRACK_IDLE_TIMEOUT)
         } else {
-            match rx.recv_timeout(Duration::from_millis(2)) {
-                Ok(ev) => {
-                    if !apply_event(ev, &mut mixer, &mut sink) {
-                        return;
-                    }
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match event {
+            Ok(ev) => {
+                if !apply_event(ev, &mut mixer, &mut sink) {
+                    return;
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
             }
+            Err(RecvTimeoutError::Timeout) if idle => mixer.clear_tracks(),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -262,7 +264,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
 /// Runs the single-owner audio device controller thread managing CPAL streams.
 pub fn run_controller(
     cmd_rx: Receiver<Command>,
-    mixer_tx: Sender<MixerEvent>,
+    mixer_tx: SyncSender<MixerEvent>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
 ) {

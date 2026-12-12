@@ -1,16 +1,23 @@
 package desktop
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
+	"math"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -26,12 +33,40 @@ type awayRecord struct {
 	message string
 }
 
+func (f *fakeService) DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error) {
+	return nil, errors.ErrUnsupported
+}
+func (f *fakeService) SendImage(ctx context.Context, gen uint64, channel ts.ChannelID, image *teamspeak.ImageUpload) error {
+	if channel != f.Snapshot().SelfChannelID || len(image.Data) == 0 {
+		return errors.New("bad channel or empty image")
+	}
+	return f.SendMessage(ctx, gen, ts.TextMessageTargetChannel, 0, image.Caption)
+}
+func (f *fakeService) DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error) {
+	if f.channelImage == nil {
+		return nil, errors.ErrUnsupported
+	}
+	return f.channelImage, nil
+}
+func (f *fakeService) PublishProfile(context.Context, teamspeak.MemberTarget, myteamspeak.VoiceProfile) error {
+	return nil
+}
+func (f *fakeService) UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error { return nil }
+func (f *fakeService) MemberConnection(context.Context, teamspeak.MemberTarget) (ts.ClientConnectionInfo, error) {
+	return ts.ClientConnectionInfo{}, nil
+}
+func (f *fakeService) ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error {
+	return nil
+}
+func (f *fakeAudioSettingsService) SetMemberGains(uint64, map[ts.ClientID]float64) {}
+
 type fakeService struct {
 	mu           sync.Mutex
 	snapshot     teamspeak.ServerSnapshot
 	listeners    map[uint64]func(teamspeak.ServerSnapshot)
 	nextListener uint64
 
+	channelImage []byte
 	connectCalls []teamspeak.ConnectParams
 	sentMessages []sentRecord
 	micChanges   []bool
@@ -59,6 +94,11 @@ func newFakeService(initial teamspeak.ServerSnapshot) *fakeService {
 		spkCh:        make(chan struct{}, 4),
 		awayCh:       make(chan awayRecord, 8),
 	}
+}
+
+func (f *fakeService) RoundTrip() (tsclient.RoundTripEstimate, bool) {
+	snap := f.Snapshot()
+	return tsclient.RoundTripEstimate{Mean: snap.RoundTrip}, snap.HasRoundTrip
 }
 
 func (f *fakeService) Snapshot() teamspeak.ServerSnapshot {
@@ -386,7 +426,10 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("expected sent message to appear in chat list")
 	}
 
-	// Toggle microphone mute and speaker deafen controls.
+	afkBefore, ok := tester.Find("设为离开")
+	if !ok {
+		t.Fatal("missing AFK control")
+	}
 	if err := tester.Click("闭麦"); err != nil {
 		t.Fatalf("click mic toggle: %v", err)
 	}
@@ -406,6 +449,9 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("timed out waiting for SetSpeakerMuted")
 	}
 	flush()
+	if after, ok := tester.Find("设为离开"); !ok || after != afkBefore {
+		t.Fatalf("mute controls moved AFK from %v to %v", afkBefore, after)
+	}
 
 	svc.mu.Lock()
 	if len(svc.micChanges) != 1 || !svc.micChanges[0] {
@@ -426,6 +472,7 @@ type fakeAudioSettingsService struct {
 	mu             sync.Mutex
 	settings       storage.AudioSettings
 	stats          audioengine.Stats
+	diagnostics    bool
 	inputs         []audioengine.Device
 	inputSnapshots [][]audioengine.Device
 	inputDelay     time.Duration
@@ -435,16 +482,16 @@ type fakeAudioSettingsService struct {
 	applyErrOnce   bool
 	applyBlockCh   chan struct{}
 	applyStarted   chan struct{}
-	loadedCh       chan struct{}
-	appliedCh      chan storage.AudioSettings
-	audioApps      []audioengine.AudioApp
-	audioAppsErr   error
-	appAudioID     string
-	appLoadedCh    chan struct{}
-	appStartedCh   chan string
-	appStoppedCh   chan struct{}
-	startBlockCh   chan struct{}
-	appAudioCb     func(string)
+
+	appliedCh    chan storage.AudioSettings
+	audioApps    []audioengine.AudioApp
+	audioAppsErr error
+	appAudioID   string
+	appLoadedCh  chan struct{}
+	appStartedCh chan string
+	appStoppedCh chan struct{}
+	startBlockCh chan struct{}
+	appAudioCb   func(string)
 }
 
 func (f *fakeAudioSettingsService) InputDevices() ([]audioengine.Device, error) {
@@ -519,18 +566,19 @@ func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error 
 	return nil
 }
 
+func (f *fakeAudioSettingsService) MonitorMicrophone(ctx context.Context, level func(float64)) error {
+	level(-12)
+	<-ctx.Done()
+	return nil
+}
+func (f *fakeAudioSettingsService) SetDiagnostics(enabled bool) error {
+	f.diagnostics = enabled
+	return nil
+}
 func (f *fakeAudioSettingsService) Stats() (audioengine.Stats, error) {
 	f.mu.Lock()
-	st := f.stats
-	ch := f.loadedCh
-	f.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- struct{}{}:
-		default:
-		}
-	}
-	return st, nil
+	defer f.mu.Unlock()
+	return f.stats, nil
 }
 
 func (f *fakeAudioSettingsService) AudioApps() ([]audioengine.AudioApp, error) {
@@ -603,7 +651,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 			PacketsReceived: 120,
 			FramesFEC:       2,
 		},
-		loadedCh:  make(chan struct{}, 4),
+
 		appliedCh: make(chan storage.AudioSettings, 4),
 	}
 	audioStore := storage.NewAudioSettingsStore(t.TempDir())
@@ -615,7 +663,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if err := tester.Click("音频设置"); err != nil {
 		t.Fatalf("open audio settings: %v", err)
 	}
-	if !win.audioModal.open.Peek() {
+	if !win.settings.open.Peek() {
 		t.Fatalf("expected audio settings modal to open")
 	}
 	panelBox, ok := tester.Find("设置")
@@ -625,34 +673,11 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if panelBox.W < 950 || panelBox.W > 1050 || panelBox.H < 600 {
 		t.Fatalf("expected Discord-proportioned settings dialog in 1120x720 window (~1024x632), got %.0fx%.0f", panelBox.W, panelBox.H)
 	}
-	if advBox, ok := tester.Find("显示高级语音设置"); !ok {
-		t.Fatalf("expected advanced settings collapsible trigger")
-	} else if navBox, ok := tester.Find("设置导航"); ok {
-		contentLeft := navBox.X + navBox.W
-		leftGap := advBox.X - contentLeft
-		rightGap := (panelBox.X + panelBox.W) - (advBox.X + advBox.W)
-		if rightGap > leftGap+32 {
-			t.Fatalf("expected centered balanced content margins, got left=%.0f right=%.0f", leftGap, rightGap)
-		}
+	if _, ok := tester.Find("显示高级语音设置"); ok {
+		t.Fatal("diagnostics must stay in Debug")
 	}
 
-	// Wait for async device & stats load to settle.
-	select {
-	case <-audioSvc.loadedCh:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for async audio settings load")
-	}
-	// Give the goroutine a moment to queue the dispatch closure, then flush UI frames.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if win.audioModal.hasStats.Peek() {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-
-	for _, want := range []string{"语音", "麦克风", "扬声器", "麦克风音量", "扬声器音量", "噪音抑制", "回声抵消", "自动平衡成员音量", "显示高级语音设置"} {
+	for _, want := range []string{"语音", "麦克风", "扬声器", "麦克风音量", "扬声器音量", "麦克风调试", "噪音抑制", "回声抵消", "自动平衡成员音量"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q in voice settings tab", want)
 		}
@@ -676,37 +701,59 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatal("target loudness was not applied")
 	}
 
-	// Expand collapsible advanced voice settings to reveal live diagnostics.
-	if err := tester.Click("显示高级语音设置"); err != nil {
-		t.Fatalf("expand advanced voice settings: %v", err)
+	if err := tester.Click("麦克风调试"); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := tester.Find("语音引擎诊断"); !ok {
-		t.Fatalf("expected audio diagnostics section after expanding advanced settings")
+	if _, ok := tester.Find("停止监听"); !ok || audioSvc.diagnostics {
+		t.Fatal("mic monitor should run independently of diagnostics")
 	}
-
-	if err := tester.Click("启用麦克风降噪"); err != nil {
-		t.Fatalf("toggle noise suppression: %v", err)
+	if err := tester.Click("Debug"); err != nil {
+		t.Fatal(err)
 	}
-	select {
-	case got := <-audioSvc.appliedCh:
-		if got.NoiseSuppression {
-			t.Fatalf("expected NoiseSuppression=false after toggle")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if _, ok := tester.Find("120"); ok {
+			break
 		}
-		if !got.EchoCancellation {
-			t.Fatalf("expected EchoCancellation to stay true")
+		time.Sleep(5 * time.Millisecond)
+	}
+	for _, want := range []string{"40 ms", "120", "RNNoise", "AEC3", "-21 LUFS"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Errorf("missing Debug value %q", want)
 		}
-		if !got.AutoLeveling {
-			t.Fatalf("expected AutoLeveling to stay true")
+	}
+	if !audioSvc.diagnostics {
+		t.Fatal("diagnostics did not start")
+	}
+	if err := tester.Click("语音和音频"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tester.Find("麦克风调试"); !ok || audioSvc.diagnostics {
+		t.Fatal("monitor or diagnostics still active after leaving their tabs")
+	}
+	for _, mode := range []string{storage.NoiseDeepFilterNet3, storage.NoiseOff} {
+		if err := tester.Click("降噪算法"); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for ApplySettings")
+		if err := tester.Click(noiseLabel(mode)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-audioSvc.appliedCh:
+			if got.NoiseSuppression != mode || !got.EchoCancellation || !got.AutoLeveling {
+				t.Fatalf("unexpected DSP settings after choosing %s: %+v", mode, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out applying %s", mode)
+		}
 	}
 
 	// Wait for store.Save to finish after ApplySettings succeeded.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		saved, err := audioStore.Load()
-		if err == nil && !saved.NoiseSuppression {
+		if err == nil && saved.NoiseSuppression == storage.NoiseOff {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -715,8 +762,8 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load persisted audio settings: %v", err)
 	}
-	if saved.NoiseSuppression || saved.TargetLUFS != -21 {
-		t.Fatalf("expected persisted NoiseSuppression=false, got %+v", saved)
+	if saved.NoiseSuppression != storage.NoiseOff || saved.TargetLUFS != -21 {
+		t.Fatalf("expected persisted NoiseSuppression=off, got %+v", saved)
 	}
 
 	// Switch tabs inside the Discord-style two-column settings modal.
@@ -735,14 +782,14 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if err := tester.Click("关于"); err != nil {
 		t.Fatalf("switch to about settings tab: %v", err)
 	}
-	if _, ok := tester.Find("协议栈"); !ok {
+	if !tester.HasText("MyGoSpeak") || tester.HasText("协议栈") {
 		t.Fatalf("expected about settings content")
 	}
 
 	if err := tester.Click("完成"); err != nil {
 		t.Fatalf("close audio settings: %v", err)
 	}
-	if win.audioModal.open.Peek() {
+	if win.settings.open.Peek() {
 		t.Fatalf("expected audio settings modal closed")
 	}
 }
@@ -756,8 +803,8 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 			{ID: "id-2", Name: "Mic"},
 			{ID: "id-3", Name: "Mic #2"},
 		},
-		outputs:   []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}},
-		loadedCh:  make(chan struct{}, 4),
+		outputs: []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}},
+
 		appliedCh: make(chan storage.AudioSettings, 4),
 	}
 
@@ -827,6 +874,8 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotRevert(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
 	blockCh := make(chan struct{})
+	release := sync.OnceFunc(func() { close(blockCh) })
+	defer release()
 	audioSvc := &fakeAudioSettingsService{
 		settings: storage.DefaultAudioSettings(),
 		inputSnapshots: [][]audioengine.Device{
@@ -864,15 +913,15 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 	}
 
 	sliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输入音量")
-	if !ok {
-		t.Fatalf("expected input volume slider")
+	if !ok || sliderInfo.Now != 0 || sliderInfo.Step != 1 || sliderInfo.Max != 20 {
+		t.Fatalf("unexpected input gain slider: %+v", sliderInfo)
 	}
 	sliderRect := sliderInfo.Bounds
-	tester.ClickAt(ui.Point{X: sliderRect.X + sliderRect.W*0.75, Y: sliderRect.Y + sliderRect.H/2})
+	tester.ClickAt(ui.Point{X: sliderRect.X + sliderRect.W*0.78, Y: sliderRect.Y + sliderRect.H/2})
 	flush()
-	adjustedVol := win.audioModal.inputVolume.Peek()
-	if adjustedVol < 1.3 || adjustedVol > 1.7 {
-		t.Fatalf("expected slider UI click near 1.5, got %.2f", adjustedVol)
+	adjustedVol := win.settings.inputDB.Peek()
+	if adjustedVol != 5 {
+		t.Fatalf("expected +5 dB, got %.2f", adjustedVol)
 	}
 
 	select {
@@ -900,7 +949,7 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 	if len(win.quickInputDevices.Peek()) != 2 {
 		t.Fatalf("expected second delayed device refresh to land 2 devices in UI")
 	}
-	if got := win.audioModal.inputVolume.Peek(); got != adjustedVol {
+	if got := win.settings.inputDB.Peek(); got != adjustedVol {
 		t.Fatalf("device refresh clobbered in-flight volume: want %.2f, got %.2f", adjustedVol, got)
 	}
 
@@ -912,20 +961,21 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 	audioSvc.applyBlockCh = nil
 	audioSvc.mu.Unlock()
 
-	win.setInputVolume(0.5)
-	close(blockCh)
+	win.settings.inputDB.Set(-6)
+	win.applyAudioSettings()
+	release()
 
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputVolume != 0.5 {
-			t.Fatalf("expected newer volume 0.5 applied after stale error, got %+v", got)
+		if got.InputVolume != linearGain(-6) {
+			t.Fatalf("expected newer volume -6 dB applied after stale error, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for newer volume ApplySettings")
 	}
 	flush()
-	if got := win.audioModal.inputVolume.Peek(); got != 0.5 {
-		t.Fatalf("stale error reverted newer volume: want 0.5, got %.2f", got)
+	if got := win.settings.inputDB.Peek(); math.Abs(got+6) > 1e-9 {
+		t.Fatalf("stale error reverted newer volume: want -6 dB, got %.2f", got)
 	}
 }
 
@@ -1110,7 +1160,7 @@ func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
 	}
 }
 
-func TestWindowConnectingShowsRawDebugLogsAndDisconnectReturnsWelcome(t *testing.T) {
+func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{
 		SessionGen: 1,
 		Address:    "voice01.example.com",
@@ -1126,8 +1176,18 @@ func TestWindowConnectingShowsRawDebugLogsAndDisconnectReturnsWelcome(t *testing
 	if _, ok := tester.Find("正在连接到 voice01.example.com"); !ok {
 		t.Fatalf("expected connecting progress header")
 	}
-	if _, ok := tester.Find(`time=22:55:01.000 level=DEBUG msg="trying tsdns direct" domain=voice01.example.com`); !ok {
-		t.Fatalf("expected raw debug log line to render while connecting")
+	line := svc.Snapshot().ConnectLogs[0]
+	if _, ok := tester.Find(line); ok {
+		t.Fatal("unexpected raw log on connection screen")
+	}
+	if err := tester.Click("连接日志"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tester.Find(line); !ok {
+		t.Fatal("missing raw connection log in Debug")
+	}
+	if err := tester.Click("完成"); err != nil {
+		t.Fatal(err)
 	}
 	if _, ok := tester.Find("重新连接"); ok {
 		t.Fatalf("must not display '重新连接' during initial connection")
@@ -1494,11 +1554,11 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("expected input volume slider in mic popover")
 	}
 	inSlider := inSliderInfo.Bounds
-	tester.ClickAt(ui.Point{X: inSlider.X + inSlider.W*0.75, Y: inSlider.Y + inSlider.H/2})
+	tester.ClickAt(ui.Point{X: inSlider.X + inSlider.W - 1, Y: inSlider.Y + inSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputVolume < 1.3 || got.InputVolume > 1.7 {
-			t.Fatalf("expected InputVolume near 1.5 from slider UI click, got %+v", got)
+		if got.InputVolume != 10 {
+			t.Fatalf("expected InputVolume +20 dB from slider UI click, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for input volume ApplySettings")
@@ -1512,8 +1572,8 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	if win.micPopoverOpen.Peek() {
 		t.Fatalf("expected mic popover to close when jumping to voice settings")
 	}
-	if !win.audioModal.open.Peek() || win.audioModal.activeTab.Peek() != settingsTabVoice {
-		t.Fatalf("expected settings modal open on voice tab, got open=%v tab=%v", win.audioModal.open.Peek(), win.audioModal.activeTab.Peek())
+	if !win.settings.open.Peek() || win.settings.activeTab.Peek() != settingsTabVoice {
+		t.Fatalf("expected settings modal open on voice tab, got open=%v tab=%v", win.settings.open.Peek(), win.settings.activeTab.Peek())
 	}
 	if err := tester.Click("完成"); err != nil {
 		t.Fatalf("close settings modal: %v", err)
@@ -1550,7 +1610,7 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("expected output volume slider in speaker popover")
 	}
 	outSlider := outSliderInfo.Bounds
-	tester.ClickAt(ui.Point{X: outSlider.X + outSlider.W*0.375, Y: outSlider.Y + outSlider.H/2})
+	tester.ClickAt(ui.Point{X: outSlider.X + outSlider.W*0.70, Y: outSlider.Y + outSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
 		if got.OutputVolume < 0.55 || got.OutputVolume > 0.95 {
@@ -1620,6 +1680,9 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		t.Fatalf("timed out waiting for SetAway(true)")
 	}
 	flush()
+	if after, ok := tester.Find("取消离开"); !ok || after != afkRect {
+		t.Fatalf("AFK toggle moved from %v to %v", afkRect, after)
+	}
 	if win.afkPopoverOpen.Peek() {
 		t.Fatalf("expected afk popover to close after submitting away message")
 	}
@@ -1661,5 +1724,103 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for direct AFK toggle")
+	}
+}
+
+func TestChatImageViewer(t *testing.T) {
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 1600, 900))); err != nil {
+		t.Fatal(err)
+	}
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		Status: ts.StatusConnected, SelfChannelID: 7,
+		Messages: []teamspeak.ChatMessage{{ID: 1, Target: ts.TextMessageTargetChannel, ChannelID: 7, Body: "[img]ts3image://test.png?channel=7&path=/[/img]"}},
+	})
+	svc.channelImage = data.Bytes()
+	w, tt, flush := newTestHarness(t, svc, nil)
+	tt.SetReduceMotion(true)
+	waitFor := func(label string) ui.Rect {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+			flush()
+			tt.Advance(time.Second)
+			if box, ok := tt.Find(label); ok && box.W > 0 {
+				return box
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("missing %s", label)
+		return ui.Rect{}
+	}
+	waitFor("查看图片 test.png")
+	tt.Advance(time.Second)
+	if err := tt.Click("查看图片 test.png"); err != nil {
+		t.Fatal(err)
+	}
+	stage := waitFor("图片画布")
+	if err := tt.Click("原始大小"); err != nil {
+		t.Fatal(err)
+	}
+	original := waitFor("原图")
+	if original.W != 1600 || original.H != 900 {
+		t.Fatalf("viewer used a thumbnail at 100%%: %v", original)
+	}
+	p := ui.Point{X: stage.X + stage.W/3, Y: stage.Y + stage.H/2}
+	tt.Wheel(p, 0, -99, false, 0)
+	zoomed := waitFor("原图")
+	anchor := p.X - (p.X-original.X)*1.2
+	if !tt.HasText("120%") || math.Round(float64(zoomed.W)) != 1920 || math.Abs(float64(zoomed.X-anchor)) > 1 {
+		t.Fatalf("wheel zoom: %v", zoomed)
+	}
+	tt.Drag(p, ui.Point{X: p.X + 80, Y: p.Y})
+	if moved := waitFor("原图"); math.Abs(float64(moved.X-zoomed.X-80)) > 1 {
+		t.Fatalf("pan: %v -> %v", zoomed, moved)
+	}
+	tt.Key(0, ui.KeyEscape)
+	flush()
+	if w.zoomImage.Peek() != nil {
+		t.Fatal("Escape kept the image viewer open")
+	}
+}
+
+func TestChatImageDraft(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfChannelID: 7, Messages: []teamspeak.ChatMessage{{ID: 1, Target: ts.TextMessageTargetChannel, Body: `{"msg_type":"ts.file.myts","file_id":"file","chat_user_id":"@alice:chat-2.tmspk.net","file_name":"image.png","file_size":307315,"body":"访问 https://example.org。","v2":true}`}}})
+	w, tt, flush := newTestHarness(t, svc, nil)
+	if !tt.HasText("image.png · 登录 myTeamSpeak 后查看图片") {
+		t.Fatal("missing attachment placeholder")
+	}
+	var img bytes.Buffer
+	if err := png.Encode(&img, image.NewRGBA(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, img.Bytes()))))
+	tt.Focus("发送消息")
+	tt.Command("paste")
+	wait := func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for w.imageBusy.Peek() && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+			flush()
+		}
+		if w.imageBusy.Peek() {
+			t.Fatal("image operation timed out")
+		}
+	}
+	wait()
+	if w.draftImage.Peek() == nil {
+		t.Fatal("paste lost image")
+	}
+	w.composerText.Set("说明")
+	svc.sendErr = errors.New("offline")
+	w.sendCurrentMessage()
+	wait()
+	if w.draftImage.Peek() == nil || w.composerText.Peek() != "说明" {
+		t.Fatal("send failure lost draft")
+	}
+	svc.sendErr = nil
+	w.sendCurrentMessage()
+	wait()
+	if w.draftImage.Peek() != nil || w.composerText.Peek() != "" || len(svc.sentMessages) != 1 {
+		t.Fatal("retry did not send exactly once")
 	}
 }

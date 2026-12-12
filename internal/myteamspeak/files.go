@@ -1,0 +1,129 @@
+package myteamspeak
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+)
+
+const MaxImageBytes = 16 << 20
+
+// ChatFile is the text envelope sent to a voice channel. Signed URLs stay private.
+type ChatFile struct {
+	Type string `json:"msg_type"`
+	ID   string `json:"file_id"`
+	User string `json:"chat_user_id"`
+	Name string `json:"file_name"`
+	Size int64  `json:"file_size"`
+	Body string `json:"body"`
+	V2   bool   `json:"v2"`
+}
+
+func (a *Account) fileInfo(ctx context.Context, serverUID, user, id string) (message, error) {
+	if a == nil {
+		return nil, errors.New("请登录 myTeamSpeak 查看图片")
+	}
+	// Voice chat attachments use the Matrix localpart and the server UID in uppercase hex.
+	local, domain, ok := strings.Cut(strings.TrimPrefix(user, "@"), ":")
+	if !ok || local == "" || domain == "" {
+		return nil, errors.New("图片发送者的聊天账号无效")
+	}
+	uid, err := base64.StdEncoding.DecodeString(serverUID)
+	if err != nil || len(uid) == 0 {
+		return nil, errors.New("无法获取服务器标识")
+	}
+	method := "requestUploadFile"
+	req := message{}.text(1, a.session).text(2, local).text(3, strings.ToUpper(hex.EncodeToString(uid)))
+	if id != "" {
+		method = "requestDownloadFile"
+		req = req.text(4, id)
+	}
+	info, err := call(ctx, "user", method, req)
+	if err != nil {
+		return nil, err
+	}
+	switch info.num(2) {
+	case 107:
+		return nil, errors.New("myTeamSpeak 拒绝了图片请求（107）")
+	case 109:
+		return nil, ErrSessionExpired
+	}
+	if info.num(1) != 1 {
+		return nil, fmt.Errorf("myTeamSpeak 附件请求失败（%d）", info.num(2))
+	}
+	signed, err := url.Parse(info.str(6))
+	if err != nil || signed.Scheme != "https" || signed.Hostname() == "" || signed.User != nil {
+		return nil, errors.New("myTeamSpeak 附件地址无效")
+	}
+	return info, nil
+}
+
+func sendFileRequest(ctx context.Context, method, signedURL string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, signedURL, body)
+	if err != nil {
+		return nil, errors.New("附件地址无效")
+	}
+	// Both GET and PUT signatures include this exact content type.
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, ErrUnavailable
+	}
+	return resp, nil
+}
+
+func (a *Account) DownloadImage(ctx context.Context, serverUID string, file ChatFile) ([]byte, error) {
+	if file.ID == "" || file.User == "" || file.Size <= 0 || file.Size > MaxImageBytes {
+		return nil, errors.New("图片信息无效或超过 16 MiB")
+	}
+	info, err := a.fileInfo(ctx, serverUID, file.User, file.ID)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := sendFileRequest(ctx, http.MethodGet, info.str(6), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("图片下载失败（HTTP %d）", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, file.Size+1))
+	if err != nil {
+		return nil, errors.New("图片下载中断")
+	}
+	if int64(len(data)) != file.Size {
+		return nil, errors.New("图片大小与消息不符")
+	}
+	return data, nil
+}
+
+func (a *Account) UploadImage(ctx context.Context, serverUID, user, name string, data []byte) (ChatFile, error) {
+	if user == "" || len(data) == 0 || len(data) > MaxImageBytes {
+		return ChatFile{}, errors.New("图片或聊天账户无效")
+	}
+	info, err := a.fileInfo(ctx, serverUID, user, "")
+	if err != nil {
+		return ChatFile{}, err
+	}
+	id := info.str(5)
+	if strings.TrimSpace(id) == "" {
+		return ChatFile{}, errors.New("myTeamSpeak 未返回附件 ID")
+	}
+	resp, err := sendFileRequest(ctx, http.MethodPut, info.str(6), bytes.NewReader(data))
+	if err != nil {
+		return ChatFile{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return ChatFile{}, fmt.Errorf("图片上传失败（HTTP %d）", resp.StatusCode)
+	}
+	return ChatFile{Type: "ts.file.myts", ID: id, User: user, Name: name, Size: int64(len(data)), Body: name, V2: true}, nil
+}

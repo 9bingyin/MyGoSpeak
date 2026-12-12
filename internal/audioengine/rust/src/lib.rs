@@ -25,13 +25,14 @@ mod resampler;
 mod stats;
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use capture::CapturePipeline;
 use codec::MAX_OPUS_FRAME_BYTES;
+use denoise::NoiseMode;
 use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
@@ -49,7 +50,7 @@ impl From<AudioError> for Error {
 
 struct EngineWorkers {
     cmd_tx: Option<Sender<Command>>,
-    mixer_tx: Option<Sender<MixerEvent>>,
+    mixer_tx: Option<SyncSender<MixerEvent>>,
     ctl_handle: Option<JoinHandle<()>>,
     mix_handle: Option<JoinHandle<()>>,
 }
@@ -66,7 +67,7 @@ impl NativeAudioEngine {
         let capture = Arc::new(Mutex::new(CapturePipeline::new()?));
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let (mixer_tx, mixer_rx) = mpsc::channel::<MixerEvent>();
+        let (mixer_tx, mixer_rx) = mpsc::sync_channel::<MixerEvent>(128);
 
         let mix_shared = Arc::clone(&shared);
         let mix_handle = thread::Builder::new()
@@ -240,21 +241,44 @@ impl Engine for NativeAudioEngine {
     }
 
     fn set_input_muted(&self, muted: bool) -> Result<(), Error> {
-        self.shared.input_muted.store(muted, Ordering::Relaxed);
+        let was_muted = self.shared.input_muted.swap(muted, Ordering::Relaxed);
+        if muted && !was_muted {
+            self.capture
+                .lock()
+                .map_err(|_| AudioError::LockPoisoned)?
+                .reset_mic();
+        }
         Ok(())
     }
 
-    fn set_noise_suppression(&self, enabled: bool) -> Result<(), Error> {
-        self.shared
-            .noise_suppression
-            .store(enabled, Ordering::Relaxed);
+    fn set_noise_suppression(&self, mode: String) -> Result<(), Error> {
+        let mode = match mode.as_str() {
+            "RNNoise" => NoiseMode::RnNoise,
+            "DeepFilterNet 3" => NoiseMode::DeepFilterNet3,
+            "WebRTC" => NoiseMode::WebRtc,
+            "off" => NoiseMode::Off,
+            _ => return Err(Error::other("unknown noise suppression mode".to_string())),
+        };
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .set_noise(mode);
         Ok(())
     }
 
     fn set_echo_cancellation(&self, enabled: bool) -> Result<(), Error> {
-        self.shared
-            .echo_cancellation
-            .store(enabled, Ordering::Relaxed);
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .set_echo(enabled);
+        Ok(())
+    }
+
+    fn set_mic_leveling(&self, enabled: bool) -> Result<(), Error> {
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .set_mic_leveling(enabled);
         Ok(())
     }
 
@@ -267,7 +291,12 @@ impl Engine for NativeAudioEngine {
         if !target.is_finite() || target >= 0.0 {
             return Err(Error::other("invalid target loudness".to_string()));
         }
-        self.send_mixer(MixerEvent::TargetLufs(target))
+        self.send_mixer(MixerEvent::TargetLufs(target))?;
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .target_lufs = target;
+        Ok(())
     }
 
     fn write_speaker_opus(
@@ -275,12 +304,14 @@ impl Engine for NativeAudioEngine {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
+        gain: f64,
         opus_packet: Vec<u8>,
     ) -> Result<(), Error> {
         self.send_mixer(MixerEvent::Opus {
             speaker_key,
             seq,
             arrival_us,
+            gain: gain as f32,
             packet: opus_packet,
         })
     }
@@ -330,8 +361,37 @@ impl Engine for NativeAudioEngine {
         })
     }
 
+    fn set_mic_monitor(&self, enabled: bool) -> Result<(), Error> {
+        let sink = if enabled {
+            let workers = self.workers.lock().map_err(|_| AudioError::LockPoisoned)?;
+            Some(workers.mixer_tx.clone().ok_or(AudioError::Closed)?)
+        } else {
+            None
+        };
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .set_monitor(sink);
+        if !enabled {
+            self.send_mixer(MixerEvent::RemoveSpeaker(0))?;
+        }
+        Ok(())
+    }
+
+    fn set_diagnostics(&self, enabled: bool) -> Result<(), Error> {
+        self.shared.stats.set_enabled(enabled);
+        Ok(())
+    }
+
     fn stats(&self) -> Result<Stats, Error> {
-        Ok(self.shared.stats.snapshot())
+        let mut stats = self.shared.stats.snapshot();
+        if !self.shared.input_muted.load(Ordering::Relaxed) {
+            self.capture
+                .lock()
+                .map_err(|_| AudioError::LockPoisoned)?
+                .update_stats(&mut stats, self.shared.stats.enabled());
+        }
+        Ok(stats)
     }
 }
 
@@ -339,9 +399,9 @@ impl Engine for NativeAudioEngine {
 mod latency_tests {
     use std::time::Instant;
 
-    use crate::aec::{AEC_FRAME_SAMPLES, EchoCanceller3};
+    use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
     use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
-    use crate::denoise::NoiseSuppressor;
+    use crate::denoise::{Denoiser, NoiseMode};
     use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
     use crate::error::AudioError;
     use crate::leveler::{FrameKind, SpeakerLeveler};
@@ -376,7 +436,7 @@ mod latency_tests {
         const WARMUP: usize = 25;
         const ITERS: usize = 300;
 
-        let mut aec = EchoCanceller3::new();
+        let mut aec = WebRtcProcessor::new(true, false);
         let mut aec_times = Vec::with_capacity(ITERS);
         let far_zero = [0.0f32; AEC_FRAME_SAMPLES];
         for i in 0..(WARMUP + ITERS) {
@@ -395,24 +455,21 @@ mod latency_tests {
             }
         }
 
-        let mut ns = NoiseSuppressor::new();
-        let mut ns_times = Vec::with_capacity(ITERS);
-        for i in 0..(WARMUP + ITERS) {
-            let mut frame = make_speech_frame(i, 0.25);
-            let t0 = Instant::now();
-            for chunk_idx in 0..2 {
-                let start = chunk_idx * AEC_FRAME_SAMPLES;
-                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
-                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
-                aec.analyze_render(&far_zero);
-                aec.process_capture_in_place(&mut cap);
-                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
+        let measure_denoiser = |ns: &mut Denoiser| {
+            let mut times = Vec::with_capacity(ITERS);
+            for i in 0..(WARMUP + ITERS) {
+                let mut frame = make_speech_frame(i, 0.25);
+                let t0 = Instant::now();
+                ns.process_in_place(&mut frame);
+                if i >= WARMUP {
+                    times.push(t0.elapsed().as_secs_f64() * 1e6);
+                }
             }
-            ns.process_in_place(&mut frame);
-            if i >= WARMUP {
-                ns_times.push(t0.elapsed().as_secs_f64() * 1e6);
-            }
-        }
+            times
+        };
+        let mut ns = Denoiser::new(NoiseMode::RnNoise);
+        let ns_times = measure_denoiser(&mut ns);
+        let df_times = measure_denoiser(&mut Denoiser::new(NoiseMode::DeepFilterNet3));
 
         let mut enc = VoiceEncoder::new()?;
         let mut dec = VoiceDecoder::new(opus2::Channels::Mono)?;
@@ -491,6 +548,7 @@ mod latency_tests {
         println!("--- Pure Rust Full Audio Pipeline (per 20ms frame) ---");
         summarize_us("AEC3 (sonora, 2x10ms)", aec_times);
         summarize_us("RNNoise (nnnoiseless, 2x10ms)", ns_times);
+        summarize_us("DeepFilterNet 3 (2x10ms)", df_times);
         summarize_us("libopus Encode (VoIP 48k mono)", enc_times);
         summarize_us("libopus Decode (VoIP 48k mono)", dec_times);
         summarize_us("BS.1770 Speech Leveler (1 speaker)", lvl_times);

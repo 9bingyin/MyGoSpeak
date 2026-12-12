@@ -2,7 +2,6 @@ package desktop
 
 import (
 	"fmt"
-	"math"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -206,10 +205,8 @@ func (w *Window) renderUserDockRow() {
 				return "已闭麦"
 			}
 			return "在线"
-		case snap.Reconnecting:
-			return "正在重连…"
-		case snap.Status == ts.StatusConnecting:
-			return "正在连接…"
+		case snap.Reconnecting || snap.Status == ts.StatusConnecting:
+			return statusLabel(snap.Status, snap.Reconnecting)
 		default:
 			if w.away.Get() {
 				return "离开（未连接）"
@@ -224,7 +221,6 @@ func (w *Window) renderUserDockRow() {
 		s.Align(s.Center),
 		s.Gap(6),
 	).Children(func() {
-		// Left: Avatar with bottom-right status badge + stacked nickname/status.
 		ui.Row().Style(
 			s.Grow(1),
 			s.MinWidth(0),
@@ -278,7 +274,6 @@ func (w *Window) renderUserDockRow() {
 			})
 		})
 
-		// Right: Split AFK pill (left of mic), split mic pill, split headphones pill, and settings gear.
 		ui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
 			w.renderDockAFKControl()
 
@@ -300,9 +295,8 @@ func (w *Window) renderUserDockRow() {
 					devices:        w.quickInputDevices,
 					selectedIDSig:  w.quickInputID,
 					deviceMenuOpen: w.micDeviceMenuOpen,
-					volumeSig:      w.audioModal.inputVolume,
+					volumeSig:      w.settings.inputDB,
 					onSelectDevice: w.selectQuickInputDevice,
-					onVolumeChange: w.setInputVolume,
 				},
 			})
 
@@ -324,16 +318,15 @@ func (w *Window) renderUserDockRow() {
 					devices:        w.quickOutputDevices,
 					selectedIDSig:  w.quickOutputID,
 					deviceMenuOpen: w.spkDeviceMenuOpen,
-					volumeSig:      w.audioModal.outputVolume,
+					volumeSig:      w.settings.outputDB,
 					onSelectDevice: w.selectQuickOutputDevice,
-					onVolumeChange: w.setOutputVolume,
 				},
 			})
 
 			ui.ButtonBase().
 				Label("音频设置").
 				Tooltip("语音和音频设置").
-				OnClick(w.openAudioSettings).
+				OnClick(w.openSettings).
 				Style(
 					s.Width(28),
 					s.Height(30),
@@ -400,13 +393,7 @@ func (w *Window) renderDockAFKControl() {
 				)
 			})
 
-		ui.Show(w.away, func() {
-			ui.Box().Style(
-				s.Width(1),
-				s.Height(16),
-				s.Background(s.Palette.Warning.Alpha(0.35)),
-			)
-		})
+		ui.Box().Style(s.Width(1), s.Height(16), s.When(w.away, s.Background(s.Palette.Warning.Alpha(0.35))))
 
 		arrow := ui.ButtonBase().
 			Label("离开状态菜单").
@@ -722,13 +709,7 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				)
 			})
 
-		ui.Show(cfg.muted, func() {
-			ui.Box().Style(
-				s.Width(1),
-				s.Height(16),
-				s.Background(colorMutedIcon.Alpha(0.25)),
-			)
-		})
+		ui.Box().Style(s.Width(1), s.Height(16), s.When(cfg.muted, s.Background(colorMutedIcon.Alpha(0.25))))
 
 		arrow := ui.ButtonBase().
 			Label(cfg.arrowLabel).
@@ -776,7 +757,6 @@ type quickAudioPopoverConfig struct {
 	deviceMenuOpen *ui.Signal[bool]
 	volumeSig      *ui.Signal[float64]
 	onSelectDevice func(id string)
-	onVolumeChange func(volume float64)
 }
 
 func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopoverConfig) {
@@ -791,7 +771,6 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 	)
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
-		// 1. Device selector row with right-side radio submenu.
 		trigger := ui.ButtonBase().
 			Label(cfg.deviceTitle).
 			OnClick(func() {
@@ -829,37 +808,15 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 			renderQuickDeviceSubmenu(sub, cfg)
 		}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 10})
 
-		// Divider
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
 
-		// 2. Volume slider (0% - 200%).
-		ui.Column().Style(s.Width(s.Fill), s.Padding(6, 10, 8, 10), s.Gap(8)).Children(func() {
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.Text(cfg.volumeTitle).Style(s.FontSize(13), s.FontWeight(s.Medium))
-				ui.Spacer()
-				ui.Text(func() string {
-					return fmt.Sprintf("%d%%", int(math.Round(cfg.volumeSig.Get()*100)))
-				}).Style(
-					s.FontSize(11.5),
-					s.FontFeatures("tnum"),
-					s.TextColor(s.Palette.TextMuted),
-				)
-			})
-			ui.Slider(cfg.volumeSig, 0, 2).
-				Label(cfg.volumeTitle).
-				OnChange(func() {
-					cfg.onVolumeChange(cfg.volumeSig.Peek())
-				}).
-				Style(s.Width(s.Fill))
-		})
+		ui.Box().Style(s.Width(s.Fill), s.Padding(6, 10, 8, 10)).Children(func() { w.renderVolumeSlider(cfg.volumeTitle, cfg.volumeSig) })
 
-		// Divider
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
 
-		// 3. Jump directly to Settings -> Voice & Audio.
 		ui.ButtonBase().
 			Label("语音设置").
-			OnClick(w.openAudioSettings).
+			OnClick(w.openSettings).
 			Style(
 				s.Width(s.Fill),
 				s.Padding(9, 10),

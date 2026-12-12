@@ -9,9 +9,14 @@ import (
 )
 
 const (
-	DefaultTargetLUFS = -18
-	MinTargetLUFS     = -30
-	MaxTargetLUFS     = -12
+	NoiseRNNoise        = "RNNoise"
+	NoiseDeepFilterNet3 = "DeepFilterNet 3"
+	NoiseWebRTC         = "WebRTC"
+	NoiseOff            = "off"
+	MaxGainDB           = 20
+	DefaultTargetLUFS   = -18
+	MinTargetLUFS       = -30
+	MaxTargetLUFS       = -12
 )
 
 // AudioSettings holds persisted audio device and DSP preferences.
@@ -20,7 +25,8 @@ type AudioSettings struct {
 	OutputDeviceID   string  `json:"output_device_id,omitempty"`
 	InputVolume      float64 `json:"input_volume"`
 	OutputVolume     float64 `json:"output_volume"`
-	NoiseSuppression bool    `json:"noise_suppression"`
+	NoiseSuppression string  `json:"noise_mode"`
+	MicLeveling      bool    `json:"mic_leveling"`
 	EchoCancellation bool    `json:"echo_cancellation"`
 	AutoLeveling     bool    `json:"auto_leveling"`
 	TargetLUFS       float64 `json:"target_lufs"`
@@ -32,7 +38,7 @@ func DefaultAudioSettings() AudioSettings {
 	return AudioSettings{
 		InputVolume:      1.0,
 		OutputVolume:     1.0,
-		NoiseSuppression: true,
+		NoiseSuppression: NoiseRNNoise,
 		EchoCancellation: true,
 		AutoLeveling:     true,
 		TargetLUFS:       DefaultTargetLUFS,
@@ -47,9 +53,15 @@ func (s AudioSettings) Normalized() AudioSettings {
 		}
 		return max(0, min(limit, v))
 	}
-	s.InputVolume = volume(s.InputVolume, 2, 1)
-	s.OutputVolume = volume(s.OutputVolume, 2, 1)
+	maxGain := math.Pow(10, MaxGainDB/20.0)
+	s.InputVolume = volume(s.InputVolume, maxGain, 1)
+	s.OutputVolume = volume(s.OutputVolume, maxGain, 1)
 	s.AppAudioVolume = volume(s.AppAudioVolume, 1, DefaultAudioSettings().AppAudioVolume)
+	switch s.NoiseSuppression {
+	case NoiseRNNoise, NoiseDeepFilterNet3, NoiseWebRTC, NoiseOff:
+	default:
+		s.NoiseSuppression = NoiseRNNoise
+	}
 	if !(s.TargetLUFS >= MinTargetLUFS && s.TargetLUFS <= MaxTargetLUFS) {
 		s.TargetLUFS = DefaultTargetLUFS
 	}
@@ -78,8 +90,15 @@ func (s *AudioSettingsStore) Load() (AudioSettings, error) {
 	}
 
 	settings := defaults
-	if err := json.Unmarshal(data, &settings); err != nil {
+	legacy := struct {
+		*AudioSettings
+		Enabled *bool `json:"noise_suppression"`
+	}{AudioSettings: &settings}
+	if err := json.Unmarshal(data, &legacy); err != nil {
 		return defaults, err
+	}
+	if legacy.Enabled != nil && !*legacy.Enabled {
+		settings.NoiseSuppression = NoiseOff
 	}
 	return settings.Normalized(), nil
 }

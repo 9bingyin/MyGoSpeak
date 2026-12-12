@@ -33,6 +33,31 @@ func TestSessionValidationAndErrorsAreEnglishOrRawSDK(t *testing.T) {
 	}
 }
 
+func TestServerUIDFollowsHandshake(t *testing.T) {
+	s := NewSession(nil)
+	trace := s.serverTrace(s.Snapshot().SessionGen)
+	start := tsclient.SessionStartInfo{Capabilities: ts.ServerCapabilities{UIDAlgorithm: ts.UIDSHA256}}
+	for _, key := range []string{"first key", "reconnected key"} {
+		trace.HandshakeDone(tsclient.HandshakeDoneInfo{ServerPublicKey: key})
+		trace.SessionStart(start)
+		if s.Snapshot().ServerUID != string(identity.UID(key, identity.UIDSHA256)) {
+			t.Fatal("missing server UID after handshake without virtualserver_unique_identifier")
+		}
+	}
+	start.Capabilities.ServerUID = "explicit"
+	trace.SessionStart(start)
+	if s.Snapshot().ServerUID != "explicit" {
+		t.Fatal("ignored server-provided UID")
+	}
+	if err := s.Disconnect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	trace.SessionStart(start)
+	if s.Snapshot().ServerUID != "" {
+		t.Fatal("previous connection restored its server UID")
+	}
+}
+
 func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 	sess := NewSession(nil)
 

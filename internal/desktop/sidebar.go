@@ -1,11 +1,8 @@
 package desktop
 
 import (
-	"bytes"
 	"cmp"
-	"context"
 	"fmt"
-	"image"
 	"slices"
 	"strings"
 
@@ -17,7 +14,6 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
 )
 
 func (w *Window) renderSidebar() {
@@ -43,6 +39,17 @@ func (w *Window) renderSidebar() {
 	})
 }
 
+func wordmark(size float32) ui.Element {
+	return ui.RichText(func() {
+		ui.Text("MyGo").Style(s.FontWeight(s.Semibold))
+		ui.Text("S").Style(s.TextColor(s.LightDark(s.Oklch(.66, .084, 231), s.Oklch(.76, .084, 231))))
+		ui.Text("p").Style(s.TextColor(s.LightDark(s.Oklch(.69, .145, 12), s.Oklch(.76, .145, 12))))
+		ui.Text("e").Style(s.TextColor(s.LightDark(s.Oklch(.65, .169, 144), s.Oklch(.81, .169, 144))))
+		ui.Text("a").Style(s.TextColor(s.LightDark(s.Oklch(.67, .111, 88), s.Oklch(.91, .111, 88))))
+		ui.Text("k").Style(s.TextColor(s.Oklch(.59, .078, 284)))
+	}).Label(AppName).Style(s.FontSize(size), s.FontWeight(s.Bold), s.SingleLine(true))
+}
+
 func (w *Window) renderBrandHeader() {
 	ui.Row().Style(
 		s.Width(s.Fill),
@@ -52,17 +59,7 @@ func (w *Window) renderBrandHeader() {
 		s.Align(s.Center),
 		s.Gap(8),
 	).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Grow(1)).Children(func() {
-			ui.Text("team").Style(
-				s.FontSize(18),
-				s.FontWeight(s.Bold),
-				s.TextColor(s.Palette.Accent),
-			)
-			ui.Text("speak").Style(
-				s.FontSize(18),
-				s.FontWeight(s.Bold),
-			)
-		})
+		wordmark(18).Style(s.Grow(1))
 
 		ui.ButtonBase().
 			Label("新建连接").
@@ -90,7 +87,6 @@ func (w *Window) renderDisconnectedSidebarBody() {
 		s.Padding(0, 10, 8, 10),
 		s.Gap(12),
 	).Children(func() {
-		// Native MyGo SearchField with built-in magnifying glass, clear button, Escape-to-clear, and searchbox a11y.
 		ui.SearchField(w.sidebarSearch).
 			Placeholder("搜索/连接").
 			OnSubmit(w.submitSidebarSearch).
@@ -105,7 +101,6 @@ func (w *Window) renderDisconnectedSidebarBody() {
 				s.FontSize(12.5),
 			)
 
-		// Native CollapsibleBase bookmarks section (all community/contacts/group-chat chrome removed).
 		ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(6)).Children(func() {
 			var bookmarksCo *ui.CollapsibleParts
 			ui.Row().Style(
@@ -269,7 +264,7 @@ func (w *Window) renderServerSwitcherHeader() {
 			)
 
 		switcher.Children(func() {
-			ui.DynamicOn(func() ts.IconID { return w.snapshot.Get().View.Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, "服务器", 19) })
+			ui.DynamicOn(func() ts.IconID { return w.serverView.Get().Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, "服务器", 19) })
 			ui.Text(serverTitle).
 				TooltipTruncated().
 				Style(
@@ -342,74 +337,52 @@ func (w *Window) renderServerSwitcherHeader() {
 
 func (w *Window) renderTreeBody() {
 	hasRoots := func() bool {
-		return len(w.snapshot.Get().View.Children(0)) > 0
+		return len(w.serverView.Get().Children(0)) > 0
 	}
 
 	ui.Show(hasRoots, func() {
-		ui.Tree(
-			w.channelRoots,
-			func(item treeNodeKey) treeNodeKey { return item },
-			w.treeChildren,
-			func(item treeNodeKey, _ ui.TreeRow) {
-				switch item.kind {
-				case treeNodeChannel:
-					w.renderChannelRow(item.channelID)
-				case treeNodeMember:
-					w.renderMemberRow(item.clientID)
-				}
-			},
-		).
-			Select(w.selectedTreeKey).
-			Expanded(w.treeExpanded).
-			RowLabel(func(item treeNodeKey) string {
-				view := w.snapshot.Peek().View
-				switch item.kind {
-				case treeNodeChannel:
-					if ch, ok := view.Channel(item.channelID); ok {
-						return ch.Name
+		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Overflow(s.Clip)).Children(func() {
+			ui.TreeBase(
+				w.channelRoots,
+				func(item treeNodeKey) treeNodeKey { return item },
+				w.treeChildren,
+				func(item treeNodeKey, r ui.TreeRow) {
+					switch item.kind {
+					case treeNodeChannel:
+						w.renderChannelRow(item.channelID, r)
+					case treeNodeMember:
+						w.renderMemberRow(item.clientID, r)
 					}
-				case treeNodeMember:
-					if m, ok := view.Client(item.clientID); ok {
-						return m.Nickname
+				},
+			).
+				Select(w.selectedTreeKey).
+				Expanded(w.treeExpanded).
+				RowLabel(func(item treeNodeKey) string {
+					view := w.snapshot.Peek().View
+					switch item.kind {
+					case treeNodeChannel:
+						if ch, ok := view.Channel(item.channelID); ok {
+							return ch.Name
+						}
+					case treeNodeMember:
+						if m, ok := view.Client(item.clientID); ok {
+							return m.Nickname
+						}
 					}
-				}
-				return ""
-			}).
-			Prefix(func(r ui.TreeRow) {
-				ui.Box().Style(s.Width(6+14*float32(r.Depth())), s.NoShrink(true))
-				arrow := r.Arrow().Style(
-					s.Width(18),
-					s.Height(26),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.NoShrink(true),
-				)
-				if r.HasChildren() {
-					arrow.Children(func() {
-						ui.Icon(iconChevronRight).Style(
-							s.FontSize(11),
-							s.TextColor(s.Palette.TextMuted),
-							s.Rotate(func() float32 {
-								if r.Expanded() {
-									return 90
-								}
-								return 0
-							}),
-						)
-					})
-				}
-			}).
-			OnActivate(func(item treeNodeKey) {
-				if item.kind != treeNodeChannel {
-					return
-				}
-				if ch, ok := w.snapshot.Peek().View.Channel(item.channelID); ok {
-					w.requestJoinChannel(ch)
-				}
-			}).
-			SelectionColor(colorRowSelectFill).
-			Label("频道列表").
-			Style(s.Grow(1), s.Width(s.Fill), s.Padding(8, 6), s.Gap(1))
+					return ""
+				}).
+				OnActivate(func(item treeNodeKey) {
+					if item.kind != treeNodeChannel {
+						return
+					}
+					if ch, ok := w.snapshot.Peek().View.Channel(item.channelID); ok {
+						w.requestJoinChannel(ch)
+					}
+				}).
+				SelectionColor(s.Transparent).
+				Label("频道列表").
+				Style(s.Height(s.Fill), s.Width(s.Fill), s.Padding(8, 12), s.Gap(4))
+		})
 	}, func() {
 		ui.Column().Style(
 			s.Grow(1),
@@ -419,48 +392,43 @@ func (w *Window) renderTreeBody() {
 			s.Padding(24),
 			s.Gap(8),
 		).Children(func() {
-			ui.Show(func() bool {
-				snap := w.snapshot.Get()
-				return snap.Status == ts.StatusConnecting || snap.Reconnecting
-			}, func() {
-				ui.Spinner()
-				ui.Text(func() string {
-					snap := w.snapshot.Get()
-					return statusLabel(snap.Status, snap.Reconnecting)
-				}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			}, func() {
+			ui.Show(func() bool { return w.snapshot.Get().Status == ts.StatusConnected }, func() {
 				ui.Text("暂无频道").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 	})
 }
 
-func (w *Window) renderChannelRow(channelID ts.ChannelID) {
+func treeContentRow(r ui.TreeRow) ui.Element {
+	return ui.Row().Style(
+		s.MarginLeft(float32(r.Depth())*10), s.Grow(1), s.MinWidth(0),
+		s.Align(s.Center),
+		s.BorderWidth(1), s.BorderColor(s.Transparent),
+		s.When(r.Selected, s.BorderColor(s.LightDark(s.Hex("#899bb6"), s.Hex("#7186a5")))),
+	)
+}
+
+func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	isCurrent := func() bool {
 		return w.snapshot.Get().SelfChannelID == channelID
 	}
 	channelName := func() string {
-		if ch, ok := w.snapshot.Get().View.Channel(channelID); ok {
+		if ch, ok := w.serverView.Get().Channel(channelID); ok {
 			return ch.Name
 		}
 		return ""
 	}
-	memberCount := func() int {
-		return len(w.snapshot.Get().View.ClientsIn(channelID))
-	}
+	memberCount := ui.NewMemo(func() int { return len(w.serverView.Get().ClientsIn(channelID)) })
 
-	row := ui.Row().Style(
-		s.Width(s.Fill),
-		s.Height(28),
-		s.Padding(0, 8, 0, 4),
-		s.Radius(6),
-		s.Align(s.Center),
-		s.Gap(7),
+	row := treeContentRow(r).Style(
+		s.Height(32), s.Padding(0, 4, 0, 9), s.Radius(8), s.Gap(9),
+		s.Background(s.LightDark(s.Hex("#e6ebf3"), s.Hex("#1c2538"))),
 		s.When(isCurrent, s.Background(colorActiveChannelFill)),
+		s.Hover(s.Background(s.LightDark(s.Hex("#dce4ef"), s.Hex("#243047")))),
 	)
 
 	row.Children(func() {
-		ui.DynamicOn(func() ts.IconID { ch, _ := w.snapshot.Get().View.Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, "频道", 16) })
+		ui.DynamicOn(func() ts.IconID { ch, _ := w.serverView.Get().Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, "频道", 20) })
 
 		ui.Text(channelName).
 			TooltipTruncated().
@@ -468,29 +436,35 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID) {
 				s.FontSize(13),
 				s.SingleLine(true),
 				s.Grow(1),
-				s.FontWeight(func() s.Weight {
-					if isCurrent() {
-						return s.Semibold
-					}
-					return s.Regular
-				}),
+				s.MinWidth(0),
+				s.FontWeight(s.Semibold),
 			)
 
 		ui.Show(func() bool {
-			ch, ok := w.snapshot.Get().View.Channel(channelID)
+			ch, ok := w.serverView.Get().Channel(channelID)
 			return ok && ch.HasPassword
 		}, func() {
 			ui.Icon(iconLock).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		})
 
-		ui.Show(func() bool { return memberCount() > 0 }, func() {
-			ui.Text(func() string { return fmt.Sprintf("%d", memberCount()) }).Style(
+		ui.Show(func() bool { return memberCount.Get() > 0 }, func() {
+			ui.Text(func() string { return fmt.Sprintf("%d", memberCount.Get()) }).Style(
 				s.FontSize(11),
 				s.FontFeatures("tnum"),
 				s.TextColor(s.Palette.TextMuted),
 				s.NoShrink(true),
 			)
 		})
+		if r.HasChildren() {
+			r.Arrow().Style(s.Width(24), s.Height(30), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Icon(iconChevronRight).Style(s.FontSize(15), s.Rotate(func() float32 {
+					if r.Expanded() {
+						return 90
+					}
+					return 0
+				}))
+			})
+		}
 	})
 
 	row.ContextMenu(func(m *ui.Menu) {
@@ -505,7 +479,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID) {
 	})
 }
 
-func (w *Window) renderMemberRow(clientID ts.ClientID) {
+func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
 	isSelf := func() bool {
 		return w.snapshot.Get().SelfID == clientID
 	}
@@ -513,7 +487,7 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 		return w.snapshot.Get().Speaking[clientID]
 	}
 	member := ui.NewMemoFunc(func() ts.ClientEntry {
-		m, _ := w.snapshot.Get().View.Client(clientID)
+		m, _ := w.serverView.Get().Client(clientID)
 		return m
 	}, nil)
 	isAway := func() bool {
@@ -528,15 +502,18 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 	}
 	nickname := func() string { return member.Get().Nickname }
 
-	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Height(26),
-		s.Padding(0, 8, 0, 4),
-		s.Radius(6),
-		s.Align(s.Center),
-		s.Gap(7),
-	).Children(func() {
-		w.renderAvatar(18, func() avatarSource { return w.memberAvatar(member.Get(), isSelf()) }, s.When(isSpeaking, s.BorderWidth(1.5), s.BorderColor(colorOnlineGreen)))
+	row := treeContentRow(r).Style(
+		s.Height(38), s.Padding(0, 9, 0, 5), s.Radius(19), s.Gap(7),
+		s.Hover(s.Background(colorRowHoverSoft)),
+	)
+	w.memberMenu(row, clientID)
+	row.Children(func() {
+		ui.Box().Style(
+			s.Width(32), s.Height(32), s.Margin(-2), s.Radius(16), s.NoShrink(true),
+			s.Align(s.Center), s.Justify(s.Center), s.When(isSpeaking, s.Background(colorOnlineGreen)),
+		).Children(func() {
+			w.renderAvatar(28, func() avatarSource { return memberAvatar(member.Get()) })
+		})
 
 		ui.Text(nickname).
 			TooltipTruncated().
@@ -580,30 +557,28 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 		ui.Show(func() bool { v := member.Get().IsInputMuted; return v != nil && *v }, func() {
 			ui.Icon(iconMicOff).Tooltip("已闭麦").Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
 		})
-		ui.Show(func() bool { v := member.Get().IsOutputMuted; return v != nil && *v }, func() {
-			ui.Icon(iconHeadphonesOff).Tooltip("已静音").Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
-		})
-		groups := ui.NewMemoFunc(func() []groupIcon { return memberGroups(w.snapshot.Get().View, member.Get()) }, slices.Equal[[]groupIcon])
-		ui.Show(func() bool { return len(groups.Get()) != 0 }, func() {
-			ui.Row().Style(s.Gap(4), s.MaxWidth(s.Percent(40)), s.Overflow(s.Clip), s.Align(s.Center)).Children(func() {
-				ui.Dynamic(func() {
-					for _, g := range groups.Get() {
-						w.renderGroupIcon(g)
-					}
-				})
-			})
-		})
-		ui.DynamicOn(func() string {
-			if b := member.Get().Badges; b != nil {
-				return *b
+		mutedLabel := ui.NewMemo(func() string {
+			m := member.Get()
+			if m.UID != nil && w.memberVolumes.Get()[string(*m.UID)].Muted {
+				return "已在本机静音"
+			}
+			if m.IsOutputMuted != nil && *m.IsOutputMuted {
+				return "已静音"
 			}
 			return ""
-		}, w.renderBadges)
+		})
+		ui.Show(func() bool { return mutedLabel.Get() != "" }, func() {
+			ui.Icon(iconHeadphonesOff).Tooltip(mutedLabel.Get).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+		})
+		icons := ui.NewMemoFunc(func() []memberIcon { return memberIcons(w.serverView.Get(), member.Get()) }, slices.Equal[[]memberIcon])
+		ui.DynamicOn(func() string { return memberBadges(member.Get()) }, func(value string) {
+			w.renderMemberIcons(icons, displayedBadgeIDs(value))
+		})
 	})
 }
 
 func (w *Window) channelRoots() []treeNodeKey {
-	channels := w.snapshot.Get().View.Children(0)
+	channels := w.serverView.Get().Children(0)
 	if len(channels) == 0 {
 		return nil
 	}
@@ -618,7 +593,7 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 	if item.kind != treeNodeChannel {
 		return nil
 	}
-	view := w.snapshot.Get().View
+	view := w.serverView.Get()
 	clients := view.ClientsIn(item.channelID)
 	subChannels := view.Children(item.channelID)
 	if len(clients) == 0 && len(subChannels) == 0 {
@@ -635,15 +610,15 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 	return out
 }
 
-type groupIcon struct {
+type memberIcon struct {
 	id   ts.IconID
 	name string
 }
 
-func memberGroups(view tsclient.ServerView, member ts.ClientEntry) []groupIcon {
-	var icons []groupIcon
+func memberIcons(view tsclient.ServerView, member ts.ClientEntry) []memberIcon {
+	var icons []memberIcon
 	if member.IconID != nil && *member.IconID != 0 {
-		icons = append(icons, groupIcon{*member.IconID, "用户图标"})
+		icons = append(icons, memberIcon{*member.IconID, "用户图标"})
 	}
 	var groups []ts.ServerGroup
 	for _, id := range member.ServerGroups {
@@ -653,11 +628,11 @@ func memberGroups(view tsclient.ServerView, member ts.ClientEntry) []groupIcon {
 	}
 	slices.SortStableFunc(groups, func(a, b ts.ServerGroup) int { return cmp.Compare(a.SortID, b.SortID) })
 	for _, g := range groups {
-		icons = append(icons, groupIcon{g.IconID, "服务器组：" + g.Name})
+		icons = append(icons, memberIcon{g.IconID, "服务器组：" + g.Name})
 	}
 	if id := member.ChannelGroupID; id != nil {
 		if g, ok := view.ChannelGroup(*id); ok && g.IconID != 0 {
-			icons = append(icons, groupIcon{g.IconID, "频道组：" + g.Name})
+			icons = append(icons, memberIcon{g.IconID, "频道组：" + g.Name})
 		}
 	}
 	return icons
@@ -666,7 +641,7 @@ func memberGroups(view tsclient.ServerView, member ts.ClientEntry) []groupIcon {
 // TeamSpeak reserves these IDs for icons bundled with the client.
 var builtInGroups = map[ts.IconID]string{100: "C", 200: "O", 300: "S", 400: "@", 500: "S", 600: "V"}
 
-func (w *Window) renderGroupIcon(group groupIcon) {
+func (w *Window) renderMemberIcon(group memberIcon) {
 	letter, ok := builtInGroups[group.id]
 	if !ok {
 		w.renderIcon(group.id, iconGroup, group.name, 16)
@@ -678,108 +653,60 @@ func (w *Window) renderGroupIcon(group groupIcon) {
 	})
 }
 
-func (w *Window) renderIcon(id ts.IconID, fallback *ui.SVG, label string, size float32) {
-	ui.Dynamic(func() {
-		if id != 0 {
-			src := w.artworkFor(teamspeak.Artwork{Icon: id})
-			if src.Get() != nil {
-				ui.Image(src).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
-				return
-			}
-		}
-		if fallback == iconGroup {
-			ui.Icon(fallback).Tooltip(label).Style(s.FontSize(size), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
-			return
-		}
-		ui.Image(fallback).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
-	})
+func memberBadges(m ts.ClientEntry) string {
+	if m.SignedBadges != nil && *m.SignedBadges != "" {
+		return *m.SignedBadges
+	}
+	if m.Badges != nil {
+		return *m.Badges
+	}
+	return ""
 }
 
-func (w *Window) artworkFor(key teamspeak.Artwork) *ui.Signal[ui.ImageSource] {
-	if sig := w.artwork[key]; sig != nil {
-		return sig
+func displayedBadgeIDs(value string) []string {
+	var ids []string
+	for token := range strings.SplitSeq(strings.ToLower(value), ":") {
+		name, list, ok := strings.Cut(strings.TrimSpace(token), "=")
+		if !ok {
+			list = name
+		} else if name != "badges" {
+			continue
+		}
+		for v := range strings.SplitSeq(list, ",") {
+			if id := strings.TrimSpace(v); id != "" && !slices.Contains(ids, id) {
+				ids = append(ids, id)
+			}
+		}
 	}
-	sig := ui.NewSignal[ui.ImageSource](nil)
-	w.artwork[key] = sig
-	svc, ok := w.service.(interface {
-		DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
-	})
-	if !ok {
-		return sig
+	return ids
+}
+
+func (w *Window) renderMemberIcons(icons *ui.Memo[[]memberIcon], ids []string) {
+	var catalog *ui.Signal[map[string]myteamspeak.Badge]
+	if len(ids) > 0 {
+		catalog = w.badgeCatalog()
 	}
-	ctx, gen := w.mediaCtx, w.lastSessionGen
-	go func() {
-		select {
-		case w.downloadSlots <- struct{}{}:
-			defer func() { <-w.downloadSlots }()
-		case <-ctx.Done():
+	ui.Dynamic(func() {
+		groups := icons.Get()
+		var badges []myteamspeak.Badge
+		for _, id := range ids {
+			if badge, ok := catalog.Get()[id]; ok {
+				badges = append(badges, badge)
+			}
+		}
+		if len(groups)+len(badges) == 0 {
 			return
 		}
-		data, err := svc.DownloadArtwork(ctx, gen, key)
-		if err != nil || len(data) == 0 || ctx.Err() != nil {
-			return
-		}
-		var source ui.ImageSource
-		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
-			if int64(cfg.Width)*int64(cfg.Height) > 16<<20 {
-				return
+		ui.Row().Style(s.Gap(4), s.Height(22), s.Padding(3, 5), s.Radius(6), s.MinWidth(26), s.MaxWidth(s.Percent(55)), s.Overflow(s.Clip), s.Align(s.Center), s.Background(s.LightDark(s.Hex("#dfe5ef"), s.Hex("#202839")))).Children(func() {
+			for _, icon := range groups {
+				w.renderMemberIcon(icon)
 			}
-			bitmap, err := ui.DecodeBitmapScaled(data, 96)
-			if err != nil {
-				return
+			if len(groups) > 0 && len(badges) > 0 {
+				ui.Box().Style(s.Width(1), s.Height(12), s.Background(s.Palette.TextMuted.Alpha(.4)), s.NoShrink(true))
 			}
-			source = bitmap
-		} else if key.Icon != 0 {
-			svg, err := ui.ParseSVG(data)
-			if err != nil {
-				return
-			}
-			source = svg
-		} else {
-			return
-		}
-		w.dispatch(func() {
-			if ctx.Err() == nil {
-				if snap := w.snapshot.Peek(); key.Icon != 0 && snap.View.Server.IconID == key.Icon {
-					w.serverIcons[snap.Address] = source
-				}
-				sig.Set(source)
+			for _, badge := range badges {
+				netimage.Image(badge.URL).Tooltip(badge.Name).Style(s.Width(16), s.Height(16), s.NoShrink(true))
 			}
 		})
-	}()
-	return sig
-}
-
-func (w *Window) renderBadges(value string) {
-	var ids []string
-	for token := range strings.SplitSeq(value, ":") {
-		if list, ok := strings.CutPrefix(token, "badges="); ok && list != "" {
-			ids = append(ids, strings.Split(list, ",")...)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	badges := w.badgeCatalog()
-	ui.Dynamic(func() {
-		catalog := badges.Get()
-		for _, id := range ids {
-			if b, ok := catalog[id]; ok {
-				netimage.Image(b.URL).Tooltip(b.Name).Style(s.Width(16), s.Height(16), s.NoShrink(true))
-			}
-		}
 	})
-}
-
-func (w *Window) badgeCatalog() *ui.Signal[map[string]myteamspeak.Badge] {
-	if w.badges == nil {
-		w.badges = ui.NewSignalFunc(map[string]myteamspeak.Badge(nil), nil)
-		go func() {
-			catalog, err := myteamspeak.Badges(w.ctx)
-			if err == nil {
-				w.dispatch(func() { w.badges.Set(catalog) })
-			}
-		}()
-	}
-	return w.badges
 }

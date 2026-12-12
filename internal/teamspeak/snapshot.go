@@ -32,11 +32,14 @@ type ChatMessage struct {
 	Body       string
 	SentAt     time.Time
 	System     bool
+	Poke       bool
 }
 
 // ServerSnapshot is an immutable view of the active TeamSpeak session for the desktop UI.
 type ServerSnapshot struct {
 	SessionGen      uint64
+	ConnectionID    uint64
+	ServerUID       string
 	BookmarkID      string
 	Address         string
 	Nickname        string

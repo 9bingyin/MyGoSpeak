@@ -1,0 +1,329 @@
+package desktop
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	ts "github.com/honeybbq/teamspeak-go"
+
+	"teamspeak-client/internal/storage"
+	"teamspeak-client/internal/teamspeak"
+)
+
+type memberPrompt struct {
+	target teamspeak.MemberTarget
+	name   string
+	action teamspeak.MemberAction
+}
+
+func (w *Window) watchMemberGains() {
+	session := ui.NewMemo(func() uint64 { return w.snapshot.Get().ConnectionID })
+	members := ui.NewMemoFunc(func() map[ts.ClientID]string {
+		byID := make(map[ts.ClientID]string)
+		for _, member := range w.serverView.Get().Clients() {
+			if member.UID != nil {
+				byID[member.ID] = string(*member.UID)
+			}
+		}
+		return byID
+	}, maps.Equal)
+	ui.Effect(func() {
+		volumes, conn := w.memberVolumes.Get(), session.Get()
+		if w.audioService == nil {
+			return
+		}
+		gains := make(map[ts.ClientID]float64)
+		if len(volumes) > 0 {
+			for id, uid := range members.Get() {
+				if v, ok := volumes[uid]; ok {
+					if v.Muted {
+						gains[id] = 0
+					} else {
+						gains[id] = linearGain(min(v.DB, storage.MaxGainDB))
+					}
+				}
+			}
+		}
+		w.audioService.SetMemberGains(conn, gains)
+	})
+}
+
+func memberItem(m *ui.MenuParts, icon *ui.SVG, label string, click func(), danger, more bool) ui.Element {
+	color := s.Palette.Text
+	if danger {
+		color = s.Palette.Danger
+	}
+	item := m.Item().Label(label).OnClick(click).Style(s.Width(s.Fill), s.Height(32), s.Direction(s.Horizontal), s.Align(s.Center), s.Padding(0, 10), s.Gap(10), s.Radius(6), s.Focused(s.Background(colorElevatedHover)), s.Hover(s.Background(colorElevatedHover)))
+	item.Children(func() {
+		ui.Icon(icon).Style(s.FontSize(16), s.TextColor(color))
+		ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(color), s.Grow(1))
+		if more {
+			ui.Icon(iconChevronRight).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
+		}
+	})
+	return item
+}
+
+func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
+	open := ui.NewSignal(false)
+	menu := ui.ContextMenuBase(row, open)
+	menu.Popup(func(panel ui.Element) {
+		snap := w.snapshot.Peek()
+		member, ok := snap.View.Client(id)
+		if !ok || member.UID == nil || *member.UID == "" {
+			return
+		}
+		target := teamspeak.MemberTarget{Generation: snap.SessionGen, Session: snap.ConnectionID, ID: id, UID: *member.UID}
+		self := id == snap.SelfID
+		page := ui.NewSignal("")
+		panel.Style(s.Padding(5), s.Radius(10), s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.25)}))
+		ui.Watch(func() bool {
+			cur := w.snapshot.Get()
+			entry, ok := w.serverView.Get().Client(id)
+			return cur.SessionGen != target.Generation || cur.ConnectionID != target.Session || !ok || entry.UID == nil || *entry.UID != target.UID
+		}, func(stale, _ bool) {
+			if stale {
+				open.Set(false)
+			}
+		})
+		ui.DynamicOn(page.Get, func(current string) {
+			width := float32(196)
+			if current == "连接信息" {
+				width = 272
+			}
+			ui.Column().Style(s.Width(width), s.Gap(2)).Children(func() {
+				if current != "" {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+						memberItem(menu, iconChevronLeft, "返回", func() { page.Set("") }, false, false).KeepOpen().Style(s.Grow(1), s.Width(s.Auto))
+						if current == "连接信息" {
+							menu.Item().Label("关闭连接信息").OnClick(func() { open.Set(false) }).Style(s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover))).Children(func() { ui.Icon(iconClose).Style(s.FontSize(14)) })
+						}
+					})
+					if current == "更改音量" {
+						w.renderMemberVolume(menu, string(target.UID))
+					} else {
+						w.renderMemberConnection(target)
+					}
+					return
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Padding(4, 10), s.Gap(9), s.Align(s.Center)).Children(func() {
+					w.renderAvatar(22, func() avatarSource { return memberAvatar(member) })
+					ui.Text(member.Nickname).TooltipTruncated().Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0), s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+				})
+				action := func(icon *ui.SVG, kind teamspeak.MemberAction) {
+					memberItem(menu, icon, string(kind), func() { w.memberPrompt.Set(&memberPrompt{target, member.Nickname, kind}) }, kind != teamspeak.Poke, false)
+				}
+				if !self {
+					action(iconPoke, teamspeak.Poke)
+					memberItem(menu, iconVolume, "更改音量", func() { page.Set("更改音量") }, false, true).KeepOpen().Disabled(w.audioService == nil)
+				}
+				memberItem(menu, iconActivity, "连接信息", func() { page.Set("连接信息") }, false, true).KeepOpen()
+				if !self {
+					ui.Divider().Style(s.Margin(4, 8))
+					action(iconKick, teamspeak.KickChannel)
+					action(iconKick, teamspeak.KickServer)
+					action(iconBan, teamspeak.BanServer)
+				}
+			})
+		})
+	})
+}
+
+func (w *Window) renderMemberVolume(menu *ui.MenuParts, uid string) {
+	v := w.memberVolumes.Peek()[uid]
+	db := ui.NewSignal(max(float64(muteDB), min(v.DB, storage.MaxGainDB)))
+	muted := ui.NewSignal(v.Muted || db.Peek() == muteDB)
+	save := func() {
+		volumes := maps.Clone(w.memberVolumes.Peek())
+		if volumes == nil {
+			volumes = make(map[string]storage.MemberVolume)
+		}
+		next := storage.MemberVolume{DB: db.Peek(), Muted: muted.Peek()}
+		if next == (storage.MemberVolume{}) {
+			delete(volumes, uid)
+		} else {
+			volumes[uid] = next
+		}
+		w.memberVolumes.Set(volumes)
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Padding(4, 10, 8, 10), s.Gap(7)).Children(func() {
+		held := ui.NewSignal(false)
+		ui.Row().Style(s.Width(s.Fill), s.Height(21), s.Align(s.Center)).Children(func() {
+			ui.Text("更改音量").Style(s.When(held, s.Opacity(0)), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Spacer()
+			ui.Show(func() bool { return !held.Get() }, func() {
+				ui.Text(func() string { return gainLabel(db.Get()) }).Style(s.FontSize(12), s.FontFeatures("tnum"))
+			})
+		})
+		slider := ui.StepSlider(db, muteDB, storage.MaxGainDB, 1).Label("成员音量").Style(s.Width(s.Fill)).OnPress(held.Set).OnChange(func() { muted.Set(db.Peek() == muteDB); save() })
+		size := slider.Size()
+		ui.Show(held, func() {
+			ui.Text(func() string { return gainLabel(db.Get()) }).Style(s.Position(s.Absolute), s.Top(3), s.Left(func() float32 {
+				width := size.Get().Width
+				pos := 10 + (width-20)*float32((db.Get()-muteDB)/(storage.MaxGainDB-muteDB))
+				return 10 + max(0, min(width-62, pos-31))
+			}), s.Width(62), s.Padding(3, 7), s.FontSize(12), s.FontFeatures("tnum"), s.Background(colorElevatedHover), s.Radius(5))
+		})
+	})
+	ui.DynamicOn(muted.Get, func(on bool) {
+		memberItem(menu, iconHeadphonesOff, ternaryString(on, "取消静音", "静音"), func() {
+			if on && db.Peek() == muteDB {
+				db.Set(0)
+			}
+			muted.Set(!on)
+			save()
+		}, false, false).KeepOpen()
+	})
+	memberItem(menu, iconReset, "重置", func() { db.Set(0); muted.Set(false); save() }, true, false).KeepOpen()
+}
+
+func (w *Window) renderMemberPrompt() {
+	ui.DialogFor(w.memberPrompt, func(p *memberPrompt, panel ui.Element) {
+		title := string(p.action)
+		panel.Label(title).Style(s.Width(356), s.Padding(20), s.Gap(14))
+		ui.Text(title+" · "+p.name).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.SingleLine(true))
+		text := ui.NewSignal("")
+		banTime := ui.NewSignal("1 小时")
+		submit := func() {
+			duration, valid := map[string]time.Duration{"10 分钟": 10 * time.Minute, "1 小时": time.Hour, "1 天": 24 * time.Hour, "7 天": 7 * 24 * time.Hour, "永久": 0}[banTime.Peek()]
+			if !valid {
+				return
+			}
+			message := strings.TrimSpace(text.Peek())
+			w.memberPrompt.Set(nil)
+			ctx := w.mediaCtx
+			go func() {
+				w.notifyError(title+"失败", w.service.ActOnMember(ctx, p.target, p.action, message, duration))
+			}()
+		}
+		input := ui.TextInput(text)
+		input.AutoFocus().Style(s.Width(s.Fill))
+		if p.action == teamspeak.Poke {
+			input.Placeholder("留言（可选）").OnSubmit(submit)
+		} else {
+			input.Placeholder("原因（可选）")
+		}
+		if p.action == teamspeak.BanServer {
+			ui.Select(banTime, []string{"10 分钟", "1 小时", "1 天", "7 天", "永久"}).Label("封禁时长").Style(s.Width(s.Fill))
+		}
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+			ui.Spacer()
+			ui.Button("取消").OnClick(func() { w.memberPrompt.Set(nil) })
+			if p.action == teamspeak.Poke {
+				ui.PrimaryButton("发送").OnClick(submit)
+			} else {
+				ui.Button(title).Style(s.TextColor(s.Palette.Danger)).OnClick(submit)
+			}
+		})
+	})
+}
+
+func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
+	ctx, cancel := context.WithCancel(w.mediaCtx)
+	ui.OnCleanup(cancel)
+	sample := ui.NewSignal[*ts.ClientConnectionInfo](nil)
+	type history struct {
+		bars  [30]float32
+		count int
+	}
+	var series [3]history
+	status := ui.NewSignal("正在读取连接信息…")
+	go func() {
+		for ctx.Err() == nil {
+			info, err := w.service.MemberConnection(ctx, target)
+			w.dispatch(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					status.Set(err.Error())
+					sample.Set(nil)
+					return
+				}
+
+				for i, value := range []float32{info.ServerToClientLoss.Total, info.ClientToServerLoss.Total, float32(info.Ping.Seconds())} {
+					h := &series[i]
+					copy(h.bars[:], h.bars[1:])
+					h.bars[len(h.bars)-1] = value
+					h.count = min(h.count+1, len(h.bars))
+				}
+
+				sample.Set(&info)
+			})
+			if err != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(10)).Children(func() {
+		ui.Show(func() bool { return sample.Get() != nil }, func() {
+			metric := func(index int, label string, value func() string) {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+					metricRow(label, value)
+					graph := ui.Box().Style(s.Width(s.Fill), s.Height(12)).Draw(func(p *ui.Painter, r ui.Rect) {
+						h := series[index]
+						bars := h.bars[:]
+						peak := slices.Max(bars)
+						step := r.W / float32(len(bars))
+						for j := len(bars) - h.count; j < len(bars); j++ {
+							v := bars[j]
+							height := float32(2)
+							if peak > 0 {
+								height += v / peak * (r.H - height)
+							}
+							p.Fill(ui.Rect{X: r.X + float32(j)*step, Y: r.Y + r.H - height, W: step - 2, H: height}, colorOnlineGreen, 1)
+						}
+					})
+					ui.Effect(func() { sample.Get(); graph.Repaint() })
+				})
+			}
+			metric(0, "数据包丢失（输入）", func() string { return fmt.Sprintf("%.1f%%", sample.Get().ServerToClientLoss.Total*100) })
+			metric(1, "数据包丢失（输出）", func() string { return fmt.Sprintf("%.1f%%", sample.Get().ClientToServerLoss.Total*100) })
+			metric(2, "Ping", func() string {
+				v := sample.Get()
+				return fmt.Sprintf("%.1f ± %.1f ms", v.Ping.Seconds()*1000, v.PingDeviation.Seconds()*1000)
+			})
+			ui.Divider()
+			metricRow("闲置时间", func() string { return memberTime(sample.Get().IdleTime) })
+			metricRow("连接时间", func() string { return memberTime(sample.Get().ConnectedTime) })
+			metricRow("已接收", func() string { return memberBytes(sample.Get().Received) })
+			metricRow("已发送", func() string { return memberBytes(sample.Get().Sent) })
+			ui.DynamicOn(func() string {
+				if ip := sample.Get().IP; ip != nil {
+					return *ip
+				}
+				return ""
+			}, func(ip string) {
+				if ip == "" {
+					return
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+					ui.Text("IP 地址").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text(ip).Selectable().TooltipTruncated().Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(12))
+					ui.ButtonBase().Label("复制 IP 地址").OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
+				})
+			})
+		}, func() { ui.Text(status).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) })
+	})
+}
+
+func memberBytes(traffic ts.ConnectionTrafficByClass) string {
+	bytes := traffic.Control.Bytes + traffic.Speech.Bytes + traffic.Keepalive.Bytes
+	return fmt.Sprintf("%.2f MiB", float64(bytes)/(1<<20))
+}
+
+func memberTime(d time.Duration) string {
+	seconds := int64(d / time.Second)
+	return fmt.Sprintf("%02d:%02d:%02d", seconds/3600, seconds/60%60, seconds%60)
+}

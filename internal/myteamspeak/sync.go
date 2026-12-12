@@ -20,6 +20,7 @@ import (
 const (
 	bookmarks    = 0
 	identities   = 1
+	config       = 5
 	folders      = 6
 	emptyVersion = "00000000-0000-0000-0000-000000000000"
 )
@@ -28,9 +29,11 @@ var ErrSessionExpired = errors.New("登录已过期，请重新登录")
 
 // Snapshot retains the base for optimistic edits, including fields this client doesn't expose.
 type Snapshot struct {
-	Profile storage.Profile
-	Items   map[string]message
-	global  string
+	Profile         storage.Profile
+	Items           map[string]message
+	DisplayedBadges string
+	ChatUserID      string
+	global          string
 }
 
 func (a *Account) exchange(ctx context.Context, method, version string, classes ...message) (message, error) {
@@ -54,7 +57,7 @@ func (a *Account) exchange(ctx context.Context, method, version string, classes 
 
 func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 	var request []message
-	for _, class := range []uint64{bookmarks, identities, folders} {
+	for _, class := range []uint64{bookmarks, identities, config, folders} {
 		request = append(request, message{}.number(1, class).text(2, emptyVersion))
 	}
 	reply, err := a.exchange(ctx, "requestServerItems", emptyVersion, request...)
@@ -68,7 +71,7 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 		if !class.valid() {
 			return nil, errors.New("同步列表损坏")
 		}
-		if kind != bookmarks && kind != identities && kind != folders || class.num(4) != 0 {
+		if kind != bookmarks && kind != identities && kind != config && kind != folders || class.num(4) != 0 {
 			continue
 		}
 		for _, entry := range class.all(3) {
@@ -89,6 +92,24 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 			}
 			if id == "" || item.str(2) != id || content == nil || !content.valid() || snap.Items[id] != nil {
 				return nil, errors.New("同步条目无效或重复")
+			}
+			if kind == config {
+				// Keep the public Matrix ID, never the chat password or tokens.
+				if chat := content.get(5); chat.valid() && chat.str(1) != "" && chat.str(2) != "" {
+					name := strings.TrimPrefix(chat.str(2), "@")
+					if !strings.Contains(name, ":") {
+						name += ":" + chat.str(1)
+					}
+					snap.ChatUserID = "@" + name
+				}
+				if content.num(3) != 0 {
+					var ids []string
+					for _, id := range content.all(2) {
+						ids = append(ids, string(id))
+					}
+					snap.DisplayedBadges = strings.Join(ids, ",")
+				}
+				continue
 			}
 			snap.Items[id] = item
 			order = append(order, id)
@@ -192,7 +213,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		return nil, err
 	}
 	// A queued edit must compare against what we submitted, not unrelated remote changes.
-	submitted := &Snapshot{Profile: next, Items: maps.Clone(base.Items)}
+	submitted := &Snapshot{Profile: next, Items: maps.Clone(base.Items), DisplayedBadges: latest.DisplayedBadges, ChatUserID: latest.ChatUserID}
 	changes := make(map[uint64]message)
 	changed := func(kind uint64, id string, fields message) error {
 		old := base.Items[id]

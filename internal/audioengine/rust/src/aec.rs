@@ -1,4 +1,4 @@
-use sonora::config::EchoCanceller;
+use sonora::config::{EchoCanceller, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::dsp::TARGET_SAMPLE_RATE;
@@ -6,25 +6,28 @@ use crate::dsp::TARGET_SAMPLE_RATE;
 /// AEC3 operates on 10ms frames at 48kHz (480 mono samples).
 pub const AEC_FRAME_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 100;
 
-/// Pure-Rust WebRTC AEC3 acoustic echo canceller backed by `sonora`.
-pub struct EchoCanceller3 {
+/// WebRTC echo cancellation and optional noise suppression share one processing pass.
+pub struct WebRtcProcessor {
     apm: AudioProcessing,
     render_scratch: [f32; AEC_FRAME_SAMPLES],
     capture_scratch: [f32; AEC_FRAME_SAMPLES],
 }
 
-impl EchoCanceller3 {
-    pub fn new() -> Self {
+impl WebRtcProcessor {
+    pub fn metrics(&self) -> (Option<f64>, Option<i64>) {
+        let stats = self.apm.statistics();
+        (
+            stats.echo_return_loss_enhancement,
+            stats.delay_ms.map(i64::from),
+        )
+    }
+
+    pub fn new(echo: bool, denoise: bool) -> Self {
         Self {
-            apm: build_apm(),
+            apm: build_apm(echo, denoise),
             render_scratch: [0.0; AEC_FRAME_SAMPLES],
             capture_scratch: [0.0; AEC_FRAME_SAMPLES],
         }
-    }
-
-    /// Rebuilds the adaptive filter state after device switches, stream restarts, or toggle transitions.
-    pub fn reset(&mut self) {
-        self.apm = build_apm();
     }
 
     /// Feeds one 10ms (480-sample) 48kHz mono far-end playback reference frame to AEC3.
@@ -44,10 +47,11 @@ impl EchoCanceller3 {
     }
 }
 
-fn build_apm() -> AudioProcessing {
+fn build_apm(echo: bool, denoise: bool) -> AudioProcessing {
     let stream = StreamConfig::new(TARGET_SAMPLE_RATE, 1);
     let cfg = Config {
-        echo_canceller: Some(EchoCanceller::default()),
+        echo_canceller: echo.then(EchoCanceller::default),
+        noise_suppression: denoise.then(NoiseSuppression::default),
         ..Default::default()
     };
     AudioProcessing::builder()
@@ -89,7 +93,7 @@ mod tests {
 
     #[test]
     fn suppresses_delayed_far_end_echo() {
-        let mut aec = EchoCanceller3::new();
+        let mut aec = WebRtcProcessor::new(true, false);
         // Simulate a 30ms (3 x 10ms) acoustic speaker-to-mic path with 0.45 echo coupling.
         let delay_samples = AEC_FRAME_SAMPLES * 3;
         let mut delay_line: VecDeque<f32> = VecDeque::from(vec![0.0; delay_samples]);
@@ -126,7 +130,7 @@ mod tests {
 
     #[test]
     fn preserves_near_end_speech_when_no_echo_present() {
-        let mut aec = EchoCanceller3::new();
+        let mut aec = WebRtcProcessor::new(true, false);
         let silence = [0.0f32; AEC_FRAME_SAMPLES];
         let mut out_db = -120.0;
 

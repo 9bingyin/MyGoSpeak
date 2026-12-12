@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 
 use opus2::{Channels, packet};
 
@@ -9,7 +10,9 @@ use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, SpeakerLeveler};
 use crate::stats::AtomicStats;
 
 const MAX_PCM_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12;
-const IDLE_PRUNE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
+pub const TRACK_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
+const IDLE_PRUNE_SAMPLES: usize =
+    TARGET_SAMPLE_RATE as usize * TRACK_IDLE_TIMEOUT.as_secs() as usize;
 
 struct SpeakerTrack {
     pcm_queue: VecDeque<[f32; 2]>,
@@ -17,6 +20,7 @@ struct SpeakerTrack {
     decoder: Option<VoiceDecoder>,
     packet_scratch: [u8; MAX_RECV_OPUS_BYTES],
     idle_samples: usize,
+    gain: f32,
 }
 
 impl SpeakerTrack {
@@ -27,6 +31,7 @@ impl SpeakerTrack {
             decoder: None,
             packet_scratch: [0; MAX_RECV_OPUS_BYTES],
             idle_samples: 0,
+            gain: 1.0,
         }
     }
 
@@ -120,7 +125,7 @@ fn apply_level(
 /// `levelers` are stored separately from transient `tracks` so a speaker's learned loudness
 /// and gain persist across speech pauses rather than resetting every 2 seconds.
 pub struct SpeakerMixer {
-    tracks: HashMap<u64, SpeakerTrack>,
+    tracks: HashMap<u64, Box<SpeakerTrack>>,
     levelers: HashMap<u64, SpeakerLeveler>,
     pub target_lufs: f64,
     bus_limiter: BusLimiter,
@@ -153,6 +158,7 @@ impl SpeakerMixer {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
+        gain: f32,
         packet: &[u8],
         stats: &AtomicStats,
     ) {
@@ -168,8 +174,9 @@ impl SpeakerMixer {
         let track = self
             .tracks
             .entry(speaker_key)
-            .or_insert_with(SpeakerTrack::new);
+            .or_insert_with(|| Box::new(SpeakerTrack::new()));
         track.idle_samples = 0;
+        track.gain = gain;
         let outcome = track.jitter.push(seq, packet, arrival_us);
         Self::record_outcome(outcome, stats);
     }
@@ -189,7 +196,7 @@ impl SpeakerMixer {
         let track = self
             .tracks
             .entry(speaker_key)
-            .or_insert_with(SpeakerTrack::new);
+            .or_insert_with(|| Box::new(SpeakerTrack::new()));
         track.idle_samples = 0;
         let samples = &samples[samples.len().saturating_sub(MAX_PCM_QUEUE_SAMPLES)..];
         let overflow =
@@ -203,9 +210,17 @@ impl SpeakerMixer {
         self.levelers.remove(&speaker_key);
     }
 
-    pub fn clear(&mut self) {
+    pub fn has_tracks(&self) -> bool {
+        !self.tracks.is_empty()
+    }
+
+    pub fn clear_tracks(&mut self) {
         self.tracks.clear();
-        self.levelers.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.clear_tracks();
+        self.levelers = HashMap::new();
         self.bus_limiter = BusLimiter::new();
     }
 
@@ -219,14 +234,19 @@ impl SpeakerMixer {
         stats: &AtomicStats,
     ) -> bool {
         out.fill([0.0; 2]);
+        let diagnostics = stats.enabled();
         if self.tracks.is_empty() {
-            stats.set_jitter_buffer_ms(0);
+            if diagnostics {
+                stats.set_playback_metrics(0, None);
+            }
             return false;
         }
 
         let frames = out.len();
         let mut max_jitter_ms = 0u64;
         let mut produced_any = false;
+        let mut gain_sum = 0.0;
+        let mut voices = 0u32;
         let levelers = &mut self.levelers;
 
         self.tracks.retain(|&key, track| {
@@ -237,7 +257,7 @@ impl SpeakerMixer {
                 auto_leveling.then_some(self.target_lufs),
                 stats,
             );
-            if !track.jitter.is_idle() {
+            if diagnostics && !track.jitter.is_idle() {
                 max_jitter_ms = max_jitter_ms.max(track.jitter.target_buffer_ms());
             }
 
@@ -247,13 +267,26 @@ impl SpeakerMixer {
             }
 
             produced_any = true;
+            if diagnostics
+                && auto_leveling
+                && !muted
+                && track
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|d| d.channels == Channels::Mono)
+            {
+                if let Some(leveler) = levelers.get(&key) {
+                    gain_sum += leveler.gain_db;
+                    voices += 1;
+                }
+            }
             let available = track.pcm_queue.len().min(frames);
             if muted {
                 track.pcm_queue.drain(..available);
             } else {
                 for (dst, sample) in out.iter_mut().zip(track.pcm_queue.drain(..available)) {
-                    dst[0] += sample[0];
-                    dst[1] += sample[1];
+                    dst[0] += sample[0] * track.gain;
+                    dst[1] += sample[1] * track.gain;
                 }
             }
 
@@ -265,7 +298,12 @@ impl SpeakerMixer {
             !track.jitter.is_idle() || track.idle_samples < IDLE_PRUNE_SAMPLES
         });
 
-        stats.set_jitter_buffer_ms(max_jitter_ms);
+        if diagnostics {
+            stats.set_playback_metrics(
+                max_jitter_ms,
+                (voices > 0).then(|| gain_sum / f64::from(voices)),
+            );
+        }
 
         if !muted && produced_any {
             if (output_volume - 1.0).abs() > 1e-4 {
@@ -310,6 +348,27 @@ mod tests {
     }
 
     #[test]
+    fn member_gain_follows_auto_leveling() {
+        let render = |gain| {
+            let mut mixer = SpeakerMixer::new();
+            let stats = AtomicStats::new();
+            let mut out = [[0.0; 2]; 960];
+            for _ in 0..50 {
+                mixer.push_pcm(1, &mut [0.025; 960], true);
+                for track in mixer.tracks.values_mut() {
+                    track.gain = gain;
+                }
+                mixer.mix_into(&mut out, false, true, 1.0, &stats);
+            }
+            out[0][0]
+        };
+        let reference = render(1.0);
+        assert!(reference > 0.0);
+        assert_eq!(render(0.5), reference * 0.5);
+        assert_eq!(render(0.0), 0.0);
+    }
+
+    #[test]
     fn muted_drains_and_outputs_silence() {
         let mut mixer = SpeakerMixer::new();
         let stats = AtomicStats::new();
@@ -330,6 +389,7 @@ mod tests {
         let stats = AtomicStats::new();
         let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
 
+        stats.set_enabled(true);
         // Feed quiet speech-like signal for ~2s so leveler learns positive boost.
         for idx in 0..100 {
             let base = idx * FRAME_SAMPLES;
@@ -348,6 +408,7 @@ mod tests {
         }
 
         let gain_before = mixer.levelers[&42].gain_db;
+        assert_eq!(stats.snapshot().mean_gain_db, Some(gain_before));
         assert!(
             gain_before > 8.0,
             "expected learned boost > 8 dB before pause, got {gain_before:.2}"
@@ -363,6 +424,7 @@ mod tests {
         );
 
         let gain_after = mixer.levelers[&42].gain_db;
+        assert_eq!(stats.snapshot().mean_gain_db, None);
         assert!(
             (gain_after - gain_before).abs() < 1e-6,
             "expected leveler gain to persist across pause: before={gain_before:.2}, after={gain_after:.2}"
@@ -381,10 +443,11 @@ mod tests {
         for (packet, fec, plc) in [(&silk[..], 1, 0), (&celt[..], 0, 1)] {
             let mut mixer = SpeakerMixer::new();
             let stats = AtomicStats::new();
+            stats.set_enabled(true);
             let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
-            mixer.push_opus(7, 1, 0, packet, &stats);
+            mixer.push_opus(7, 1, 0, 1.0, packet, &stats);
             assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
-            mixer.push_opus(7, 3, 40_000, packet, &stats);
+            mixer.push_opus(7, 3, 40_000, 1.0, packet, &stats);
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             let snap = stats.snapshot();

@@ -1,5 +1,5 @@
 // Package audioengine provides low-latency cross-platform audio capture,
-// RNNoise denoising with neural VAD, libopus encoding/decoding with
+// microphone denoising with voice activity detection, libopus encoding/decoding with
 // adaptive jitter buffering (FEC + PLC), and per-speaker loudness-balanced
 // mixing via a MyGo Rust native module.
 package audioengine
@@ -28,8 +28,8 @@ type Device struct {
 	IsDefault bool
 }
 
-// Stats reports real-time audio engine diagnostics separating OS stream errors,
-// ring buffer underruns/drops, and network jitter/recovery outcomes.
+// Stats combines engine counters with readings from the current audio frames.
+// A nil reading means the corresponding processor has no active sample.
 type Stats struct {
 	PlaybackStreamErrors uint64
 	CaptureStreamErrors  uint64
@@ -43,6 +43,12 @@ type Stats struct {
 	FramesFEC            uint64
 	FramesPLC            uint64
 	JitterBufferMs       uint64
+	MicLevelDBFS         *float64
+	SpeechProbability    *float64
+	LocalSnrDB           *float64
+	EchoReductionDB      *float64
+	EchoDelayMs          *int
+	MeanGainDB           *float64
 }
 
 // AudioApp describes a running application or process whose audio output can be captured.
@@ -79,27 +85,29 @@ type Engine interface {
 	AppAudioActive() (bool, error)
 	// SetAppAudioVolume sets the outgoing mix gain (0.0..=1.0) for captured application audio.
 	SetAppAudioVolume(volume float64) error
-	// SetInputVolume sets the post-DSP microphone gain (0.0..=2.0, default 1.0).
+	// SetInputVolume sets the post-DSP microphone gain (linear, unity 1.0).
 	SetInputVolume(volume float64) error
-	// SetOutputVolume sets the playback master gain (0.0..=2.0, default 1.0).
+	// SetOutputVolume sets the playback master gain (linear, unity 1.0).
 	SetOutputVolume(volume float64) error
 	// SetOutputMuted mutes or unmutes playback output inside the audio mixer.
 	SetOutputMuted(muted bool) error
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.
 	SetInputMuted(muted bool) error
-	// SetNoiseSuppression toggles RNNoise microphone denoising and neural VAD.
-	SetNoiseSuppression(enabled bool) error
+	// SetNoiseSuppression selects RNNoise, DeepFilterNet 3, WebRTC, or off.
+	SetNoiseSuppression(mode string) error
+	// SetMicLeveling adjusts outgoing microphone speech before manual gain.
+	SetMicLeveling(enabled bool) error
 	// SetEchoCancellation toggles WebRTC AEC3 acoustic echo cancellation on the capture path.
 	SetEchoCancellation(enabled bool) error
 	// SetAutoLeveling toggles per-speaker loudness normalization.
 	SetAutoLeveling(enabled bool) error
-	// SetTargetLUFS sets the desired active-speech loudness of remote speakers.
+	// SetTargetLUFS sets the desired active-speech loudness for enabled levelers.
 	SetTargetLUFS(target float64) error
 	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerKey's adaptive
 	// jitter buffer for sequence reordering, FEC/PLC, speech leveling, and mixing.
 	// arrivalUs is a relative monotonic arrival timestamp in microseconds.
 	// An empty opusPacket signals end-of-speech for speakerKey.
-	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, opusPacket []byte) error
+	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain float64, opusPacket []byte) error
 	// WriteSpeakerPCM queues 48kHz mono float32 LE samples from a shared buffer into the mixer.
 	WriteSpeakerPCM(speakerKey uint64, buf *native.Buffer, byteLen int) error
 	// RemoveSpeaker drops jitter buffer, decoder, and buffered audio for speakerKey.
@@ -110,6 +118,10 @@ type Engine interface {
 	PollCaptureOpus(buf *native.Buffer) (int, error)
 	// PollCapturePCM returns a 20ms mono float32 LE frame or a negative count if none is ready.
 	PollCapturePCM(buf *native.Buffer) (int, error)
+	// SetMicMonitor routes the processed microphone to local playback instead of the encoder.
+	SetMicMonitor(enabled bool) error
+	// SetDiagnostics enables the live audio metrics while the Debug panel is visible.
+	SetDiagnostics(enabled bool) error
 	// Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 	Stats() (Stats, error)
 }

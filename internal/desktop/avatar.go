@@ -1,6 +1,12 @@
 package desktop
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
+	"time"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
@@ -16,7 +22,7 @@ type avatarSource struct {
 	url    string
 }
 
-func (w *Window) memberAvatar(member ts.ClientEntry, self bool) avatarSource {
+func memberAvatar(member ts.ClientEntry) avatarSource {
 	var src avatarSource
 	if member.UID != nil && member.Avatar != nil && *member.Avatar != "" {
 		src.server = teamspeak.Artwork{UID: *member.UID, Avatar: *member.Avatar}
@@ -24,19 +30,18 @@ func (w *Window) memberAvatar(member ts.ClientEntry, self bool) avatarSource {
 	if member.MyTeamSpeakAvatar != nil {
 		src.url = myteamspeak.AvatarURL(*member.MyTeamSpeakAvatar)
 	}
-	if self && src.url == "" {
-		if account := w.account.user.Get(); account != nil {
-			src.url = account.Avatar
-		}
-	}
 	return src
 }
 
 func (w *Window) selfAvatar() avatarSource {
-	if m := w.snapshot.Get().View.Self; m != nil {
-		return w.memberAvatar(*m, true)
+	var src avatarSource
+	if m := w.serverView.Get().Self; m != nil {
+		src = memberAvatar(*m)
 	}
-	return w.memberAvatar(ts.ClientEntry{}, true)
+	if account := w.account.user.Get(); account != nil && src.url == "" {
+		src.url = account.Avatar
+	}
+	return src
 }
 
 func (w *Window) renderAvatar(size float32, source func() avatarSource, attrs ...s.Attr) {
@@ -46,29 +51,32 @@ func (w *Window) renderAvatar(size float32, source func() avatarSource, attrs ..
 		s.Background(s.LightDark(s.Hex("#e0e7ef"), s.Hex("#202b33"))),
 	).Style(attrs...).Children(func() {
 		ui.DynamicOn(source, func(src avatarSource) {
-			var local, remote ui.Reader[ui.ImageSource]
+			var local *ui.Signal[artworkResult]
 			if src.server.UID != "" {
 				local = w.artworkFor(src.server)
 			}
-			if src.url != "" {
-				remote = netimage.Load(src.url, netimage.Options{MaxSide: 144})
-			}
 			ui.Dynamic(func() {
-				var picture ui.ImageSource
-				if local != nil {
-					picture = local.Get()
-				}
-				if picture == nil && remote != nil {
-					picture = remote.Get()
-				}
-				if picture == nil {
-					ui.Icon(iconDefaultAvatar).Style(s.FontSize(size), s.TextColor(s.LightDark(s.Hex("#7f93a9"), s.Hex("#95a5ac"))))
+				if local != nil && !local.Get().failed {
+					renderAvatarImage(local.Get().image, size)
 					return
 				}
-				ui.Image(func() ui.ImageSource { return picture }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+				if src.url == "" {
+					renderAvatarImage(nil, size)
+					return
+				}
+				remote := netimage.Load(src.url, netimage.Options{MaxSide: 144})
+				ui.Dynamic(func() { renderAvatarImage(remote.Get(), size) })
 			})
 		})
 	})
+}
+
+func renderAvatarImage(picture ui.ImageSource, size float32) {
+	if picture == nil {
+		ui.Icon(iconDefaultAvatar).Style(s.FontSize(size), s.TextColor(s.LightDark(s.Hex("#7f93a9"), s.Hex("#95a5ac"))))
+		return
+	}
+	ui.Image(func() ui.ImageSource { return picture }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
 func (w *Window) renderBookmarkIcon(bm storage.Bookmark, size float32) {
@@ -77,4 +85,118 @@ func (w *Window) renderBookmarkIcon(bm storage.Bookmark, size float32) {
 		return
 	}
 	ui.Image(iconDefaultServer).Style(s.Width(size), s.Height(size), s.NoShrink(true))
+}
+
+func (w *Window) renderIcon(id ts.IconID, fallback *ui.SVG, label string, size float32) {
+	var src *ui.Signal[artworkResult]
+	if id != 0 {
+		src = w.artworkFor(teamspeak.Artwork{Icon: id})
+	}
+	ui.Dynamic(func() {
+		if src != nil {
+			if src.Get().image != nil {
+				ui.Image(func() ui.ImageSource { return src.Get().image }).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
+				return
+			}
+		}
+		if fallback == iconGroup {
+			ui.Icon(fallback).Tooltip(label).Style(s.FontSize(size), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
+			return
+		}
+		ui.Image(fallback).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
+	})
+}
+
+type artworkResult struct {
+	image  ui.ImageSource
+	failed bool
+}
+
+type artworkLoad struct {
+	result *ui.Signal[artworkResult]
+	users  int
+	cancel context.CancelFunc
+}
+
+func (w *Window) artworkFor(key teamspeak.Artwork) *ui.Signal[artworkResult] {
+	load := w.artwork[key]
+	if load == nil {
+		ctx, cancel := context.WithCancel(w.mediaCtx)
+		load = &artworkLoad{result: ui.NewSignal(artworkResult{}), cancel: cancel}
+		w.artwork[key] = load
+		w.loadArtwork(ctx, key, load.result)
+	}
+	load.users++
+	ui.OnCleanup(func() {
+		load.users--
+		if load.users == 0 {
+			load.cancel()
+			if w.artwork[key] == load {
+				delete(w.artwork, key)
+			}
+		}
+	})
+	return load.result
+}
+
+func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, sig *ui.Signal[artworkResult]) {
+	gen := w.snapshot.Peek().SessionGen
+	go func() {
+		select {
+		case w.downloadSlots <- struct{}{}:
+			defer func() { <-w.downloadSlots }()
+		case <-ctx.Done():
+			return
+		}
+		data, err := w.service.DownloadArtwork(ctx, gen, key)
+		if _, transient := errors.AsType[net.Error](err); transient || errors.Is(err, ts.ErrNotConnected) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+				data, err = w.service.DownloadArtwork(ctx, gen, key)
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var source ui.ImageSource
+		if err == nil && len(data) > 0 {
+			if bitmap, _, err := decodeThumbnail(data, 96); err == nil {
+				source = bitmap
+			} else if key.Icon != 0 && bytes.Contains(data, []byte("<svg")) {
+				if svg, err := ui.ParseSVG(data); err == nil {
+					source = svg
+				}
+			}
+		}
+		w.dispatch(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			if snap := w.snapshot.Peek(); source != nil && key.Icon != 0 && snap.View.Server.IconID == key.Icon {
+				w.serverIcons[snap.Address] = source
+			}
+			sig.Set(artworkResult{image: source, failed: source == nil})
+		})
+	}()
+}
+
+func (w *Window) badgeCatalog() *ui.Signal[map[string]myteamspeak.Badge] {
+	if w.badges == nil {
+		w.badges = ui.NewSignalFunc(map[string]myteamspeak.Badge(nil), nil)
+	}
+	if w.badges.Peek() == nil && !w.loadingBadges {
+		w.loadingBadges = true
+		go func() {
+			catalog, err := myteamspeak.Badges(w.ctx)
+			w.dispatch(func() {
+				w.loadingBadges = false
+				if err == nil {
+					w.badges.Set(catalog)
+				}
+			})
+		}()
+	}
+	return w.badges
 }

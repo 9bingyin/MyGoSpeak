@@ -13,6 +13,7 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+	"github.com/honeybbq/teamspeak-go/identity"
 )
 
 var (
@@ -47,6 +48,7 @@ type Session struct {
 	hasLastParams        bool
 	lastParams           ConnectParams
 	bookmarkID           string
+	serverUID            string
 	address              string
 	nickname             string
 	connecting           bool
@@ -61,6 +63,7 @@ type Session struct {
 	speaking             map[ts.ClientID]bool
 	lastError            string
 	connectLogs          []string
+	connectLogLevel      slog.LevelVar
 	nextMessageID        uint64
 	messages             []ChatMessage
 	nextListenerID       uint64
@@ -122,9 +125,19 @@ func (s *Session) Snapshot() ServerSnapshot {
 	return snap
 }
 
+func (s *Session) RoundTrip() (tsclient.RoundTripEstimate, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.client == nil {
+		return tsclient.RoundTripEstimate{}, false
+	}
+	return s.client.RoundTrip()
+}
+
 func (s *Session) snapshotLocked() ServerSnapshot {
 	snap := ServerSnapshot{
 		SessionGen:      s.generation,
+		ServerUID:       s.serverUID,
 		BookmarkID:      s.bookmarkID,
 		Address:         s.address,
 		Nickname:        s.nickname,
@@ -147,6 +160,7 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		if s.connecting && snap.Status == ts.StatusDisconnected {
 			snap.Status = ts.StatusConnecting
 		}
+		snap.ConnectionID = s.client.Session()
 		snap.View = s.client.View()
 		snap.SelfID = s.client.ClientID()
 		snap.SelfChannelID = s.client.ChannelID()
@@ -219,6 +233,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.bookmarkID = params.BookmarkID
 	s.address = address
 	s.nickname = nickname
+	s.connectLogLevel.Set(slog.LevelDebug)
 	s.connecting = true
 	s.reconnecting = false
 	if switchingServer {
@@ -245,6 +260,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	logger := s.newConnectLogger(gen)
 	opts := []tsclient.Option{
 		tsclient.WithLogger(logger),
+		tsclient.WithTrace(s.serverTrace(gen)),
 		tsclient.WithReconnect(tsclient.ReconnectOptions{}),
 	}
 	if params.ServerPassword != "" {
@@ -286,7 +302,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	}
 	stillActive := s.generation == gen && s.client == cli
 	if stillActive {
-		s.connecting = false
+		s.finishConnectingLocked()
 	}
 	if err != nil {
 		if stillActive {
@@ -355,9 +371,10 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	}
 	s.detaching = stateChanged
 	s.client = nil
+	s.serverUID = ""
 	s.sessionCancel = nil
 	s.connectCancel = nil
-	s.connecting = false
+	s.finishConnectingLocked()
 	s.reconnecting = false
 	s.bookmarkID = ""
 	s.address = ""
@@ -575,6 +592,27 @@ func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, e
 	return cli, nil
 }
 
+func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
+	var publicKey string
+	return &tsclient.Trace{
+		HandshakeDone: func(info tsclient.HandshakeDoneInfo) {
+			publicKey = info.ServerPublicKey
+		},
+		SessionStart: func(info tsclient.SessionStartInfo) {
+			// Some servers omit virtualserver_unique_identifier from initserver.
+			uid := info.Capabilities.ServerUID
+			if uid == "" && publicKey != "" {
+				uid = string(identity.UID(publicKey, info.Capabilities.UIDAlgorithm))
+			}
+			s.mu.Lock()
+			if s.generation == gen {
+				s.serverUID = uid
+			}
+			s.mu.Unlock()
+		},
+	}
+}
+
 func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx context.Context) {
 	cli.OnConnected(func(tsclient.ConnectedEvent) {
 		s.mu.Lock()
@@ -582,7 +620,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			s.mu.Unlock()
 			return
 		}
-		s.connecting = false
+		s.finishConnectingLocked()
 		s.reconnecting = false
 		s.lastError = ""
 		s.appendSystemLocked(ts.TextMessageTargetServer, "已连接到服务器")
@@ -630,6 +668,22 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 		s.notify()
 	})
 
+	cli.OnPoked(func(ev tsclient.PokeEvent) {
+		s.mu.Lock()
+		if s.generation != gen || s.client != cli {
+			s.mu.Unlock()
+			return
+		}
+		body := ev.InvokerName + " 戳了你一下"
+		if ev.Message != "" {
+			body += "：" + ev.Message
+		}
+		s.appendSystemLocked(ts.TextMessageTargetServer, body)
+		s.messages[len(s.messages)-1].Poke = true
+		s.mu.Unlock()
+		s.notify()
+	})
+
 	cli.OnTextMessage(func(ev tsclient.TextMessageEvent) {
 		s.mu.Lock()
 		if s.generation != gen || s.client != cli {
@@ -656,9 +710,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			}
 		}
 
-		s.nextMessageID++
-		s.messages = append(s.messages, ChatMessage{
-			ID:         s.nextMessageID,
+		s.appendMessageLocked(ChatMessage{
 			Target:     ev.TargetMode,
 			ChannelID:  channelID,
 			PeerID:     peerID,
@@ -667,7 +719,6 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			SenderUID:  ev.InvokerUID,
 			SenderName: ev.InvokerName,
 			Body:       ev.Message,
-			SentAt:     time.Now(),
 		})
 		s.mu.Unlock()
 		s.notify()
@@ -681,6 +732,10 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 		return
 	}
 	s.reconnecting = ev.WillReconnect
+	if ev.WillReconnect {
+		s.connectLogs = nil
+		s.connectLogLevel.Set(slog.LevelDebug)
+	}
 	s.resetClientSyncLocked()
 	if !ev.WillReconnect {
 		s.speaking = nil
@@ -738,13 +793,28 @@ func (s *Session) recordBackgroundError(version clientSyncVersion, err error) {
 	s.notify()
 }
 
-func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
+func (s *Session) appendMessageLocked(msg ChatMessage) {
 	s.nextMessageID++
-	s.messages = append(s.messages, ChatMessage{
-		ID:     s.nextMessageID,
+	msg.ID = s.nextMessageID
+	msg.SentAt = time.Now()
+	s.messages = appendHistory(s.messages, msg, 1000)
+}
+
+// Snapshots share the backing array. Drop old entries in batches without overwriting published data.
+func appendHistory[T any](history []T, value T, limit int) []T {
+	if len(history) >= limit {
+		keep := limit * 3 / 4
+		trimmed := make([]T, keep, limit)
+		copy(trimmed, history[len(history)-keep:])
+		history = trimmed
+	}
+	return append(history, value)
+}
+
+func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
+	s.appendMessageLocked(ChatMessage{
 		Target: target,
 		Body:   body,
-		SentAt: time.Now(),
 		System: true,
 	})
 }
@@ -752,7 +822,7 @@ func (s *Session) appendSystemLocked(target ts.TextMessageTarget, body string) {
 func (s *Session) failConnectSetup(gen uint64, err error) {
 	s.mu.Lock()
 	if s.generation == gen {
-		s.connecting = false
+		s.finishConnectingLocked()
 		s.reconnecting = false
 		if errors.Is(err, context.Canceled) {
 			s.bookmarkID = ""
@@ -780,13 +850,18 @@ func (w logLineWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func (s *Session) finishConnectingLocked() {
+	s.connecting = false
+	s.connectLogLevel.Set(slog.LevelError + 1)
+}
+
 func (s *Session) newConnectLogger(gen uint64) *slog.Logger {
 	handler := slog.NewTextHandler(logLineWriter{
 		emit: func(line string) {
 			s.appendConnectLog(gen, line)
 		},
 	}, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
+		Level: &s.connectLogLevel,
 		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
 				return slog.String(slog.TimeKey, a.Value.Time().Format("15:04:05.000"))
@@ -803,7 +878,7 @@ func (s *Session) appendConnectLog(gen uint64, line string) {
 		s.mu.Unlock()
 		return
 	}
-	s.connectLogs = append(s.connectLogs, line)
+	s.connectLogs = appendHistory(s.connectLogs, line, 500)
 	s.mu.Unlock()
 	s.notify()
 }

@@ -2,9 +2,12 @@ package myteamspeak
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
+	"os"
 	"testing"
+	"testing/synctest"
 
 	"teamspeak-client/internal/storage"
 )
@@ -86,5 +89,122 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 	next.Bookmarks[0].Name = "Conflicting edit"
 	if _, err := a.Save(ctx, base, next); err == nil || uploads != 1 {
 		t.Fatal("overwrote a newer remote edit")
+	}
+}
+
+func TestPullDisplayedBadgesAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, err := (&Account{session: "test"}).unlock(bytes.Repeat([]byte{42}, 32))
+		if err != nil {
+			t.Fatal(err)
+		}
+		original := client.Transport
+		t.Cleanup(func() { client.Transport = original })
+		attempts := 0
+		client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 || req.URL.Path != "/synchronization" {
+				return nil, os.ErrDeadlineExceeded
+			}
+			data, err := io.ReadAll(req.Body)
+			if err != nil || !bytes.Contains(data, message{}.number(1, 5).text(2, emptyVersion)) {
+				t.Fatal("missing CONFIG request")
+			}
+			chat := message{}.text(1, "chat-2.tmspk.net").text(2, "alice").text(3, "private")
+			prefs := message{}.text(2, "dragon").number(3, 1).text(4, "private").add(5, chat)
+			item := message{}.text(2, "config").add(21, prefs)
+			entry := message{}.text(1, "config").add(3, a.seal(item))
+			reply := message{}.number(1, 301).add(2, message{}.number(1, 5).add(3, entry))
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+		})
+		snap, err := a.Pull(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snap.DisplayedBadges != "dragon" || snap.ChatUserID != "@alice:chat-2.tmspk.net" || len(snap.Items) != 0 {
+			t.Fatal("unexpected badge selection or stored CONFIG")
+		}
+		if err := a.RedeemBadge(t.Context(), "test"); !errors.Is(err, ErrUnavailable) || attempts != 3 {
+			t.Fatalf("redeem: %v, total requests: %d", err, attempts)
+		}
+	})
+}
+
+func TestVoiceProfileOnlyPublishesWornBadges(t *testing.T) {
+	signature := bytes.Repeat([]byte{42}, 64)
+	avatar := message{}.add(1, message{}.text(1, "avatar")).number(2, 1).add(3, signature)
+	account := Account{owner: "test", session: "secret", itemKey: make([]byte, 32), certificate: message("cert"), signedAvatar: avatar}
+	user, err := Resume(account.SessionData())
+	if err != nil {
+		t.Fatal(err)
+	}
+	badge := func(id string) message { return message{}.add(1, message{}.text(1, id)).add(2, signature).number(3, 1) }
+	owned := message{}.add(1, badge("first")).add(1, badge("hidden")).add(1, badge("last"))
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		data, err := io.ReadAll(req.Body)
+		const method = "getSignedBadges"
+		if err != nil || !bytes.HasPrefix(data, append([]byte{byte(len(method))}, method...)) {
+			t.Fatalf("unexpected badge request: %v", err)
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(message{}.add(1, owned)))}, nil
+	})
+	profile, err := user.VoiceProfile(t.Context(), "last,first")
+	want := message{}.add(1, badge("last")).add(1, badge("first"))
+	if err != nil || string(profile.Certificate) != "cert" || !bytes.Equal(profile.Avatar, avatar) || !bytes.Equal(profile.Badges, want) {
+		t.Fatalf("wrong voice profile: %v", err)
+	}
+	if _, err := user.VoiceProfile(t.Context(), "missing"); err == nil {
+		t.Fatal("accepted an unsigned badge")
+	}
+}
+
+func TestChatFileTransfer(t *testing.T) {
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	const user = "@alice===:chat-2.tmspk.net"
+	const serverUID = "q80="
+	var uploaded []byte
+	client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		var data []byte
+		if req.Method != http.MethodPost && req.Header.Get("Content-Type") != "text/plain" {
+			t.Fatal("incorrect signed content type")
+		}
+		switch req.Method {
+		case http.MethodPost:
+			raw, err := io.ReadAll(req.Body)
+			if err != nil {
+				return nil, err
+			}
+			end := int(raw[0]) + 1
+			fields := message(raw[end:])
+			if fields.str(1) != "session" || fields.str(2) != "alice===" || fields.str(3) != "ABCD" {
+				t.Fatal("wrong session, sender or server UID")
+			}
+			method := string(raw[1:end])
+			if method == "requestDownloadFile" && fields.str(4) != "file" {
+				t.Fatal("missing file id")
+			}
+			data = message{}.number(1, 1).text(5, "file").text(6, "https://storage.googleapis.com/test?signature=private")
+		case http.MethodPut:
+			uploaded, _ = io.ReadAll(req.Body)
+		case http.MethodGet:
+			data = uploaded
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	a := &Account{session: "session"}
+	file, err := a.UploadImage(t.Context(), serverUID, user, "a.png", []byte("test"))
+	if err != nil || !file.V2 || file.User != user || file.Type != "ts.file.myts" || file.Body != "a.png" || file.Size != 4 {
+		t.Fatalf("upload: %+v %v", file, err)
+	}
+	data, err := a.DownloadImage(t.Context(), serverUID, file)
+	if err != nil || string(data) != "test" {
+		t.Fatalf("download: %q %v", data, err)
+	}
+	file.Size--
+	if _, err := a.DownloadImage(t.Context(), serverUID, file); err == nil {
+		t.Fatal("accepted oversized image")
 	}
 }

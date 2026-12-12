@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -103,6 +105,8 @@ func (m message) patch(fields message) message {
 	return append(result, fields...)
 }
 
+var ErrUnavailable = errors.New("暂时无法连接 myTeamSpeak，请稍后重试")
+
 var client = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func call(ctx context.Context, service, method string, request message) (message, error) {
@@ -113,15 +117,56 @@ func call(ctx context.Context, service, method string, request message) (message
 	}
 	req.Header.Set("Content-Type", "application/ts3cloud")
 	req.Header.Set("Accept", "*/*")
+	return requestMessage(req, method == "requestServerItems" || method == "getBadges" || method == "getSignedBadges")
+}
+
+func requestMessage(req *http.Request, retry bool) (message, error) {
+	data, err := fetchMessage(req)
+	if !retry || !errors.Is(err, ErrUnavailable) {
+		return data, err
+	}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(time.Second):
+	}
+	next := req.Clone(req.Context())
+	if req.GetBody != nil {
+		next.Body, err = req.GetBody()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return fetchMessage(next)
+}
+
+func fetchMessage(req *http.Request) (message, error) {
 	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	if err == nil {
+		defer resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusOK:
+			var data message
+			data, err = readMessage(resp.Body)
+			if err == nil {
+				return data, nil
+			}
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, ErrUnavailable
+		default:
+			return nil, fmt.Errorf("myTeamSpeak HTTP %d", resp.StatusCode)
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("myTeamSpeak HTTP %d", resp.StatusCode)
+	if req.Context().Err() != nil {
+		return nil, req.Context().Err()
 	}
-	return readMessage(resp.Body)
+	if u, ok := errors.AsType[*url.Error](err); ok {
+		err = u.Err
+	}
+	if _, ok := errors.AsType[net.Error](err); ok || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, ErrUnavailable
+	}
+	return nil, err
 }
 
 func readMessage(r io.Reader) (message, error) {

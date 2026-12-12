@@ -11,6 +11,7 @@ crate-type = ["cdylib"]
 [dependencies]
 capture-system-or-process-audio = "1.4"
 cpal = "0.18"
+dfn3_rs = "0.1.2"
 nnnoiseless = { version = "0.5", default-features = false }
 opus2 = { version = "0.4", default-features = false, features = ["backend-libopus"] }
 ringbuf = "0.4"

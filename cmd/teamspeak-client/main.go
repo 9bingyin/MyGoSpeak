@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"log"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -18,11 +20,14 @@ import (
 
 func main() {
 	mygo.App.WhenReady(func() {
-		dataDir, err := mygo.App.Path(mygo.PathUserData)
+		configDir, err := mygo.App.Path(mygo.PathAppData)
 		if err != nil {
 			log.Fatalf("resolve user data path: %v", err)
 		}
 
+		// Keep the existing profile and separate Dev directory across the rename.
+		dataDir := filepath.Join(configDir, strings.Replace(mygo.App.Name(), desktop.AppName, "TeamSpeak Client", 1))
+		mygo.App.SetPath(mygo.PathUserData, dataDir)
 		profiles := storage.NewProfileStore(dataDir, mygo.Secrets)
 		audioStore := storage.NewAudioSettingsStore(dataDir)
 
@@ -54,7 +59,7 @@ func main() {
 		}
 
 		opts := mygo.WindowOptions{
-			Title:     "TeamSpeak",
+			Title:     desktop.AppName,
 			StateKey:  "main",
 			Width:     1200,
 			Height:    780,

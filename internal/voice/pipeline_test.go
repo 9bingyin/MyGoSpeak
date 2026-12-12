@@ -31,7 +31,7 @@ type fakeAudioEngine struct {
 	opusWriteCh      chan recordedOpusWrite
 	resetCount       int
 	resetCh          chan struct{}
-	noiseSuppression bool
+	noiseSuppression string
 	echoCancellation bool
 	autoLeveling     bool
 	targetLUFS       float64
@@ -97,12 +97,13 @@ func (f *fakeAudioEngine) SetInputMuted(muted bool) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) SetNoiseSuppression(enabled bool) error {
+func (f *fakeAudioEngine) SetNoiseSuppression(mode string) error {
 	f.mu.Lock()
-	f.noiseSuppression = enabled
+	f.noiseSuppression = mode
 	f.mu.Unlock()
 	return nil
 }
+func (f *fakeAudioEngine) SetMicLeveling(bool) error { return nil }
 func (f *fakeAudioEngine) SetEchoCancellation(enabled bool) error {
 	f.mu.Lock()
 	f.echoCancellation = enabled
@@ -121,7 +122,7 @@ func (f *fakeAudioEngine) SetTargetLUFS(target float64) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, data []byte) error {
+func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain float64, data []byte) error {
 	rec := recordedOpusWrite{
 		speakerKey: speakerKey,
 		seq:        seq,
@@ -149,6 +150,8 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 	}
 	return nil
 }
+func (f *fakeAudioEngine) SetMicMonitor(bool) error          { return nil }
+func (f *fakeAudioEngine) SetDiagnostics(bool) error         { return nil }
 func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
 func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
 	f.mu.Lock()
@@ -438,7 +441,7 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	want := storage.AudioSettings{
 		InputDeviceID:    "usb-mic",
 		OutputDeviceID:   "headset",
-		NoiseSuppression: false,
+		NoiseSuppression: storage.NoiseOff,
 		AutoLeveling:     true,
 	}
 	if err := p.ApplySettings(want); err == nil {
@@ -450,8 +453,8 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 
 	// Retry after error clears must actually attempt StartCapture("usb-mic").
 	eng.mu.Lock()
-	if eng.inputDeviceID != "" || eng.inputVolume != 1 || !eng.noiseSuppression {
-		t.Errorf("failed update left input %q, volume %v, denoise %t", eng.inputDeviceID, eng.inputVolume, eng.noiseSuppression)
+	if eng.inputDeviceID != "" || eng.inputVolume != 1 || eng.noiseSuppression != storage.NoiseRNNoise {
+		t.Errorf("failed update left input %q, volume %v, denoise %s", eng.inputDeviceID, eng.inputVolume, eng.noiseSuppression)
 	}
 	eng.startPlaybackErr = nil
 	eng.mu.Unlock()

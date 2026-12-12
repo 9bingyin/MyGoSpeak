@@ -1,17 +1,20 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
 use opus2::{Channels, SoftClip};
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
-use crate::aec::{AEC_FRAME_SAMPLES, EchoCanceller3};
+use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
 use crate::codec::VoiceEncoder;
-use crate::denoise::NoiseSuppressor;
-use crate::device::SharedState;
+use crate::denoise::{Denoiser, NoiseMode, VoiceEstimate};
+use crate::device::{MixerEvent, SharedState};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
+use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, SpeakerLeveler};
+use crate::mygo::Stats;
 
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
 const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
@@ -66,16 +69,19 @@ impl AppAudio {
     }
 }
 
-/// Owns the non-real-time microphone consumer, WebRTC AEC3, RNNoise denoiser, VAD gate,
+/// Owns the non-real-time microphone consumer, WebRTC AEC3, denoiser, VAD gate,
 /// shared application audio bypass mixer, and libopus encoder.
 pub struct CapturePipeline {
     consumer: Option<HeapCons<f32>>,
     render_ref: Option<HeapCons<f32>>,
     app_audio: Option<AppAudio>,
-    aec: EchoCanceller3,
-    last_aec_on: bool,
-    denoiser: NoiseSuppressor,
-    last_denoise_on: bool,
+    webrtc: Option<WebRtcProcessor>,
+    echo_enabled: bool,
+    denoiser: Denoiser,
+    noise: NoiseMode,
+    mic_leveler: Option<Box<SpeakerLeveler>>,
+    pub target_lufs: f64,
+    monitor: Option<SyncSender<MixerEvent>>,
     mic_limiter: BusLimiter,
     encoder: VoiceEncoder,
     frame_scratch: [f32; FRAME_SAMPLES],
@@ -83,6 +89,8 @@ pub struct CapturePipeline {
     speaking: bool,
     hangover: usize,
     last_mic_at: Option<Instant>,
+    mic_level_dbfs: Option<f64>,
+    estimate: VoiceEstimate,
     last_tx_at: Option<Instant>,
 }
 
@@ -92,10 +100,13 @@ impl CapturePipeline {
             consumer: None,
             render_ref: None,
             app_audio: None,
-            aec: EchoCanceller3::new(),
-            last_aec_on: true,
-            denoiser: NoiseSuppressor::new(),
-            last_denoise_on: true,
+            webrtc: None,
+            echo_enabled: true,
+            denoiser: Denoiser::Bypass,
+            noise: NoiseMode::RnNoise,
+            mic_leveler: None,
+            target_lufs: DEFAULT_TARGET_LUFS,
+            monitor: None,
             mic_limiter: BusLimiter::new(),
             encoder: VoiceEncoder::new()?,
             frame_scratch: [0.0; FRAME_SAMPLES],
@@ -103,15 +114,21 @@ impl CapturePipeline {
             speaking: false,
             hangover: 0,
             last_mic_at: None,
+            mic_level_dbfs: None,
+            estimate: VoiceEstimate::None,
             last_tx_at: None,
         })
     }
 
     pub fn attach_consumer(&mut self, consumer: HeapCons<f32>) {
+        self.mic_level_dbfs = None;
         self.consumer = Some(consumer);
         self.last_mic_at = Some(Instant::now());
-        self.aec.reset();
-        self.denoiser.reset();
+        self.webrtc = None;
+        self.denoiser = Denoiser::new(self.noise);
+        if self.mic_leveler.is_some() {
+            self.mic_leveler = Some(Box::new(SpeakerLeveler::new()));
+        }
         self.mic_limiter = BusLimiter::new();
         let _ = self.encoder.reset();
         self.hangover = 0;
@@ -119,8 +136,9 @@ impl CapturePipeline {
 
     pub fn detach_consumer(&mut self) {
         self.consumer = None;
+        self.denoiser = Denoiser::Bypass;
         self.last_mic_at = None;
-        self.aec.reset();
+        self.webrtc = None;
         self.speaking = false;
         self.hangover = 0;
         self.last_tx_at = None;
@@ -128,12 +146,12 @@ impl CapturePipeline {
 
     pub fn attach_render_ref(&mut self, render_ref: HeapCons<f32>) {
         self.render_ref = Some(render_ref);
-        self.aec.reset();
+        self.webrtc = None;
     }
 
     pub fn detach_render_ref(&mut self) {
         self.render_ref = None;
-        self.aec.reset();
+        self.webrtc = None;
     }
 
     pub fn attach_app_audio(
@@ -208,18 +226,61 @@ impl CapturePipeline {
         }
     }
 
-    fn process_aec(&mut self, aec_on: bool) {
-        if !aec_on {
-            self.last_aec_on = false;
-            self.drain_render_ref();
-            return;
+    // Discard delayed samples before switching between local monitoring, mute and transmission.
+    pub fn reset_mic(&mut self) {
+        self.webrtc = None;
+        self.denoiser.reset();
+        self.mic_level_dbfs = None;
+        self.hangover = 0;
+        if let Some(input) = &mut self.consumer {
+            input.skip(input.occupied_len());
         }
-        if !self.last_aec_on {
-            self.aec.reset();
-            self.drain_render_ref();
-        }
-        self.last_aec_on = true;
+    }
 
+    pub fn set_monitor(&mut self, sink: Option<SyncSender<MixerEvent>>) {
+        self.reset_mic();
+        self.monitor = sink;
+    }
+
+    pub fn set_noise(&mut self, mode: NoiseMode) {
+        if self.noise != mode {
+            if self.consumer.is_some() {
+                self.denoiser = Denoiser::new(mode);
+            }
+            self.mic_level_dbfs = None;
+            self.hangover = 0;
+            if self.noise == NoiseMode::WebRtc || mode == NoiseMode::WebRtc {
+                self.webrtc = None;
+            }
+            self.noise = mode;
+        }
+    }
+
+    pub fn set_echo(&mut self, enabled: bool) {
+        if self.echo_enabled != enabled {
+            self.webrtc = None;
+            self.drain_render_ref();
+            self.echo_enabled = enabled;
+        }
+    }
+
+    pub fn set_mic_leveling(&mut self, enabled: bool) {
+        if self.mic_leveler.is_some() != enabled {
+            self.mic_leveler = enabled.then(|| Box::new(SpeakerLeveler::new()));
+        }
+    }
+
+    fn process_webrtc(&mut self) {
+        let suppress = self.noise == NoiseMode::WebRtc;
+        if !self.echo_enabled {
+            self.drain_render_ref();
+            if !suppress {
+                return;
+            }
+        }
+        let processor = self
+            .webrtc
+            .get_or_insert_with(|| WebRtcProcessor::new(self.echo_enabled, suppress));
         // Keep far-end reference fresh within the same 40ms window as capture.
         if let Some(ref_cons) = self.render_ref.as_mut() {
             let max_ref = FRAME_SAMPLES * MAX_BACKLOG_FRAMES;
@@ -232,7 +293,7 @@ impl CapturePipeline {
             }
         }
 
-        // Process the 20ms frame as two 10ms AEC3 frames before non-linear RNNoise denoising.
+        // Process the 20ms frame as two 10ms AEC3 frames before neural denoising.
         // Use only the hardware-clocked CPAL playback reference so unaligned app capture never
         // corrupts remote-voice echo cancellation.
         for chunk_idx in 0..2 {
@@ -243,12 +304,39 @@ impl CapturePipeline {
                     let _ = ref_cons.pop_slice(&mut self.render_scratch);
                 }
             }
-            self.aec.analyze_render(&self.render_scratch);
+            if self.echo_enabled {
+                processor.analyze_render(&self.render_scratch);
+            }
 
             let mut cap_10ms = [0.0f32; AEC_FRAME_SAMPLES];
             cap_10ms.copy_from_slice(&self.frame_scratch[start..start + AEC_FRAME_SAMPLES]);
-            self.aec.process_capture_in_place(&mut cap_10ms);
+            processor.process_capture_in_place(&mut cap_10ms);
             self.frame_scratch[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap_10ms);
+        }
+    }
+
+    pub fn update_stats(&self, stats: &mut Stats, diagnostics: bool) {
+        if (!diagnostics && self.monitor.is_none())
+            || self.mic_level_dbfs.is_none()
+            || self
+                .last_mic_at
+                .is_none_or(|t| t.elapsed() >= SILENCE_END_TIMEOUT)
+        {
+            return;
+        }
+        stats.mic_level_dbfs = self.mic_level_dbfs;
+        if !diagnostics {
+            return;
+        }
+        match self.estimate {
+            VoiceEstimate::Probability(p) => stats.speech_probability = Some(p.into()),
+            VoiceEstimate::LocalSnr(db) => stats.local_snr_db = Some(db.into()),
+            VoiceEstimate::None => {}
+        }
+        if self.echo_enabled && self.render_ref.is_some() {
+            if let Some(apm) = &self.webrtc {
+                (stats.echo_reduction_db, stats.echo_delay_ms) = apm.metrics();
+            }
         }
     }
 
@@ -259,29 +347,25 @@ impl CapturePipeline {
             return false;
         }
 
-        self.process_aec(shared.echo_cancellation.load(Ordering::Relaxed));
-
-        let denoise_on = shared.noise_suppression.load(Ordering::Relaxed);
-        if denoise_on && !self.last_denoise_on {
-            self.denoiser.reset();
+        self.process_webrtc();
+        self.estimate = self.denoiser.process_in_place(&mut self.frame_scratch);
+        if let Some(leveler) = &mut self.mic_leveler {
+            leveler.process_in_place(&mut self.frame_scratch, FrameKind::Normal, self.target_lufs);
         }
-        self.last_denoise_on = denoise_on;
-
-        let vad_prob = if denoise_on {
-            self.denoiser.process_in_place(&mut self.frame_scratch)
-        } else {
-            0.0
-        };
         let volume = shared.input_volume();
         for sample in &mut self.frame_scratch {
             *sample *= volume;
         }
         self.mic_limiter.process_in_place(&mut self.frame_scratch);
         let level_db = rms_dbfs(&self.frame_scratch);
-        let active = if denoise_on {
-            vad_prob >= NEURAL_VAD_THRESHOLD && level_db >= NEURAL_VAD_MIN_DBFS
-        } else {
-            level_db >= ENERGY_VAD_THRESHOLD_DBFS
+        let diagnostics = shared.stats.enabled();
+        self.mic_level_dbfs = (diagnostics || self.monitor.is_some()).then_some(level_db);
+        let active = match self.estimate {
+            VoiceEstimate::Probability(p) => {
+                p >= NEURAL_VAD_THRESHOLD && level_db >= NEURAL_VAD_MIN_DBFS
+            }
+            VoiceEstimate::LocalSnr(db) => db >= 0.0 && level_db >= NEURAL_VAD_MIN_DBFS,
+            VoiceEstimate::None => level_db >= ENERGY_VAD_THRESHOLD_DBFS,
         };
         self.hangover = if active {
             VAD_HANGOVER_FRAMES
@@ -323,6 +407,7 @@ impl CapturePipeline {
         let app_vol = shared.app_audio_volume();
 
         if input_muted {
+            self.mic_level_dbfs = None;
             // Muting cuts all outgoing audio completely (both microphone and shared app audio).
             self.drain_backlog();
             return self.finish_talkspurt();
@@ -353,7 +438,16 @@ impl CapturePipeline {
         }
 
         let mic_active = if has_mic {
-            self.process_mic_dsp(shared)
+            let active = self.process_mic_dsp(shared);
+            if let Some(sink) = &self.monitor {
+                let _ = sink.try_send(MixerEvent::Pcm {
+                    speaker_key: 0,
+                    samples: self.frame_scratch.to_vec(),
+                });
+                false
+            } else {
+                active
+            }
         } else {
             self.hangover = 0;
             false
@@ -394,6 +488,7 @@ impl CapturePipeline {
         if !self.pop_latest_mic_frame(shared) {
             return None;
         }
+        self.last_mic_at = Some(Instant::now());
         self.process_mic_dsp(shared);
         for (bytes, sample) in out
             .as_chunks_mut::<4>()
@@ -455,7 +550,7 @@ mod tests {
                 panic!("missing music packet")
             };
             assert!(n > 0);
-            mixer.push_opus(1, seq, i64::from(seq) * 20_000, &out[..n], &stats);
+            mixer.push_opus(1, seq, i64::from(seq) * 20_000, 1.0, &out[..n], &stats);
         }
         let mut decoded = [[0.0; 2]; FRAME_SAMPLES];
         assert!(mixer.mix_into(&mut decoded, false, true, 1.0, &stats));
@@ -475,12 +570,76 @@ mod tests {
     }
 
     #[test]
+    fn monitor_plays_processed_gain_locally_without_transmitting() -> Result<(), AudioError> {
+        let state = SharedState::new();
+        let mut cap = CapturePipeline::new()?;
+        cap.set_echo(false);
+        cap.set_noise(NoiseMode::Off);
+        let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
+        cap.attach_consumer(input);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        cap.set_monitor(Some(tx));
+        let frame = sine_frame(440.0, 0.02);
+        let mut out = [0; 484];
+        for gain in [1.0, 2.0, 10.0] {
+            state.set_input_volume(gain);
+            mic.push_slice(&frame);
+            assert!(cap.step_opus_at(&state, &mut out, Instant::now()).is_none());
+            let Ok(MixerEvent::Pcm {
+                speaker_key: 0,
+                samples,
+            }) = rx.try_recv()
+            else {
+                panic!("missing local monitor frame")
+            };
+            let measured = rms_dbfs(&samples) - rms_dbfs(&frame);
+            assert!((measured - 20.0 * f64::from(gain).log10()).abs() < 0.01);
+        }
+        mic.push_slice(&frame);
+        cap.set_monitor(None);
+        assert!(cap.step_opus_at(&state, &mut out, Instant::now()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostics_follow_the_active_denoiser() -> Result<(), AudioError> {
+        let shared = SharedState::new();
+        shared.stats.set_enabled(true);
+        let mut cap = CapturePipeline::new()?;
+        cap.set_echo(false);
+        let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
+        cap.attach_consumer(input);
+        let mut out = [0; FRAME_SAMPLES * 4];
+        for mode in [
+            NoiseMode::RnNoise,
+            NoiseMode::DeepFilterNet3,
+            NoiseMode::Off,
+        ] {
+            cap.set_noise(mode);
+            mic.push_slice(&sine_frame(440.0, 0.01));
+            cap.step_pcm(&shared, &mut out).transpose()?;
+            let mut stats = shared.stats.snapshot();
+            cap.update_stats(&mut stats, true);
+            assert_eq!(
+                stats.speech_probability.is_some(),
+                mode == NoiseMode::RnNoise
+            );
+            assert_eq!(
+                stats.local_snr_db.is_some(),
+                mode == NoiseMode::DeepFilterNet3
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn mic_gain_opens_gate_and_share_keeps_stereo_across_pauses() -> Result<(), AudioError> {
         let state = SharedState::new();
-        state.echo_cancellation.store(false, Ordering::Relaxed);
-        state.noise_suppression.store(false, Ordering::Relaxed);
+        state.stats.set_enabled(true);
         state.set_input_volume(2.0);
         let mut cap = CapturePipeline::new()?;
+        cap.set_echo(false);
+        cap.set_noise(NoiseMode::Off);
         let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
         let (mut app, music) = HeapRb::new(FRAME_SAMPLES * 2).split();
         cap.attach_consumer(input);
@@ -499,6 +658,11 @@ mod tests {
                 .unwrap_or_default();
             assert!(n > 0 && opus2::packet::get_nb_channels(&out[..n])? == Channels::Stereo);
         }
+        let mut stats = state.stats.snapshot();
+        cap.update_stats(&mut stats, true);
+        assert!(stats.mic_level_dbfs.is_some());
+        assert_eq!(stats.speech_probability, None);
+        assert_eq!(stats.echo_reduction_db, None);
         cap.detach_app_audio();
         let (mut replacement, input) = HeapRb::new(FRAME_SAMPLES).split();
         cap.attach_consumer(input);

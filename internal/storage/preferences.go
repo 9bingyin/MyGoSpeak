@@ -7,14 +7,20 @@ import (
 	"path/filepath"
 )
 
+type MemberVolume struct {
+	DB    float64 `json:"db"`
+	Muted bool    `json:"muted,omitempty"`
+}
+
 // Preferences belong to this device across local and cloud profiles.
 type Preferences struct {
-	Theme              int     `json:"theme"`
-	SidebarWidth       float32 `json:"sidebar_width"`
-	SidebarHidden      bool    `json:"sidebar_hidden"`
-	BookmarksCollapsed bool    `json:"bookmarks_collapsed"`
-	MicrophoneMuted    bool    `json:"microphone_muted"`
-	SpeakerMuted       bool    `json:"speaker_muted"`
+	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
+	Theme              int                     `json:"theme"`
+	SidebarWidth       float32                 `json:"sidebar_width"`
+	SidebarHidden      bool                    `json:"sidebar_hidden"`
+	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
+	MicrophoneMuted    bool                    `json:"microphone_muted"`
+	SpeakerMuted       bool                    `json:"speaker_muted"`
 }
 
 func (s *ProfileStore) LoadPreferences() (Preferences, error) {

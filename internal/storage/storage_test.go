@@ -109,14 +109,14 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load defaults: %v", err)
 	}
-	if !got.NoiseSuppression || !got.AutoLeveling || got.TargetLUFS != -18 || got.AppAudioVolume != 0.5 {
+	if got.NoiseSuppression != NoiseRNNoise || !got.AutoLeveling || got.TargetLUFS != -18 || got.AppAudioVolume != 0.5 {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
 	want := AudioSettings{
 		InputDeviceID:    "mic-1",
 		OutputDeviceID:   "spk-1",
-		NoiseSuppression: false,
+		NoiseSuppression: NoiseOff,
 		AutoLeveling:     true,
 		TargetLUFS:       -23,
 	}

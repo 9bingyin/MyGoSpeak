@@ -71,6 +71,8 @@ type Pipeline struct {
 
 	// opMu serializes Attach, Detach, ApplySettings, Start/StopAppAudio, and Close transitions.
 	opMu                            sync.Mutex
+	monitor                         *activeRun
+	closed                          bool
 	sendMu                          sync.Mutex
 	captureRunning, playbackRunning bool
 	captureErrors, playbackErrors   uint64
@@ -83,6 +85,8 @@ type Pipeline struct {
 	onSpeaking       func(map[ts.ClientID]bool)
 	onError          func(error)
 	onAppAudioChange func(string)
+	gainSession      uint64
+	memberGains      map[ts.ClientID]float64
 	speakingLastAt   map[ts.ClientID]time.Time
 	publishedActive  map[ts.ClientID]bool
 	selfSpeaking     bool
@@ -108,6 +112,7 @@ func NewPipeline(engine audioengine.Engine) *Pipeline {
 func (p *Pipeline) Close() error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
+	p.closed = true
 	p.detachLocked(nil)
 	return p.engine.Close()
 }
@@ -126,7 +131,7 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 
 	p.mu.Lock()
 	prev := p.settings
-	attached := p.run != nil
+	attached := p.run != nil || p.monitor != nil
 	p.mu.Unlock()
 
 	next = next.Normalized()
@@ -182,6 +187,7 @@ func setAudioValue[T comparable](current *T, value T, set func(T) error, force b
 func (p *Pipeline) applyDSP(current *storage.AudioSettings, next storage.AudioSettings, force bool) error {
 	return errors.Join(
 		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, p.engine.SetNoiseSuppression, force),
+		setAudioValue(&current.MicLeveling, next.MicLeveling, p.engine.SetMicLeveling, force),
 		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation, force),
 		setAudioValue(&current.AutoLeveling, next.AutoLeveling, p.engine.SetAutoLeveling, force),
 		setAudioValue(&current.InputVolume, next.InputVolume, p.engine.SetInputVolume, force),
@@ -211,6 +217,114 @@ func (p *Pipeline) InputDevices() ([]audioengine.Device, error) {
 func (p *Pipeline) OutputDevices() ([]audioengine.Device, error) {
 	return p.engine.OutputDevices()
 }
+
+// MonitorMicrophone keeps one capture reader, including when testing before joining a server.
+func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) error {
+	p.opMu.Lock()
+	if p.closed || ctx.Err() != nil {
+		p.opMu.Unlock()
+		return context.Canceled
+	}
+	p.stopMonitorLocked()
+	offline := p.run == nil
+	if err := p.startMonitorLocked(offline); err != nil {
+		p.opMu.Unlock()
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	test := &activeRun{cancel: cancel, done: make(chan struct{})}
+	p.monitor = test
+	p.opMu.Unlock()
+	defer func() {
+		close(test.done)
+		p.opMu.Lock()
+		if p.monitor == test {
+			p.stopMonitorLocked()
+		}
+		p.opMu.Unlock()
+	}()
+
+	var buf *native.Buffer
+	if offline {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		buf = native.NewBuffer(audioengine.MaxOpusFrameBytes)
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if offline {
+			if _, err := p.engine.PollCaptureOpus(buf); err != nil {
+				return err
+			}
+			select {
+			case <-ticker.C:
+			default:
+				continue
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+		stats, err := p.engine.Stats()
+		if err != nil {
+			return err
+		}
+		if stats.MicLevelDBFS == nil {
+			level(math.Inf(-1))
+		} else {
+			level(*stats.MicLevelDBFS)
+		}
+	}
+	return nil
+}
+
+func (p *Pipeline) startMonitorLocked(offline bool) error {
+	if offline {
+		s := p.Settings()
+		if err := p.engine.StartPlayback(s.OutputDeviceID); err != nil {
+			return err
+		}
+		if err := p.engine.StartCapture(s.InputDeviceID); err != nil {
+			_ = p.engine.StopPlayback()
+			return err
+		}
+		p.captureRunning, p.playbackRunning = true, true
+	} else if !p.captureRunning || !p.playbackRunning {
+		return errors.New("音频设备不可用")
+	}
+	if err := p.engine.SetMicMonitor(true); err != nil {
+		if offline {
+			p.stopDevicesLocked()
+		}
+		return err
+	}
+	return nil
+}
+
+func (p *Pipeline) stopDevicesLocked() {
+	_ = p.engine.StopCapture()
+	_ = p.engine.StopPlayback()
+	p.captureRunning, p.playbackRunning = false, false
+}
+
+func (p *Pipeline) stopMonitorLocked() {
+	if p.monitor == nil {
+		return
+	}
+	p.monitor.cancel()
+	<-p.monitor.done
+	p.monitor = nil
+	_ = p.engine.SetMicMonitor(false)
+	if p.run == nil {
+		p.stopDevicesLocked()
+	}
+}
+
+func (p *Pipeline) SetDiagnostics(enabled bool) error { return p.engine.SetDiagnostics(enabled) }
 
 // Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 func (p *Pipeline) Stats() (audioengine.Stats, error) {
@@ -407,13 +521,17 @@ func (p *Pipeline) Detach() {
 }
 
 func (p *Pipeline) detachLocked(expectedOwner any) {
-	p.mu.Lock()
 	run := p.run
-	if run == nil || (expectedOwner != nil && run.owner != expectedOwner) {
-		p.mu.Unlock()
+	if expectedOwner != nil && (run == nil || run.owner != expectedOwner) {
 		return
 	}
+	p.stopMonitorLocked()
+	if run == nil {
+		return
+	}
+	p.mu.Lock()
 	p.run = nil
+	p.memberGains = nil
 	p.mu.Unlock()
 
 	if run.unsubscribe != nil {
@@ -423,8 +541,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	<-run.done
 
 	_ = p.engine.StopAppAudio()
-	_ = p.engine.StopCapture()
-	_ = p.engine.StopPlayback()
+	p.stopDevicesLocked()
 
 	p.mu.Lock()
 	hadApp := p.appAudioID != ""
@@ -465,6 +582,12 @@ func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
 		key |= 1
 	}
 	return key
+}
+
+func (p *Pipeline) SetMemberGains(session uint64, gains map[ts.ClientID]float64) {
+	p.mu.Lock()
+	p.gainSession, p.memberGains = session, gains
+	p.mu.Unlock()
 }
 
 func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
@@ -511,7 +634,13 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 			continue
 		}
 		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
-			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, pkt.Data)
+			p.mu.Lock()
+			gain, ok := p.memberGains[pkt.ClientID]
+			if !ok || p.gainSession != pkt.Session {
+				gain = 1
+			}
+			p.mu.Unlock()
+			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, pkt.Data)
 			if err != nil && !writeFailed {
 				p.emitError(fmt.Errorf("写入语音失败：%w", err))
 			}
