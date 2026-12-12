@@ -459,7 +459,7 @@ mod latency_tests {
             let _ = mixer_lvl.push_pcm(2, &mut f2, true);
             let _ = mixer_lvl.push_pcm(3, &mut f3, true);
             let _ = mixer_lvl.push_pcm(4, &mut f4, true);
-            mixer_lvl.mix_into(&mut out, false, true, &bench_stats);
+            mixer_lvl.mix_into(&mut out, false, true, 1.0, &bench_stats);
             if i >= WARMUP {
                 mix_lvl_times.push(t0.elapsed().as_secs_f64() * 1e6);
             }

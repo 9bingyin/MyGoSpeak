@@ -34,30 +34,42 @@ type Session struct {
 	// transitionMu serializes Connect and Disconnect lifecycle transitions without
 	// blocking Snapshot reads or normal commands.
 	transitionMu sync.Mutex
+	voiceSyncMu  sync.Mutex
+	clientSyncMu sync.Mutex
 
-	mu              sync.RWMutex
-	generation      uint64
-	client          *tsclient.Client
-	sessionCancel   context.CancelFunc
-	connectCancel   context.CancelFunc
-	syncedSession   uint64
-	hasLastParams   bool
-	lastParams      ConnectParams
-	bookmarkID      string
-	address         string
-	nickname        string
-	connecting      bool
-	reconnecting    bool
-	microphoneMuted bool
-	speakerMuted    bool
-	speaking        map[ts.ClientID]bool
-	speakerLevels   map[ts.ClientID]audioengine.SpeakerLevel
-	lastError       string
-	connectLogs     []string
-	nextMessageID   uint64
-	messages        []ChatMessage
-	nextListenerID  uint64
-	listeners       map[uint64]func(ServerSnapshot)
+	mu                   sync.RWMutex
+	generation           uint64
+	clientSyncGen        uint64
+	stateSeq             uint64
+	syncedStateSeq       uint64
+	awaySeq              uint64
+	client               *tsclient.Client
+	updateClientFn       func(ctx context.Context, opts ts.ClientUpdateOptions) error
+	sessionCancel        context.CancelFunc
+	connectCancel        context.CancelFunc
+	syncedSession        uint64
+	hasLastParams        bool
+	lastParams           ConnectParams
+	bookmarkID           string
+	address              string
+	nickname             string
+	connecting           bool
+	reconnecting         bool
+	detaching            bool
+	microphoneMuted      bool
+	speakerMuted         bool
+	away                 bool
+	awayMessage          string
+	confirmedAway        bool
+	confirmedAwayMessage string
+	speaking             map[ts.ClientID]bool
+	speakerLevels        map[ts.ClientID]audioengine.SpeakerLevel
+	lastError            string
+	connectLogs          []string
+	nextMessageID        uint64
+	messages             []ChatMessage
+	nextListenerID       uint64
+	listeners            map[uint64]func(ServerSnapshot)
 }
 
 // NewSession creates a Session backed by the given IdentityStore and optional VoiceController.
@@ -125,6 +137,8 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		Reconnecting:    s.reconnecting,
 		MicrophoneMuted: s.microphoneMuted,
 		SpeakerMuted:    s.speakerMuted,
+		Away:            s.away,
+		AwayMessage:     s.awayMessage,
 		Speaking:        maps.Clone(s.speaking),
 		SpeakerLevels:   maps.Clone(s.speakerLevels),
 		Messages:        slices.Clone(s.messages),
@@ -190,7 +204,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.transitionMu.Lock()
 	defer s.transitionMu.Unlock()
 
-	if err := s.disconnectLocked(ctx); err != nil {
+	if err := s.disconnectLocked(ctx, false); err != nil {
 		return err
 	}
 
@@ -198,8 +212,10 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	defer connectCancel()
 
 	s.mu.Lock()
+	switchingServer := s.hasLastParams && !strings.EqualFold(strings.TrimSpace(s.lastParams.Address), address)
 	s.generation++
 	gen := s.generation
+	s.resetClientSyncLocked()
 	s.connectCancel = connectCancel
 	s.syncedSession = 0
 	s.hasLastParams = true
@@ -209,12 +225,19 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.nickname = nickname
 	s.connecting = true
 	s.reconnecting = false
+	if switchingServer {
+		s.away = false
+		s.awayMessage = ""
+	}
 	s.speaking = nil
 	s.speakerLevels = nil
 	s.lastError = ""
 	s.messages = nil
 	s.connectLogs = nil
 	s.mu.Unlock()
+	if switchingServer {
+		s.syncVoiceMuteState()
+	}
 	s.notify()
 
 	id, err := s.identities.LoadOrCreate(connectCtx)
@@ -316,14 +339,22 @@ func (s *Session) Disconnect(ctx context.Context) error {
 	s.cancelInFlightConnect()
 	s.transitionMu.Lock()
 	defer s.transitionMu.Unlock()
-	return s.disconnectLocked(ctx)
+	return s.disconnectLocked(ctx, true)
 }
 
-func (s *Session) disconnectLocked(ctx context.Context) error {
+func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.mu.Lock()
 	cli := s.client
 	sessionCancel := s.sessionCancel
 	wasActive := cli != nil || s.connecting || s.reconnecting || s.address != "" || len(s.messages) > 0
+	stateChanged := wasActive || (explicit && s.away)
+	if explicit || wasActive {
+		s.generation++
+		s.resetClientSyncLocked()
+		s.away = false
+		s.awayMessage = ""
+	}
+	s.detaching = stateChanged
 	s.client = nil
 	s.sessionCancel = nil
 	s.connectCancel = nil
@@ -342,12 +373,18 @@ func (s *Session) disconnectLocked(ctx context.Context) error {
 		sessionCancel()
 	}
 	s.voice.DetachClient(cli)
+	if stateChanged {
+		s.mu.Lock()
+		s.detaching = false
+		s.mu.Unlock()
+		s.syncVoiceMuteState()
+	}
 
 	var err error
 	if cli != nil {
 		err = cli.Disconnect(ctx)
 	}
-	if wasActive {
+	if stateChanged {
 		s.notify()
 	}
 	return err
@@ -393,36 +430,136 @@ func (s *Session) SendMessage(ctx context.Context, sessionGen uint64, target ts.
 	}
 }
 
-// SetMicrophoneMuted updates the local microphone mute state and syncs it to the server.
-func (s *Session) SetMicrophoneMuted(ctx context.Context, muted bool) error {
-	s.mu.Lock()
-	s.microphoneMuted = muted
-	cli := s.client
-	s.mu.Unlock()
+func (s *Session) syncVoiceMuteState() {
+	s.voiceSyncMu.Lock()
+	defer s.voiceSyncMu.Unlock()
 
-	s.voice.SetMicrophoneMuted(muted)
-	s.notify()
+	s.mu.RLock()
+	effectiveMicMuted := s.microphoneMuted || s.away || s.detaching
+	speakerMuted := s.speakerMuted
+	s.mu.RUnlock()
 
-	if cli == nil || cli.Status() != ts.StatusConnected {
-		return nil
-	}
-	return cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsInputMuted: &muted})
+	s.voice.SetMicrophoneMuted(effectiveMicMuted)
+	s.voice.SetSpeakerMuted(speakerMuted)
 }
 
-// SetSpeakerMuted updates the local speaker mute (deafen) state and syncs it to the server.
-func (s *Session) SetSpeakerMuted(ctx context.Context, muted bool) error {
-	s.mu.Lock()
-	s.speakerMuted = muted
-	cli := s.client
-	s.mu.Unlock()
+// The SDK reuses the client across reconnects and delivers disconnect events asynchronously.
+type clientSyncVersion struct {
+	generation uint64
+	session    uint64
+}
 
-	s.voice.SetSpeakerMuted(muted)
-	s.notify()
+func (s *Session) clientSyncVersionLocked() clientSyncVersion {
+	v := clientSyncVersion{generation: s.clientSyncGen}
+	if s.client != nil {
+		v.session = s.client.Session()
+	}
+	return v
+}
 
-	if cli == nil || cli.Status() != ts.StatusConnected {
+func (s *Session) canSyncLocked(v clientSyncVersion) bool {
+	if s.clientSyncGen != v.generation {
+		return false
+	}
+	if s.client == nil {
+		return s.updateClientFn != nil
+	}
+	return s.client.Status() == ts.StatusConnected && s.client.Session() == v.session
+}
+
+func (s *Session) resetClientSyncLocked() {
+	s.clientSyncGen++
+	s.syncedStateSeq = 0
+	s.confirmedAway = false
+	s.confirmedAwayMessage = ""
+}
+
+func (s *Session) syncClientState(ctx context.Context, version clientSyncVersion, requestSeq uint64) error {
+	s.clientSyncMu.Lock()
+	s.mu.RLock()
+	initial := requestSeq == 0
+	alreadySynced := !initial && s.syncedStateSeq >= requestSeq
+	defaultState := !s.microphoneMuted && !s.speakerMuted && !s.away
+	if alreadySynced || (initial && defaultState) || !s.canSyncLocked(version) {
+		s.mu.RUnlock()
+		s.clientSyncMu.Unlock()
 		return nil
 	}
-	return cli.UpdateClient(ctx, ts.ClientUpdateOptions{IsOutputMuted: &muted})
+	update := s.updateClientFn
+	if update == nil {
+		update = s.client.UpdateClient
+	}
+	seq := s.stateSeq
+	mic, speaker := s.microphoneMuted, s.speakerMuted
+	away, message := s.away, s.awayMessage
+	s.mu.RUnlock()
+
+	err := update(ctx, ts.ClientUpdateOptions{
+		IsInputMuted:  &mic,
+		IsOutputMuted: &speaker,
+		IsAway:        &away,
+		AwayMessage:   &message,
+	})
+
+	s.mu.Lock()
+	current := s.canSyncLocked(version)
+	rollback := current && err != nil && !initial && s.awaySeq == requestSeq
+	if current && err == nil {
+		s.syncedStateSeq = seq
+		s.confirmedAway = away
+		s.confirmedAwayMessage = message
+	}
+	if rollback {
+		s.away = s.confirmedAway
+		s.awayMessage = s.confirmedAwayMessage
+		s.stateSeq++
+	}
+	s.mu.Unlock()
+	s.clientSyncMu.Unlock()
+
+	if rollback {
+		s.syncVoiceMuteState()
+		s.notify()
+	}
+	return err
+}
+
+func (s *Session) updateClientState(ctx context.Context, change func()) error {
+	s.mu.Lock()
+	s.stateSeq++
+	change()
+	version, seq := s.clientSyncVersionLocked(), s.stateSeq
+	s.mu.Unlock()
+
+	s.syncVoiceMuteState()
+	s.notify()
+	return s.syncClientState(ctx, version, seq)
+}
+
+// SetMicrophoneMuted preserves local mute intent even if the server update fails.
+func (s *Session) SetMicrophoneMuted(ctx context.Context, muted bool) error {
+	return s.updateClientState(ctx, func() {
+		s.microphoneMuted = muted
+	})
+}
+
+// SetSpeakerMuted preserves local deafen intent even if the server update fails.
+func (s *Session) SetSpeakerMuted(ctx context.Context, muted bool) error {
+	return s.updateClientState(ctx, func() {
+		s.speakerMuted = muted
+	})
+}
+
+// SetAway mutes local voice transmission while away and syncs the optional message.
+func (s *Session) SetAway(ctx context.Context, away bool, message string) error {
+	if !away {
+		message = ""
+	}
+	return s.updateClientState(ctx, func() {
+		s.away = away
+		s.awayMessage = strings.TrimSpace(message)
+		s.awaySeq = s.stateSeq
+	})
 }
 
 func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, error) {
@@ -477,31 +614,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 	})
 
 	cli.OnDisconnected(func(ev tsclient.DisconnectedEvent) {
-		s.mu.Lock()
-		if s.generation != gen || s.client != cli {
-			s.mu.Unlock()
-			return
-		}
-		s.reconnecting = ev.WillReconnect
-		if !ev.WillReconnect {
-			s.speaking = nil
-			s.speakerLevels = nil
-		}
-		if ev.Err != nil {
-			s.lastError = ev.Err.Error()
-			if ev.WillReconnect {
-				s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接中断，正在重连：%v", ev.Err))
-			} else {
-				s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接已断开：%v", ev.Err))
-			}
-		} else {
-			s.appendSystemLocked(ts.TextMessageTargetServer, "已断开连接")
-		}
-		s.mu.Unlock()
-		if !ev.WillReconnect {
-			s.voice.DetachClient(cli)
-		}
-		s.notify()
+		s.handleDisconnected(cli, gen, ev)
 	})
 
 	cli.OnKicked(func(ev tsclient.KickedEvent) {
@@ -562,48 +675,63 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 	})
 }
 
-func (s *Session) syncInitialClientStateOnce(ctx context.Context, cli *tsclient.Client, gen uint64) {
-	sessNum := cli.Session()
+func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclient.DisconnectedEvent) {
 	s.mu.Lock()
-	if s.generation != gen || s.client != cli || (sessNum != 0 && s.syncedSession == sessNum) {
+	if s.generation != gen || s.client != cli {
 		s.mu.Unlock()
 		return
 	}
-	if sessNum != 0 {
-		s.syncedSession = sessNum
+	s.reconnecting = ev.WillReconnect
+	s.resetClientSyncLocked()
+	if !ev.WillReconnect {
+		s.speaking = nil
+		s.speakerLevels = nil
 	}
-	micMuted := s.microphoneMuted
-	speakerMuted := s.speakerMuted
+	if ev.Err != nil {
+		s.lastError = ev.Err.Error()
+		if ev.WillReconnect {
+			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接中断，正在重连：%v", ev.Err))
+		} else {
+			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接已断开：%v", ev.Err))
+		}
+	} else {
+		s.appendSystemLocked(ts.TextMessageTargetServer, "已断开连接")
+	}
+	s.mu.Unlock()
+	if !ev.WillReconnect {
+		s.voice.DetachClient(cli)
+	}
+	s.notify()
+}
+
+func (s *Session) syncInitialClientStateOnce(ctx context.Context, cli *tsclient.Client, gen uint64) {
+	s.mu.Lock()
+	if s.generation != gen || s.client != cli {
+		s.mu.Unlock()
+		return
+	}
+	version := s.clientSyncVersionLocked()
+	if version.session != 0 && s.syncedSession == version.session {
+		s.mu.Unlock()
+		return
+	}
+	s.syncedSession = version.session
 	s.mu.Unlock()
 
 	go func() {
 		if err := cli.SubscribeAllChannels(ctx); err != nil && !errors.Is(err, context.Canceled) {
-			s.recordBackgroundError(cli, gen, err)
+			s.recordBackgroundError(version, err)
 		}
 
-		s.mu.RLock()
-		active := s.generation == gen && s.client == cli
-		s.mu.RUnlock()
-		if !active || (!micMuted && !speakerMuted) {
-			return
-		}
-
-		opts := ts.ClientUpdateOptions{}
-		if micMuted {
-			opts.IsInputMuted = &micMuted
-		}
-		if speakerMuted {
-			opts.IsOutputMuted = &speakerMuted
-		}
-		if err := cli.UpdateClient(ctx, opts); err != nil && !errors.Is(err, context.Canceled) {
-			s.recordBackgroundError(cli, gen, err)
+		if err := s.syncClientState(ctx, version, 0); err != nil && !errors.Is(err, context.Canceled) {
+			s.recordBackgroundError(version, err)
 		}
 	}()
 }
 
-func (s *Session) recordBackgroundError(cli *tsclient.Client, gen uint64, err error) {
+func (s *Session) recordBackgroundError(version clientSyncVersion, err error) {
 	s.mu.Lock()
-	if s.generation != gen || s.client != cli {
+	if !s.canSyncLocked(version) {
 		s.mu.Unlock()
 		return
 	}

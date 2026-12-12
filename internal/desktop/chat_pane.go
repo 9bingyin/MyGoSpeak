@@ -76,6 +76,7 @@ func (w *Window) renderUnifiedToolbar() {
 		ui.Button("").
 			Label(sidebarLabel).
 			Tooltip(sidebarLabel).
+			KeepFocus().
 			OnClick(func() { w.sidebarOpen.Set(!w.sidebarOpen.Peek()) }).
 			Style(
 				s.Width(30),
@@ -91,24 +92,42 @@ func (w *Window) renderUnifiedToolbar() {
 				)
 			})
 
-		title := ui.Text(w.chatHeading).Style(
-			s.FontSize(14),
-			s.FontWeight(s.Semibold),
-			s.SingleLine(true),
-			s.MaxWidth(220),
-			s.Margin(0, 4, 0, 4),
-		)
-		title.Tooltip(func() string {
-			if title.Truncated().Get() {
-				return w.chatHeading()
-			}
-			return ""
-		})
+		ui.Text(w.chatHeading).
+			TooltipTruncated().
+			Style(
+				s.FontSize(14),
+				s.FontWeight(s.Semibold),
+				s.SingleLine(true),
+				s.MaxWidth(220),
+				s.Margin(0, 4, 0, 4),
+			)
 
 		ui.Spacer()
 
 		// When the sidebar (and its Discord dock) is collapsed, surface compact voice controls here.
 		ui.Show(func() bool { return !w.sidebarOpen.Get() }, func() {
+			afkLabel := func() string {
+				return ternaryString(w.away.Get(), "取消离开", "设为离开")
+			}
+			ui.Toggle(w.away, "").
+				Label(afkLabel).
+				Tooltip(afkLabel).
+				OnChange(func() { w.setAway(w.away.Peek(), "") }).
+				Style(
+					s.Width(30),
+					s.Height(30),
+					s.Padding(0),
+					s.Align(s.Center),
+					s.Justify(s.Center),
+					s.When(w.away, s.Background(colorWarningSurface)),
+				).
+				Children(func() {
+					ui.Icon(iconAFK).Style(
+						s.FontSize(16),
+						s.When(w.away, s.TextColor(s.Palette.Warning)),
+					)
+				})
+
 			micLabel := func() string {
 				return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
 			}
@@ -676,7 +695,7 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 }
 
 func (w *Window) renderMessageList() {
-	msgItems := func() []chatListItem {
+	msgItems := ui.NewMemoFunc(func() []chatListItem {
 		msgs := w.filteredMessages()
 		out := make([]chatListItem, len(msgs))
 		for i, msg := range msgs {
@@ -686,9 +705,9 @@ func (w *Window) renderMessageList() {
 			}
 		}
 		return out
-	}
+	}, nil)
 
-	ui.Show(func() bool { return len(w.filteredMessages()) == 0 }, func() {
+	ui.Show(func() bool { return len(msgItems.Get()) == 0 }, func() {
 		ui.Column().Style(
 			s.Grow(1),
 			s.Width(s.Fill),
@@ -767,9 +786,6 @@ func (w *Window) renderMessageList() {
 							}
 
 							ui.Text(msg.Body).
-								ContextMenu(func(m *ui.Menu) {
-									m.EditItems()
-								}).
 								Selectable().
 								Style(s.FontSize(13), s.LineHeight(1.45))
 						})

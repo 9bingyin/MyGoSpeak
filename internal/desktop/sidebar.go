@@ -272,18 +272,14 @@ func (w *Window) renderServerSwitcherHeader() {
 				}),
 			)
 
-			label := ui.Text(serverTitle).Style(
-				s.FontSize(13),
-				s.FontWeight(s.Semibold),
-				s.SingleLine(true),
-				s.Grow(1),
-			)
-			label.Tooltip(func() string {
-				if label.Truncated().Get() {
-					return serverTitle()
-				}
-				return ""
-			})
+			ui.Text(serverTitle).
+				TooltipTruncated().
+				Style(
+					s.FontSize(13),
+					s.FontWeight(s.Semibold),
+					s.SingleLine(true),
+					s.Grow(1),
+				)
 
 			ui.Icon(iconChevronsUpDown).Style(
 				s.FontSize(13),
@@ -482,23 +478,19 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID) {
 			}),
 		)
 
-		name := ui.Text(channelName).Style(
-			s.FontSize(13),
-			s.SingleLine(true),
-			s.Grow(1),
-			s.FontWeight(func() s.Weight {
-				if isCurrent() {
-					return s.Semibold
-				}
-				return s.Regular
-			}),
-		)
-		name.Tooltip(func() string {
-			if name.Truncated().Get() {
-				return channelName()
-			}
-			return ""
-		})
+		ui.Text(channelName).
+			TooltipTruncated().
+			Style(
+				s.FontSize(13),
+				s.SingleLine(true),
+				s.Grow(1),
+				s.FontWeight(func() s.Weight {
+					if isCurrent() {
+						return s.Semibold
+					}
+					return s.Regular
+				}),
+			)
 
 		ui.Show(func() bool {
 			ch, ok := w.snapshot.Get().View.Channel(channelID)
@@ -536,6 +528,17 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 	isSpeaking := func() bool {
 		return w.snapshot.Get().Speaking[clientID]
 	}
+	isAway := func() bool {
+		m, ok := w.snapshot.Get().View.Client(clientID)
+		return ok && m.IsAway != nil && *m.IsAway
+	}
+	awayMsg := func() string {
+		m, ok := w.snapshot.Get().View.Client(clientID)
+		if !ok || m.AwayMessage == nil {
+			return ""
+		}
+		return strings.TrimSpace(*m.AwayMessage)
+	}
 	nickname := func() string {
 		if m, ok := w.snapshot.Get().View.Client(clientID); ok {
 			return m.Nickname
@@ -561,26 +564,25 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 			)
 		})
 
-		name := ui.Text(nickname).Style(
-			s.FontSize(13),
-			s.SingleLine(true),
-			s.Grow(1),
-			s.Dynamic(func() s.Attr {
-				if isSelf() {
-					return s.Of(s.TextColor(s.Palette.Accent), s.FontWeight(s.Medium))
-				}
-				if isSpeaking() {
-					return s.FontWeight(s.Semibold)
-				}
-				return s.Attr{}
-			}),
-		)
-		name.Tooltip(func() string {
-			if name.Truncated().Get() {
-				return nickname()
-			}
-			return ""
-		})
+		ui.Text(nickname).
+			TooltipTruncated().
+			Style(
+				s.FontSize(13),
+				s.SingleLine(true),
+				s.Grow(1),
+				s.Dynamic(func() s.Attr {
+					if isSelf() {
+						return s.Of(s.TextColor(s.Palette.Accent), s.FontWeight(s.Medium))
+					}
+					if isSpeaking() {
+						return s.FontWeight(s.Semibold)
+					}
+					if isAway() {
+						return s.TextColor(s.Palette.TextMuted)
+					}
+					return s.Attr{}
+				}),
+			)
 
 		ui.Show(func() bool {
 			snap := w.snapshot.Get()
@@ -628,6 +630,27 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 				s.Background(colorOnlineGreen),
 				s.NoShrink(true),
 			)
+		})
+
+		ui.Show(isAway, func() {
+			ui.Show(func() bool { return awayMsg() != "" }, func() {
+				ui.Text(func() string { return "[" + awayMsg() + "]" }).
+					Tooltip(func() string { return "离开：" + awayMsg() }).
+					Style(
+						s.FontSize(11),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+						s.MaxWidth(110),
+					)
+			})
+			ui.Icon(iconAFK).
+				Tooltip(func() string {
+					if msg := awayMsg(); msg != "" {
+						return "离开：" + msg
+					}
+					return "离开 (AFK)"
+				}).
+				Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 		})
 
 		ui.Show(func() bool {

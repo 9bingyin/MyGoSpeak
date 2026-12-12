@@ -231,6 +231,7 @@ impl SpeakerMixer {
         out: &mut [f32],
         muted: bool,
         auto_leveling: bool,
+        output_volume: f32,
         stats: &AtomicStats,
     ) -> bool {
         out.fill(0.0);
@@ -277,6 +278,11 @@ impl SpeakerMixer {
         stats.set_jitter_buffer_ms(max_jitter_ms);
 
         if !muted && produced_any {
+            if (output_volume - 1.0).abs() > 1e-4 {
+                for sample in out.iter_mut() {
+                    *sample *= output_volume;
+                }
+            }
             self.bus_limiter.process_in_place(out);
         }
         produced_any
@@ -312,7 +318,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut out = [0.0f32; 4];
-        assert!(mixer.mix_into(&mut out, false, false, &stats));
+        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
         for sample in out {
             assert!((sample - 0.60).abs() < 1e-5, "got {sample}");
         }
@@ -328,10 +334,10 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
 
         let mut out = [1.0f32; 8];
-        assert!(mixer.mix_into(&mut out, true, false, &stats));
+        assert!(mixer.mix_into(&mut out, true, false, 1.0, &stats));
         assert!(out.iter().all(|&v| v == 0.0));
 
-        assert!(!mixer.mix_into(&mut out, false, false, &stats));
+        assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
         assert!(out.iter().all(|&v| v == 0.0));
     }
 
@@ -357,7 +363,7 @@ mod tests {
             mixer
                 .push_pcm(42, &mut pcm, true)
                 .unwrap_or_else(|e| panic!("{e}"));
-            mixer.mix_into(&mut out, false, true, &stats);
+            mixer.mix_into(&mut out, false, true, 1.0, &stats);
         }
 
         let gain_before = mixer
@@ -373,7 +379,7 @@ mod tests {
 
         // Simulate > 3s of silence so the transient SpeakerTrack is pruned.
         for _ in 0..160 {
-            mixer.mix_into(&mut out, false, true, &stats);
+            mixer.mix_into(&mut out, false, true, 1.0, &stats);
         }
         assert!(
             mixer.tracks.is_empty(),
@@ -421,17 +427,36 @@ mod tests {
             .push_opus(7, 1, 0, &p1[..n1], &stats)
             .unwrap_or_else(|e| panic!("{e}"));
         let mut out = [0.0f32; FRAME_SAMPLES];
-        assert!(mixer.mix_into(&mut out, false, false, &stats));
+        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
 
         // Skip seq 2, push seq 3 -> mixer recovers seq 2 with in-band FEC.
         mixer
             .push_opus(7, 3, 40_000, &p3[..n3], &stats)
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(mixer.mix_into(&mut out, false, false, &stats));
+        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
 
         let snap = stats.snapshot();
         assert_eq!(snap.packets_received, 2);
         assert_eq!(snap.frames_fec, 1);
         assert!(out.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn output_gain_200_percent_passes_through_bus_limiter() {
+        let mut mixer = SpeakerMixer::new();
+        let stats = AtomicStats::new();
+        let mut pcm = [0.75f32; 128];
+        mixer
+            .push_pcm(1, &mut pcm, false)
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let mut out = [0.0f32; 128];
+        assert!(mixer.mix_into(&mut out, false, false, 2.0, &stats));
+        let max_abs = out.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        // 0.75 * 2.0 = 1.50 must be softly limited by BusLimiter (< 1.0) instead of hard-clipping at 1.0.
+        assert!(
+            max_abs > 0.75 && max_abs < 0.99,
+            "expected BusLimiter ceiling < 0.99, got {max_abs}"
+        );
     }
 }

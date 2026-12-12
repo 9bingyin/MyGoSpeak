@@ -14,7 +14,7 @@ import (
 
 // renderUserDock renders the Discord-inspired floating bottom-left dock containing
 // an optional voice-connected status strip (with app-audio share & disconnect)
-// stacked directly above the user avatar/status and split mic/headphone/settings controls.
+// stacked directly above the user avatar/status and split AFK/mic/headphone/settings controls.
 func (w *Window) renderUserDock() {
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -193,6 +193,12 @@ func (w *Window) renderUserDockRow() {
 		snap := w.snapshot.Get()
 		switch {
 		case snap.Status == ts.StatusConnected:
+			if w.away.Get() {
+				if msg := strings.TrimSpace(w.awayMessage.Get()); msg != "" {
+					return "离开 · " + msg
+				}
+				return "离开"
+			}
 			if w.speakerMuted.Get() {
 				return "已静音"
 			}
@@ -205,6 +211,9 @@ func (w *Window) renderUserDockRow() {
 		case snap.Status == ts.StatusConnecting:
 			return "正在连接…"
 		default:
+			if w.away.Get() {
+				return "离开（未连接）"
+			}
 			return "离线"
 		}
 	}
@@ -219,7 +228,7 @@ func (w *Window) renderUserDockRow() {
 		ui.Row().Style(
 			s.Grow(1),
 			s.MinWidth(0),
-			s.Padding(3, 5, 3, 3),
+			s.Padding(3, 4, 3, 3),
 			s.Align(s.Center),
 			s.Gap(8),
 		).Children(func() {
@@ -244,6 +253,9 @@ func (w *Window) renderUserDockRow() {
 						snap := w.snapshot.Get()
 						switch {
 						case snap.Status == ts.StatusConnected:
+							if w.away.Get() {
+								return s.Palette.Warning
+							}
 							return colorOnlineGreen
 						case snap.Status == ts.StatusConnecting || snap.Reconnecting:
 							return s.Palette.Warning
@@ -255,30 +267,81 @@ func (w *Window) renderUserDockRow() {
 			})
 
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-				ui.Text(w.displayNickname).Style(
-					s.FontSize(13),
-					s.FontWeight(s.Semibold),
-					s.SingleLine(true),
-				)
-				ui.Text(statusText).Style(
-					s.FontSize(11),
-					s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
-				)
+				ui.Text(w.displayNickname).
+					TooltipTruncated().
+					Style(
+						s.FontSize(13),
+						s.FontWeight(s.Semibold),
+						s.SingleLine(true),
+					)
+				ui.Text(statusText).
+					TooltipTruncated().
+					Style(
+						s.FontSize(11),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+					)
 			})
 		})
 
-		// Right: Discord-style split mic pill, split headphones pill, and gear settings button.
+		// Right: Split AFK pill (left of mic), split mic pill, split headphones pill, and settings gear.
 		ui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
-			w.renderDockMicControl()
-			w.renderDockSpeakerControl()
+			w.renderDockAFKControl()
+
+			w.renderDockAudioControl(dockAudioControlConfig{
+				muted:         w.micMuted,
+				mutedLabel:    "取消闭麦",
+				unmutedLabel:  "闭麦",
+				iconNormal:    iconMic,
+				iconMuted:     iconMicOff,
+				arrowLabel:    "选择麦克风",
+				arrowTooltip:  "输入设备与输入音量",
+				popoverOpen:   w.micPopoverOpen,
+				onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
+				onTogglePop:   w.toggleMicPopover,
+				popoverConfig: quickAudioPopoverConfig{
+					deviceTitle:    "输入设备",
+					volumeTitle:    "输入音量",
+					activeName:     w.activeInputDeviceName,
+					devices:        w.quickInputDevices,
+					selectedIDSig:  w.quickInputID,
+					deviceMenuOpen: w.micDeviceMenuOpen,
+					volumeSig:      w.audioModal.inputVolume,
+					onSelectDevice: w.selectQuickInputDevice,
+					onVolumeChange: w.setInputVolume,
+				},
+			})
+
+			w.renderDockAudioControl(dockAudioControlConfig{
+				muted:         w.speakerMuted,
+				mutedLabel:    "取消静音",
+				unmutedLabel:  "静音",
+				iconNormal:    iconHeadphones,
+				iconMuted:     iconHeadphonesOff,
+				arrowLabel:    "选择扬声器",
+				arrowTooltip:  "输出设备与输出音量",
+				popoverOpen:   w.spkPopoverOpen,
+				onToggleMuted: func() { w.setSpeakerMuted(w.speakerMuted.Peek()) },
+				onTogglePop:   w.toggleSpkPopover,
+				popoverConfig: quickAudioPopoverConfig{
+					deviceTitle:    "输出设备",
+					volumeTitle:    "输出音量",
+					activeName:     w.activeOutputDeviceName,
+					devices:        w.quickOutputDevices,
+					selectedIDSig:  w.quickOutputID,
+					deviceMenuOpen: w.spkDeviceMenuOpen,
+					volumeSig:      w.audioModal.outputVolume,
+					onSelectDevice: w.selectQuickOutputDevice,
+					onVolumeChange: w.setOutputVolume,
+				},
+			})
 
 			ui.ButtonBase().
 				Label("音频设置").
 				Tooltip("语音和音频设置").
 				OnClick(w.openAudioSettings).
 				Style(
-					s.Width(30),
+					s.Width(28),
 					s.Height(30),
 					s.Radius(8),
 					s.Align(s.Center),
@@ -294,25 +357,37 @@ func (w *Window) renderUserDockRow() {
 	})
 }
 
-func (w *Window) renderDockMicControl() {
-	micLabel := func() string {
-		return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
+func (w *Window) renderDockAFKControl() {
+	afkLabel := func() string {
+		return ternaryString(w.away.Get(), "取消离开", "设为离开")
+	}
+	afkTooltip := func() string {
+		if w.away.Get() {
+			if msg := strings.TrimSpace(w.awayMessage.Get()); msg != "" {
+				return "当前已离开：" + msg + "（点击取消）"
+			}
+			return "当前已离开（点击取消）"
+		}
+		return "设为离开 (AFK)"
 	}
 
 	ui.Row().Style(
 		s.Height(30),
 		s.Radius(8),
 		s.Align(s.Center),
-		s.When(w.micMuted, s.Background(colorMutedPillBg)),
+		s.NoShrink(true),
+		s.When(w.away, s.Background(colorWarningSurface)),
 	).Children(func() {
-		ui.ToggleBase(w.micMuted).
-			Label(micLabel).
-			Tooltip(micLabel).
+		ui.ToggleBase(w.away).
+			Label(afkLabel).
+			Tooltip(afkTooltip).
 			OnChange(func() {
-				w.setMicrophoneMuted(w.micMuted.Peek())
+				w.afkPopoverOpen.Set(false)
+				w.afkEditingMsg.Set(false)
+				w.setAway(w.away.Peek(), "")
 			}).
 			Style(
-				s.Width(28),
+				s.Width(27),
 				s.Height(30),
 				s.Radius(8, 0, 0, 8),
 				s.Align(s.Center),
@@ -320,96 +395,316 @@ func (w *Window) renderDockMicControl() {
 				s.Hover(s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
-				ui.Icon(func() *ui.SVG {
-					if w.micMuted.Get() {
-						return iconMicOff
-					}
-					return iconMic
-				}).Style(
-					s.FontSize(15),
+				ui.Icon(iconAFK).Style(
+					s.FontSize(16),
 					s.TextColor(func() s.Color {
-						if w.micMuted.Get() {
-							return colorMutedIcon
+						if w.away.Get() {
+							return s.Palette.Warning
 						}
 						return s.Palette.TextMuted
 					}),
 				)
 			})
 
-		ui.Show(w.micMuted, func() {
+		ui.Show(w.away, func() {
 			ui.Box().Style(
 				s.Width(1),
 				s.Height(16),
-				s.Background(colorMutedIcon.Alpha(0.25)),
+				s.Background(s.Palette.Warning.Alpha(0.35)),
 			)
 		})
 
 		arrow := ui.ButtonBase().
-			Label("选择麦克风").
-			Tooltip("输入设备与输入音量").
-			OnClick(w.toggleMicPopover).
+			Label("离开状态菜单").
+			Tooltip("在线状态与离开消息").
+			OnClick(w.toggleAFKPopover).
 			Style(
-				s.Width(17),
+				s.Width(16),
 				s.Height(30),
 				s.Radius(0, 8, 8, 0),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Hover(s.Background(colorRowSelectFill)),
-				s.When(w.micPopoverOpen, s.Background(colorRowSelectFill)),
+				s.When(w.afkPopoverOpen, s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
 					s.Rotate(func() float32 {
-						if w.micPopoverOpen.Get() {
+						if w.afkPopoverOpen.Get() {
 							return 180
 						}
 						return 0
 					}),
 					s.TextColor(func() s.Color {
-						if w.micMuted.Get() {
-							return colorMutedIcon
+						if w.afkPopoverOpen.Get() {
+							return s.Palette.Accent
+						}
+						if w.away.Get() {
+							return s.Palette.Warning
 						}
 						return s.Palette.TextMuted
 					}),
 				)
 			})
 
-		ui.PopoverBase(arrow, w.micPopoverOpen, func(panel ui.Element) {
-			w.renderQuickAudioPopover(panel, quickAudioPopoverConfig{
-				deviceTitle:    "输入设备",
-				volumeTitle:    "输入音量",
-				activeName:     w.activeInputDeviceName,
-				devices:        w.quickInputDevices,
-				selectedIDSig:  w.quickInputID,
-				deviceMenuOpen: w.micDeviceMenuOpen,
-				volumeSig:      w.audioModal.inputVolume,
-				onSelectDevice: w.selectQuickInputDevice,
-				onVolumeChange: w.setInputVolume,
-			})
+		ui.PopoverBase(arrow, w.afkPopoverOpen, func(panel ui.Element) {
+			w.renderAFKPopover(panel)
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 	})
 }
 
-func (w *Window) renderDockSpeakerControl() {
-	speakerLabel := func() string {
-		return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
+func (w *Window) renderAFKPopover(panel ui.Element) {
+	panel.Style(
+		s.Width(272),
+		s.Padding(8),
+		s.Radius(10),
+		s.Background(colorUserDockBg),
+		s.BorderWidth(1),
+		s.BorderColor(colorUserDockBorder),
+		s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.36)}),
+	)
+
+	ui.Show(w.afkEditingMsg, func() {
+		w.renderAFKMessageEditorView()
+	}, func() {
+		w.renderAFKMenuMainView()
+	})
+}
+
+func (w *Window) renderAFKMenuMainView() {
+	toggleActionLabel := func() string {
+		if w.away.Get() {
+			return "取消离开状态"
+		}
+		if w.snapshot.Get().Status == ts.StatusConnected {
+			return "在当前服务器上设为离开"
+		}
+		return "设为离开"
+	}
+
+	ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Stretch)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8, 4, 8), s.Gap(3)).Children(func() {
+			ui.Text(func() string {
+				if w.away.Get() {
+					return "当前状态 · 离开"
+				}
+				return "在线状态"
+			}).Style(
+				s.FontSize(12),
+				s.FontWeight(s.Medium),
+				s.TextColor(func() s.Color {
+					if w.away.Get() {
+						return s.Palette.Warning
+					}
+					return s.Palette.TextMuted
+				}),
+			)
+
+			ui.Show(func() bool { return w.away.Get() && strings.TrimSpace(w.awayMessage.Get()) != "" }, func() {
+				ui.Text(func() string {
+					return "离开消息：" + w.awayMessage.Get()
+				}).Style(
+					s.FontSize(11.5),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			})
+		})
+
+		ui.ButtonBase().
+			Label(toggleActionLabel).
+			OnClick(func() {
+				next := !w.away.Peek()
+				w.afkPopoverOpen.Set(false)
+				w.setAway(next, "")
+			}).
+			Style(
+				s.Width(s.Fill),
+				s.Padding(9, 10),
+				s.Radius(7),
+				s.Align(s.Center),
+				s.Gap(10),
+				s.Hover(s.Background(colorElevatedHover)),
+				s.Pressed(s.Background(colorElevatedHover)),
+			).
+			Children(func() {
+				ui.Icon(iconAFK).Style(
+					s.FontSize(17),
+					s.NoShrink(true),
+					s.TextColor(func() s.Color {
+						if w.away.Get() {
+							return s.Palette.Warning
+						}
+						return s.Palette.Text
+					}),
+				)
+				ui.Text(toggleActionLabel).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.Grow(1))
+			})
+
+		ui.ButtonBase().
+			Label("设置离开消息").
+			OnClick(w.openAFKMessageEditor).
+			Style(
+				s.Width(s.Fill),
+				s.Padding(9, 10),
+				s.Radius(7),
+				s.Align(s.Center),
+				s.Gap(10),
+				s.Hover(s.Background(colorElevatedHover)),
+				s.Pressed(s.Background(colorElevatedHover)),
+			).
+			Children(func() {
+				ui.Icon(iconEdit).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+				ui.Text("设置离开消息").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.Grow(1))
+				ui.Icon(iconChevronRight).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+			})
+	})
+}
+
+func (w *Window) renderAFKMessageEditorView() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(4, 6), s.Gap(12), s.Align(s.Stretch)).Children(func() {
+		ui.ButtonBase().
+			Label("返回").
+			OnClick(func() { w.afkEditingMsg.Set(false) }).
+			Style(
+				s.Padding(4, 4),
+				s.Radius(6),
+				s.Align(s.Center),
+				s.Gap(6),
+				s.AlignSelf(s.Start),
+				s.Hover(s.Background(colorElevatedHover)),
+			).
+			Children(func() {
+				ui.Icon(iconChevronLeft).Style(s.FontSize(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+				ui.Text("返回").Style(s.FontSize(14), s.FontWeight(s.Semibold))
+			})
+
+		ui.Text("设置一条消息，让其他人知道您离开的原因。").Style(
+			s.FontSize(12.5),
+			s.LineHeight(1.4),
+			s.TextColor(s.Palette.TextMuted),
+		)
+
+		ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(36),
+			s.Padding(0, 8, 0, 12),
+			s.Radius(999),
+			s.Background(colorElevatedBg),
+			s.BorderWidth(1.5),
+			s.BorderColor(colorHairline),
+			s.FocusWithin(s.BorderColor(s.Palette.Accent)),
+			s.Align(s.Center),
+			s.Gap(6),
+		).Children(func() {
+			ui.TextInput(w.afkDraftMsg).
+				Placeholder("例如：吃饭中 / 马上回来").
+				OnSubmit(w.submitAFKMessage).
+				AutoFocus().
+				Label("离开消息").
+				FocusRing(false).
+				Style(
+					s.Grow(1),
+					s.Background(s.Transparent),
+					s.BorderWidth(0),
+					s.Padding(0),
+					s.FontSize(13),
+				)
+
+			ui.Show(func() bool { return w.afkDraftMsg.Get() != "" }, func() {
+				ui.ButtonBase().
+					Label("清空离开消息").
+					Tooltip("清空").
+					OnClick(func() { w.afkDraftMsg.Set("") }).
+					Style(
+						s.Width(22),
+						s.Height(22),
+						s.Radius(6),
+						s.Align(s.Center),
+						s.Justify(s.Center),
+						s.NoShrink(true),
+						s.Hover(s.Background(colorRowSelectFill)),
+					).
+					Children(func() {
+						ui.Icon(iconBackspace).Style(s.FontSize(14), s.TextColor(s.Palette.Accent))
+					})
+			})
+		})
+
+		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center)).Children(func() {
+			ui.ButtonBase().
+				Label("离开").
+				OnClick(w.submitAFKMessage).
+				Style(
+					s.Padding(6, 12),
+					s.Radius(6),
+					s.Hover(s.Background(colorElevatedHover)),
+				).
+				Children(func() {
+					ui.Text("离开").Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(s.Palette.Accent),
+					)
+				})
+
+			ui.Spacer()
+
+			ui.ButtonBase().
+				Label("取消").
+				OnClick(func() {
+					w.afkEditingMsg.Set(false)
+					w.afkPopoverOpen.Set(false)
+				}).
+				Style(
+					s.Padding(6, 12),
+					s.Radius(6),
+					s.Hover(s.Background(colorMutedPillBg)),
+				).
+				Children(func() {
+					ui.Text("取消").Style(
+						s.FontSize(13.5),
+						s.FontWeight(s.Semibold),
+						s.TextColor(colorMutedIcon),
+					)
+				})
+		})
+	})
+}
+
+type dockAudioControlConfig struct {
+	muted         *ui.Signal[bool]
+	mutedLabel    string
+	unmutedLabel  string
+	iconNormal    *ui.SVG
+	iconMuted     *ui.SVG
+	arrowLabel    string
+	arrowTooltip  string
+	popoverOpen   *ui.Signal[bool]
+	onToggleMuted func()
+	onTogglePop   func()
+	popoverConfig quickAudioPopoverConfig
+}
+
+func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
+	label := func() string {
+		return ternaryString(cfg.muted.Get(), cfg.mutedLabel, cfg.unmutedLabel)
 	}
 
 	ui.Row().Style(
 		s.Height(30),
 		s.Radius(8),
 		s.Align(s.Center),
-		s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
+		s.NoShrink(true),
+		s.When(cfg.muted, s.Background(colorMutedPillBg)),
 	).Children(func() {
-		ui.ToggleBase(w.speakerMuted).
-			Label(speakerLabel).
-			Tooltip(speakerLabel).
-			OnChange(func() {
-				w.setSpeakerMuted(w.speakerMuted.Peek())
-			}).
+		ui.ToggleBase(cfg.muted).
+			Label(label).
+			Tooltip(label).
+			OnChange(cfg.onToggleMuted).
 			Style(
-				s.Width(28),
+				s.Width(27),
 				s.Height(30),
 				s.Radius(8, 0, 0, 8),
 				s.Align(s.Center),
@@ -418,14 +713,14 @@ func (w *Window) renderDockSpeakerControl() {
 			).
 			Children(func() {
 				ui.Icon(func() *ui.SVG {
-					if w.speakerMuted.Get() {
-						return iconHeadphonesOff
+					if cfg.muted.Get() {
+						return cfg.iconMuted
 					}
-					return iconHeadphones
+					return cfg.iconNormal
 				}).Style(
 					s.FontSize(15),
 					s.TextColor(func() s.Color {
-						if w.speakerMuted.Get() {
+						if cfg.muted.Get() {
 							return colorMutedIcon
 						}
 						return s.Palette.TextMuted
@@ -433,7 +728,7 @@ func (w *Window) renderDockSpeakerControl() {
 				)
 			})
 
-		ui.Show(w.speakerMuted, func() {
+		ui.Show(cfg.muted, func() {
 			ui.Box().Style(
 				s.Width(1),
 				s.Height(16),
@@ -442,29 +737,29 @@ func (w *Window) renderDockSpeakerControl() {
 		})
 
 		arrow := ui.ButtonBase().
-			Label("选择扬声器").
-			Tooltip("输出设备与输出音量").
-			OnClick(w.toggleSpkPopover).
+			Label(cfg.arrowLabel).
+			Tooltip(cfg.arrowTooltip).
+			OnClick(cfg.onTogglePop).
 			Style(
-				s.Width(17),
+				s.Width(16),
 				s.Height(30),
 				s.Radius(0, 8, 8, 0),
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Hover(s.Background(colorRowSelectFill)),
-				s.When(w.spkPopoverOpen, s.Background(colorRowSelectFill)),
+				s.When(cfg.popoverOpen, s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
 					s.Rotate(func() float32 {
-						if w.spkPopoverOpen.Get() {
+						if cfg.popoverOpen.Get() {
 							return 180
 						}
 						return 0
 					}),
 					s.TextColor(func() s.Color {
-						if w.speakerMuted.Get() {
+						if cfg.muted.Get() {
 							return colorMutedIcon
 						}
 						return s.Palette.TextMuted
@@ -472,18 +767,8 @@ func (w *Window) renderDockSpeakerControl() {
 				)
 			})
 
-		ui.PopoverBase(arrow, w.spkPopoverOpen, func(panel ui.Element) {
-			w.renderQuickAudioPopover(panel, quickAudioPopoverConfig{
-				deviceTitle:    "输出设备",
-				volumeTitle:    "输出音量",
-				activeName:     w.activeOutputDeviceName,
-				devices:        w.quickOutputDevices,
-				selectedIDSig:  w.quickOutputID,
-				deviceMenuOpen: w.spkDeviceMenuOpen,
-				volumeSig:      w.audioModal.outputVolume,
-				onSelectDevice: w.selectQuickOutputDevice,
-				onVolumeChange: w.setOutputVolume,
-			})
+		ui.PopoverBase(arrow, cfg.popoverOpen, func(panel ui.Element) {
+			w.renderQuickAudioPopover(panel, cfg.popoverConfig)
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 	})
 }
@@ -612,32 +897,7 @@ func renderQuickDeviceSubmenu(panel ui.Element, cfg quickAudioPopoverConfig) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(306)).Children(func() {
 		ui.RadioGroup(func() {
 			ui.Dynamic(func() {
-				devices := cfg.devices.Get()
-				curID := cfg.selectedIDSig.Get()
-
-				items := make([]deviceOption, 0, len(devices)+2)
-				items = append(items, deviceOption{
-					id:    "",
-					label: defaultDeviceMenuLabel(devices),
-				})
-				foundSelected := curID == ""
-				for _, dev := range devices {
-					label := strings.TrimSpace(dev.Name)
-					if label == "" {
-						label = dev.ID
-					}
-					items = append(items, deviceOption{id: dev.ID, label: label})
-					if curID != "" && dev.ID == curID {
-						foundSelected = true
-					}
-				}
-				if !foundSelected {
-					items = append(items, deviceOption{
-						id:    curID,
-						label: curID + " (当前不可用)",
-					})
-				}
-
+				items := deviceMenuItems(cfg.devices.Get(), cfg.selectedIDSig.Get())
 				for _, opt := range items {
 					id := opt.id
 					label := opt.label

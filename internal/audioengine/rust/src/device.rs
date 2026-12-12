@@ -248,15 +248,11 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
             {
                 let muted = shared.output_muted.load(Ordering::Relaxed);
                 let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
-                let produced = mixer.mix_into(&mut mix_buf, muted, auto_leveling, &shared.stats);
+                let out_vol = shared.output_volume();
+                let produced =
+                    mixer.mix_into(&mut mix_buf, muted, auto_leveling, out_vol, &shared.stats);
                 if produced {
                     produced_any = true;
-                    let out_vol = shared.output_volume();
-                    if (out_vol - 1.0).abs() > 1e-4 {
-                        for sample in &mut mix_buf {
-                            *sample = (*sample * out_vol).clamp(-1.0, 1.0);
-                        }
-                    }
                     let _ = prod.push_slice(&mix_buf);
                 } else {
                     break;

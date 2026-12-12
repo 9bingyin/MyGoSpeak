@@ -48,6 +48,8 @@ type ServerSnapshot struct {
 	HasRoundTrip    bool
 	MicrophoneMuted bool
 	SpeakerMuted    bool
+	Away            bool
+	AwayMessage     string
 	Speaking        map[ts.ClientID]bool
 	SpeakerLevels   map[ts.ClientID]audioengine.SpeakerLevel
 	Messages        []ChatMessage

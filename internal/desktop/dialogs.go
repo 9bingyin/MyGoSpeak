@@ -10,6 +10,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -448,9 +449,7 @@ func (w *Window) renderSettingsVoiceTab() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 					ui.Text("麦克风").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					ui.Select(w.audioModal.selectedInputLabel, w.audioModal.inputLabels).
-						OnChange(w.applyAudioModalSettings).
-						Style(s.Width(s.Fill))
+					w.renderDeviceSelect("麦克风", w.quickInputID, w.quickInputDevices, w.activeInputDeviceName)
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -472,9 +471,7 @@ func (w *Window) renderSettingsVoiceTab() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 					ui.Text("扬声器").Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-					ui.Select(w.audioModal.selectedOutputLabel, w.audioModal.outputLabels).
-						OnChange(w.applyAudioModalSettings).
-						Style(s.Width(s.Fill))
+					w.renderDeviceSelect("扬声器", w.quickOutputID, w.quickOutputDevices, w.activeOutputDeviceName)
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
@@ -654,6 +651,79 @@ func (w *Window) renderSettingsAboutTab() {
 					ui.Text(r.value).Selectable().Style(s.FontSize(13), s.Grow(1))
 				})
 			}
+		})
+	})
+}
+
+func (w *Window) renderDeviceSelect(
+	label string,
+	selectedID *ui.Signal[string],
+	devices *ui.Signal[[]audioengine.Device],
+	activeName func() string,
+) {
+	sel := ui.SelectBase(selectedID)
+	sel.Trigger.
+		Label(label).
+		OnChange(w.applyAudioModalSettings).
+		Style(
+			s.Width(s.Fill),
+			s.Height(36),
+			s.Padding(0, 10, 0, 12),
+			s.Radius(7),
+			s.Background(colorElevatedBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorHairline),
+			s.Hover(s.Background(colorElevatedHover)),
+			s.Align(s.Center),
+			s.Gap(8),
+		).
+		Children(func() {
+			ui.Text(activeName).
+				TooltipTruncated().
+				Style(
+					s.FontSize(13),
+					s.SingleLine(true),
+					s.Grow(1),
+				)
+			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		})
+
+	sel.Popup(func(panel ui.Element) {
+		panel.Style(
+			s.Padding(5),
+			s.Radius(8),
+			s.MaxHeight(260),
+			s.Background(colorUserDockBg),
+			s.BorderWidth(1),
+			s.BorderColor(colorUserDockBorder),
+			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.34)}),
+		)
+
+		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(248)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
+				ui.Dynamic(func() {
+					items := deviceMenuItems(devices.Get(), selectedID.Get())
+					for _, opt := range items {
+						id := opt.id
+						name := opt.label
+						sel.Item(id).
+							Label(name).
+							Style(
+								s.Width(s.Fill),
+								s.Padding(8, 10),
+								s.Radius(6),
+								s.Align(s.Center),
+								s.Gap(8),
+								s.Hover(s.Background(colorElevatedHover)),
+								s.Focused(s.Background(colorElevatedHover)),
+								s.Checked(s.Background(colorActiveChannelFill)),
+							).
+							Children(func() {
+								ui.Text(name).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+							})
+					}
+				})
+			})
 		})
 	})
 }

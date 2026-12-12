@@ -21,6 +21,11 @@ type sentRecord struct {
 	body   string
 }
 
+type awayRecord struct {
+	away    bool
+	message string
+}
+
 type fakeService struct {
 	mu           sync.Mutex
 	snapshot     teamspeak.ServerSnapshot
@@ -31,23 +36,28 @@ type fakeService struct {
 	sentMessages []sentRecord
 	micChanges   []bool
 	spkChanges   []bool
+	awayChanges  []awayRecord
 	moveCalls    []ts.ChannelID
 	sendErr      error
 
-	connectedCh chan struct{}
-	sentCh      chan struct{}
-	micCh       chan struct{}
-	spkCh       chan struct{}
+	connectedCh  chan struct{}
+	sentCh       chan struct{}
+	sendFailedCh chan struct{}
+	micCh        chan struct{}
+	spkCh        chan struct{}
+	awayCh       chan awayRecord
 }
 
 func newFakeService(initial teamspeak.ServerSnapshot) *fakeService {
 	return &fakeService{
-		snapshot:    initial,
-		listeners:   make(map[uint64]func(teamspeak.ServerSnapshot)),
-		connectedCh: make(chan struct{}, 4),
-		sentCh:      make(chan struct{}, 4),
-		micCh:       make(chan struct{}, 4),
-		spkCh:       make(chan struct{}, 4),
+		snapshot:     initial,
+		listeners:    make(map[uint64]func(teamspeak.ServerSnapshot)),
+		connectedCh:  make(chan struct{}, 4),
+		sentCh:       make(chan struct{}, 4),
+		sendFailedCh: make(chan struct{}, 4),
+		micCh:        make(chan struct{}, 4),
+		spkCh:        make(chan struct{}, 4),
+		awayCh:       make(chan awayRecord, 8),
 	}
 }
 
@@ -139,6 +149,10 @@ func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMes
 	if f.sendErr != nil {
 		err := f.sendErr
 		f.mu.Unlock()
+		select {
+		case f.sendFailedCh <- struct{}{}:
+		default:
+		}
 		return err
 	}
 	f.sentMessages = append(f.sentMessages, sentRecord{target: target, peerID: peerID, body: message})
@@ -187,6 +201,23 @@ func (f *fakeService) SetSpeakerMuted(_ context.Context, muted bool) error {
 	f.publish(snap)
 	select {
 	case f.spkCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (f *fakeService) SetAway(_ context.Context, away bool, message string) error {
+	f.mu.Lock()
+	rec := awayRecord{away: away, message: message}
+	f.awayChanges = append(f.awayChanges, rec)
+	snap := f.snapshot
+	snap.Away = away
+	snap.AwayMessage = message
+	f.mu.Unlock()
+
+	f.publish(snap)
+	select {
+	case f.awayCh <- rec:
 	default:
 	}
 	return nil
@@ -367,31 +398,52 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 }
 
 type fakeAudioSettingsService struct {
-	mu           sync.Mutex
-	settings     storage.AudioSettings
-	stats        audioengine.Stats
-	inputs       []audioengine.Device
-	outputs      []audioengine.Device
-	applyErr     error
-	loadedCh     chan struct{}
-	appliedCh    chan storage.AudioSettings
-	audioApps    []audioengine.AudioApp
-	audioAppsErr error
-	appAudioID   string
-	appAudioVol  float64
-	appLoadedCh  chan struct{}
-	appStartedCh chan string
-	appStoppedCh chan struct{}
-	appVolCh     chan float64
-	startBlockCh chan struct{}
-	appAudioCb   func(string)
+	mu             sync.Mutex
+	settings       storage.AudioSettings
+	stats          audioengine.Stats
+	inputs         []audioengine.Device
+	inputSnapshots [][]audioengine.Device
+	inputDelay     time.Duration
+	inputCalls     int
+	outputs        []audioengine.Device
+	applyErr       error
+	applyErrOnce   bool
+	applyBlockCh   chan struct{}
+	applyStarted   chan struct{}
+	loadedCh       chan struct{}
+	appliedCh      chan storage.AudioSettings
+	audioApps      []audioengine.AudioApp
+	audioAppsErr   error
+	appAudioID     string
+	appAudioVol    float64
+	appLoadedCh    chan struct{}
+	appStartedCh   chan string
+	appStoppedCh   chan struct{}
+	appVolCh       chan float64
+	startBlockCh   chan struct{}
+	appAudioCb     func(string)
 }
 
 func (f *fakeAudioSettingsService) InputDevices() ([]audioengine.Device, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if len(f.inputs) > 0 {
-		return f.inputs, nil
+	delay := f.inputDelay
+	idx := f.inputCalls
+	f.inputCalls++
+	var inputs []audioengine.Device
+	if len(f.inputSnapshots) > 0 {
+		if idx >= len(f.inputSnapshots) {
+			idx = len(f.inputSnapshots) - 1
+		}
+		inputs = f.inputSnapshots[idx]
+	} else {
+		inputs = f.inputs
+	}
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if len(inputs) > 0 {
+		return inputs, nil
 	}
 	return []audioengine.Device{{ID: "mic-1", Name: "USB Mic", IsDefault: true}}, nil
 }
@@ -413,8 +465,25 @@ func (f *fakeAudioSettingsService) Settings() storage.AudioSettings {
 
 func (f *fakeAudioSettingsService) ApplySettings(s storage.AudioSettings) error {
 	f.mu.Lock()
+	started := f.applyStarted
+	block := f.applyBlockCh
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		<-block
+	}
+	f.mu.Lock()
 	if f.applyErr != nil {
 		err := f.applyErr
+		if f.applyErrOnce {
+			f.applyErr = nil
+			f.applyErrOnce = false
+		}
 		f.mu.Unlock()
 		return err
 	}
@@ -654,27 +723,185 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 }
 
-func TestBuildDeviceOptionsDisambiguatesNamesAndPreservesOfflineSelection(t *testing.T) {
-	devices := []audioengine.Device{
-		{ID: "usb-a", Name: "USB Audio"},
-		{ID: "usb-b", Name: "USB Audio"},
+func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
+	audioSvc := &fakeAudioSettingsService{
+		settings: storage.DefaultAudioSettings(),
+		inputs: []audioengine.Device{
+			{ID: "id-1", Name: "Mic"},
+			{ID: "id-2", Name: "Mic"},
+			{ID: "id-3", Name: "Mic #2"},
+		},
+		outputs:   []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}},
+		loadedCh:  make(chan struct{}, 4),
+		appliedCh: make(chan storage.AudioSettings, 4),
 	}
 
-	opts, labels, selected := buildDeviceOptions(devices, "usb-b")
-	if len(labels) != 3 {
-		t.Fatalf("expected 3 options, got %v", labels)
+	win, tester, flush := newTestHarness(t, svc, nil)
+	win.SetAudioControls(audioSvc, nil)
+	flush()
+
+	if err := tester.Click("音频设置"); err != nil {
+		t.Fatalf("open audio settings: %v", err)
 	}
-	if labels[1] == labels[2] {
-		t.Fatalf("expected duplicate device names to be disambiguated, got %v", labels)
-	}
-	if gotID := resolveDeviceID(opts, selected); gotID != "usb-b" {
-		t.Fatalf("expected selected ID usb-b, got %q", gotID)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if len(win.quickInputDevices.Peek()) == 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Saved offline device must remain bound to its original ID instead of resetting to "".
-	optsOffline, _, selectedOffline := buildDeviceOptions(devices, "missing-mic")
-	if gotID := resolveDeviceID(optsOffline, selectedOffline); gotID != "missing-mic" {
-		t.Fatalf("expected offline device ID preserved, got %q", gotID)
+	// Open the native SelectBase dropdown for Microphone:
+	// "Mic", "Mic", "Mic #2" must all have distinct display labels and bind their exact IDs.
+	if err := tester.Click("麦克风"); err != nil {
+		t.Fatalf("open mic SelectBase popup: %v", err)
+	}
+	if err := tester.Click("Mic #2 #2"); err != nil {
+		t.Fatalf("choose 3rd device option (Mic #2 #2 -> id-3): %v", err)
+	}
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.InputDeviceID != "id-3" {
+			t.Fatalf("expected InputDeviceID=id-3 for 3rd device, got %q", got.InputDeviceID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ApplySettings(id-3)")
+	}
+	flush()
+
+	// Picking the 2nd duplicate "Mic" (displayed as "Mic #2") must bind id-2.
+	if err := tester.Click("麦克风"); err != nil {
+		t.Fatalf("reopen mic SelectBase popup: %v", err)
+	}
+	if err := tester.Click("Mic #2"); err != nil {
+		t.Fatalf("choose 2nd device option (Mic #2 -> id-2): %v", err)
+	}
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.InputDeviceID != "id-2" {
+			t.Fatalf("expected InputDeviceID=id-2 for 2nd device, got %q", got.InputDeviceID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for ApplySettings(id-2)")
+	}
+
+	// Saved offline device ID must remain represented in deviceMenuItems instead of resetting.
+	items := deviceMenuItems(audioSvc.inputs, "missing-mic")
+	foundOffline := false
+	for _, it := range items {
+		if it.id == "missing-mic" {
+			foundOffline = true
+		}
+	}
+	if !foundOffline {
+		t.Fatalf("expected offline device ID missing-mic preserved in deviceMenuItems, got %+v", items)
+	}
+}
+
+func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotRevert(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
+	blockCh := make(chan struct{})
+	audioSvc := &fakeAudioSettingsService{
+		settings: storage.DefaultAudioSettings(),
+		inputSnapshots: [][]audioengine.Device{
+			{{ID: "mic-1", Name: "PD200X", IsDefault: true}},
+			{
+				{ID: "mic-1", Name: "PD200X", IsDefault: true},
+				{ID: "mic-2", Name: "Second Refresh Mic"},
+			},
+		},
+		inputDelay:   30 * time.Millisecond,
+		outputs:      []audioengine.Device{{ID: "spk-1", Name: "Fosi SK02", IsDefault: true}},
+		applyBlockCh: blockCh,
+		applyStarted: make(chan struct{}, 4),
+		appliedCh:    make(chan storage.AudioSettings, 8),
+	}
+
+	win, tester, flush := newTestHarness(t, svc, nil)
+	win.SetAudioControls(audioSvc, nil)
+	flush()
+
+	// 1. Open mic popover (first device refresh) and wait for its result to land in UI.
+	if err := tester.Click("选择麦克风"); err != nil {
+		t.Fatalf("open mic popover: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if len(win.quickInputDevices.Peek()) == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(win.quickInputDevices.Peek()) != 1 {
+		t.Fatalf("expected first device refresh to populate 1 device")
+	}
+
+	sliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输入音量")
+	if !ok {
+		t.Fatalf("expected input volume slider")
+	}
+	sliderRect := sliderInfo.Bounds
+	tester.ClickAt(ui.Point{X: sliderRect.X + sliderRect.W*0.75, Y: sliderRect.Y + sliderRect.H/2})
+	flush()
+	adjustedVol := win.audioModal.inputVolume.Peek()
+	if adjustedVol < 1.3 || adjustedVol > 1.7 {
+		t.Fatalf("expected slider UI click near 1.5, got %.2f", adjustedVol)
+	}
+
+	select {
+	case <-audioSvc.applyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected blocked ApplySettings to start")
+	}
+
+	// Close and reopen mic popover -> wait until the 2nd (delayed) refresh ACTUALLY lands
+	// in quickInputDevices (length becomes 2) while svc.Settings() is still 1.0!
+	if err := tester.Click("选择麦克风"); err != nil {
+		t.Fatalf("close mic popover: %v", err)
+	}
+	if err := tester.Click("选择麦克风"); err != nil {
+		t.Fatalf("reopen mic popover: %v", err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		flush()
+		if len(win.quickInputDevices.Peek()) == 2 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(win.quickInputDevices.Peek()) != 2 {
+		t.Fatalf("expected second delayed device refresh to land 2 devices in UI")
+	}
+	if got := win.audioModal.inputVolume.Peek(); got != adjustedVol {
+		t.Fatalf("device refresh clobbered in-flight volume: want %.2f, got %.2f", adjustedVol, got)
+	}
+
+	// 2. Make the blocked ApplySettings fail once, AND queue a newer volume edit before releasing it:
+	// the stale failure must NOT overwrite the newer UI volume.
+	audioSvc.mu.Lock()
+	audioSvc.applyErr = errors.New("transient device busy")
+	audioSvc.applyErrOnce = true
+	audioSvc.applyBlockCh = nil
+	audioSvc.mu.Unlock()
+
+	win.setInputVolume(0.5)
+	close(blockCh)
+
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.InputVolume != 0.5 {
+			t.Fatalf("expected newer volume 0.5 applied after stale error, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for newer volume ApplySettings")
+	}
+	flush()
+	if got := win.audioModal.inputVolume.Peek(); got != 0.5 {
+		t.Fatalf("stale error reverted newer volume: want 0.5, got %.2f", got)
 	}
 }
 
@@ -692,8 +919,22 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 		t.Fatalf("must not render removed server chat scope tab")
 	}
 
-	win.composerText.Set("unsent draft")
-	win.sendCurrentMessage()
+	// Drive send failure strictly via UI input + Send button click.
+	if err := tester.Focus("发送消息"); err != nil {
+		t.Fatalf("focus composer: %v", err)
+	}
+	tester.Type("unsent draft")
+	flush()
+	if err := tester.Click("发送"); err != nil {
+		t.Fatalf("click send button: %v", err)
+	}
+
+	// Must confirm SendMessage was actually invoked and returned an error.
+	select {
+	case <-svc.sendFailedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected SendMessage to be called and fail")
+	}
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -705,6 +946,82 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 	}
 	if got := win.composerText.Peek(); got != "unsent draft" {
 		t.Fatalf("expected failed send to restore draft, got %q", got)
+	}
+}
+
+func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		SessionGen: 1,
+		Status:     ts.StatusConnected,
+		Nickname:   "Alice",
+	})
+	win, tester, flush := newTestHarness(t, svc, nil)
+
+	if err := tester.Focus("发送消息"); err != nil {
+		t.Fatalf("focus composer: %v", err)
+	}
+	tester.Type("keep focus")
+	flush()
+	if !tester.Focused("发送消息") {
+		t.Fatalf("expected composer focused before sidebar toggle")
+	}
+
+	// Click actual toolbar button (with KeepFocus) -> composer must keep focus.
+	if err := tester.Click("隐藏侧边栏"); err != nil {
+		t.Fatalf("click hide sidebar button: %v", err)
+	}
+	if win.sidebarOpen.Peek() {
+		t.Fatalf("expected sidebar closed")
+	}
+	if !tester.Focused("发送消息") {
+		t.Fatalf("clicking hide sidebar button stole composer focus")
+	}
+
+	if err := tester.Click("显示侧边栏"); err != nil {
+		t.Fatalf("click show sidebar button: %v", err)
+	}
+	if !win.sidebarOpen.Peek() {
+		t.Fatalf("expected sidebar reopened")
+	}
+	if !tester.Focused("发送消息") {
+		t.Fatalf("clicking show sidebar button stole composer focus")
+	}
+
+	// Splitter exposes RoleSplitter with Range and keyboard resizing, and enforces main min width at 800px.
+	splitter, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度")
+	if !ok {
+		t.Fatalf("expected RoleSplitter for sidebar resizer")
+	}
+	if splitter.Min != float64(minSidebarWidth) || splitter.Max != float64(maxSidebarWidth) || splitter.Step != float64(sidebarResizeStep) {
+		t.Fatalf("unexpected splitter range/step: min=%v max=%v step=%v", splitter.Min, splitter.Max, splitter.Step)
+	}
+	if err := tester.Focus("调整侧边栏宽度"); err != nil {
+		t.Fatalf("focus splitter: %v", err)
+	}
+	beforeW := win.sidebarWidth.Peek()
+	tester.Key(0, ui.KeyRight)
+	flush()
+	if gotW := win.sidebarWidth.Peek(); gotW != beforeW+sidebarResizeStep {
+		t.Fatalf("expected KeyRight to widen sidebar by %.0f, got %.0f -> %.0f", sidebarResizeStep, beforeW, gotW)
+	}
+
+	// Grow sidebar to 480px, then shrink window to 800px:
+	// main workspace must stay >= 400px, splitter a11y Now must report effective 399px,
+	// and the very first KeyLeft press must shrink immediately to 389px.
+	tester.Key(0, ui.KeyEnd)
+	flush()
+	tester.Resize(800, 600)
+	flush()
+	if toolbar, ok := tester.AccessByRole(ui.RoleToolbar, "主工具栏"); !ok || toolbar.Bounds.W < minMainWorkspaceWidth {
+		t.Fatalf("expected main workspace preserved at >=%.0fpx in 800px window, got toolbar=%+v", minMainWorkspaceWidth, toolbar.Bounds)
+	}
+	if sp, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度"); !ok || sp.Now != 399 || sp.Max != 399 || sp.Step != float64(sidebarResizeStep) {
+		t.Fatalf("expected splitter a11y Now=399 Max=399 Step=%v in 800px window, got %+v", sidebarResizeStep, sp)
+	}
+	tester.Key(0, ui.KeyLeft)
+	flush()
+	if sp, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度"); !ok || sp.Now != 389 {
+		t.Fatalf("expected first KeyLeft from 399px to move immediately to 389px, got %+v", sp)
 	}
 }
 
@@ -1016,9 +1333,15 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 		}
 	}
 
-	// Sidebar search filters bookmarks live.
-	win.sidebarSearch.Set("beta")
+	// Sidebar search filters bookmarks live via actual SearchField UI typing.
+	if err := tester.Focus("搜索书签或连接服务器"); err != nil {
+		t.Fatalf("focus sidebar search field: %v", err)
+	}
+	tester.Type("beta")
 	flush()
+	if got := win.sidebarSearch.Peek(); got != "beta" {
+		t.Fatalf("expected SearchField typing to update sidebarSearch, got %q", got)
+	}
 	filtered := win.filteredBookmarks()
 	if len(filtered) != 1 || filtered[0].ID != "bm-2" {
 		t.Fatalf("expected sidebar search 'beta' to match only bm-2, got %+v", filtered)
@@ -1127,20 +1450,22 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("expected input device submenu to close after selection")
 	}
 
-	// Adjust input volume (150%) and confirm live apply + percentage text.
-	win.setInputVolume(1.5)
+	// Adjust input volume via actual Slider UI interaction and confirm live apply.
+	inSliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输入音量")
+	if !ok {
+		t.Fatalf("expected input volume slider in mic popover")
+	}
+	inSlider := inSliderInfo.Bounds
+	tester.ClickAt(ui.Point{X: inSlider.X + inSlider.W*0.75, Y: inSlider.Y + inSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputVolume != 1.5 {
-			t.Fatalf("expected InputVolume=1.5, got %+v", got)
+		if got.InputVolume < 1.3 || got.InputVolume > 1.7 {
+			t.Fatalf("expected InputVolume near 1.5 from slider UI click, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for input volume ApplySettings")
 	}
 	flush()
-	if _, ok := tester.Find("150%"); !ok {
-		t.Fatalf("expected 150%% input volume readout in mic popover")
-	}
 
 	// Click "语音设置" -> must close popover and jump straight to Settings Modal (Voice tab).
 	if err := tester.Click("语音设置"); err != nil {
@@ -1182,17 +1507,121 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for output device ApplySettings")
 	}
-	win.setOutputVolume(0.75)
+	outSliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输出音量")
+	if !ok {
+		t.Fatalf("expected output volume slider in speaker popover")
+	}
+	outSlider := outSliderInfo.Bounds
+	tester.ClickAt(ui.Point{X: outSlider.X + outSlider.W*0.375, Y: outSlider.Y + outSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.OutputVolume != 0.75 {
-			t.Fatalf("expected OutputVolume=0.75, got %+v", got)
+		if got.OutputVolume < 0.55 || got.OutputVolume > 0.95 {
+			t.Fatalf("expected OutputVolume near 0.75 from slider UI click, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for output volume ApplySettings")
 	}
 	flush()
-	if _, ok := tester.Find("75%"); !ok {
-		t.Fatalf("expected 75%% output volume readout in speaker popover")
+}
+
+func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{
+		Address:  "voice.example.com",
+		Nickname: "Bingyin",
+		Status:   ts.StatusConnected,
+	})
+	win, tester, flush := newTestHarness(t, svc, nil)
+
+	// Verify AFK control sits directly to the LEFT of the Mic control in the bottom-left dock.
+	afkRect, okAFK := tester.Find("设为离开")
+	micRect, okMic := tester.Find("闭麦")
+	if !okAFK || !okMic {
+		t.Fatalf("expected both AFK and Mic dock toggles visible")
+	}
+	if afkRect.X >= micRect.X || afkRect.Y != micRect.Y {
+		t.Fatalf("expected AFK toggle to the left of Mic on the same row: afk=%+v mic=%+v", afkRect, micRect)
+	}
+
+	// 1. Open AFK popover -> main menu view.
+	if err := tester.Click("离开状态菜单"); err != nil {
+		t.Fatalf("open afk popover: %v", err)
+	}
+	if !win.afkPopoverOpen.Peek() {
+		t.Fatalf("expected afk popover open")
+	}
+	for _, want := range []string{"在线状态", "在当前服务器上设为离开", "设置离开消息"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q in AFK main popover", want)
+		}
+	}
+
+	// 2. Navigate to away message editor view and type + submit a custom away message via UI.
+	if err := tester.Click("设置离开消息"); err != nil {
+		t.Fatalf("open away message editor: %v", err)
+	}
+	if !win.afkEditingMsg.Peek() {
+		t.Fatalf("expected afk message editor view active")
+	}
+	for _, want := range []string{"返回", "设置一条消息，让其他人知道您离开的原因。", "离开", "取消"} {
+		if _, ok := tester.Find(want); !ok {
+			t.Fatalf("expected %q in AFK message editor", want)
+		}
+	}
+
+	tester.Type("吃饭中")
+	flush()
+	if err := tester.Click("离开"); err != nil {
+		t.Fatalf("submit away message: %v", err)
+	}
+	select {
+	case rec := <-svc.awayCh:
+		if !rec.away || rec.message != "吃饭中" {
+			t.Fatalf("expected SetAway(true, 吃饭中), got %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SetAway(true)")
+	}
+	flush()
+	if win.afkPopoverOpen.Peek() {
+		t.Fatalf("expected afk popover to close after submitting away message")
+	}
+	if _, ok := tester.Find("离开 · 吃饭中"); !ok {
+		t.Fatalf("expected user dock status to display away message")
+	}
+
+	// 3. Reopen popover while away -> should show active away status and "取消离开状态".
+	if err := tester.Click("离开状态菜单"); err != nil {
+		t.Fatalf("reopen afk popover: %v", err)
+	}
+	if _, ok := tester.Find("取消离开状态"); !ok {
+		t.Fatalf("expected '取消离开状态' action while away")
+	}
+	if err := tester.Click("取消离开状态"); err != nil {
+		t.Fatalf("clear away via popover: %v", err)
+	}
+	select {
+	case rec := <-svc.awayCh:
+		if rec.away || rec.message != "" {
+			t.Fatalf("expected SetAway(false, \"\"), got %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for SetAway(false)")
+	}
+	flush()
+	if _, ok := tester.Find("在线"); !ok {
+		t.Fatalf("expected user dock status back to 在线 after clearing away")
+	}
+
+	// 4. Direct one-click toggle on the AFK icon button.
+	if err := tester.Click("设为离开"); err != nil {
+		t.Fatalf("direct click AFK toggle: %v", err)
+	}
+	select {
+	case rec := <-svc.awayCh:
+		if !rec.away || rec.message != "" {
+			t.Fatalf("expected direct toggle SetAway(true, \"\"), got %+v", rec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for direct AFK toggle")
 	}
 }

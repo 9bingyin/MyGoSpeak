@@ -8,7 +8,9 @@ import (
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 )
 
@@ -93,5 +95,502 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 	}
 	if snap := sess.Snapshot(); snap.Status != ts.StatusDisconnected {
 		t.Fatalf("expected StatusDisconnected after cancel, got %v", snap.Status)
+	}
+}
+
+type fakeVoiceController struct {
+	mu       sync.Mutex
+	micMuted bool
+	spkMuted bool
+	delay    time.Duration
+	events   []string
+	onDetach func()
+}
+
+func (f *fakeVoiceController) record(ev string) {
+	f.mu.Lock()
+	f.events = append(f.events, ev)
+	f.mu.Unlock()
+}
+
+func (f *fakeVoiceController) AttachClient(*tsclient.Client) {}
+func (f *fakeVoiceController) DetachClient(*tsclient.Client) {
+	if f.onDetach != nil {
+		f.onDetach()
+	}
+	f.record("detach")
+}
+func (f *fakeVoiceController) SetMicrophoneMuted(muted bool) {
+	if f.delay > 0 {
+		time.Sleep(f.delay)
+	}
+	f.mu.Lock()
+	f.micMuted = muted
+	if muted {
+		f.events = append(f.events, "mic:true")
+	} else {
+		f.events = append(f.events, "mic:false")
+	}
+	f.mu.Unlock()
+}
+func (f *fakeVoiceController) SetSpeakerMuted(muted bool) {
+	f.mu.Lock()
+	f.spkMuted = muted
+	f.mu.Unlock()
+}
+func (f *fakeVoiceController) SetCallbacks(func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel), func(error)) {
+}
+func (f *fakeVoiceController) Close() error { return nil }
+
+func TestSessionConcurrentAFKAndMicMuteConvergesVoiceState(t *testing.T) {
+	vc := &fakeVoiceController{delay: time.Millisecond}
+	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			_ = sess.SetMicrophoneMuted(ctx, i%2 == 0)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 30 {
+			_ = sess.SetAway(ctx, i%2 == 0, "busy")
+		}
+	}()
+	wg.Wait()
+
+	snap := sess.Snapshot()
+	wantMuted := snap.MicrophoneMuted || snap.Away
+	vc.mu.Lock()
+	gotMuted := vc.micMuted
+	vc.mu.Unlock()
+	if gotMuted != wantMuted {
+		t.Fatalf("voice mic mute diverged from session state: away=%v mic=%v voiceMuted=%v", snap.Away, snap.MicrophoneMuted, gotMuted)
+	}
+}
+
+func TestSessionAwayClearedOnDisconnectAndServerSwitch(t *testing.T) {
+	vc := &fakeVoiceController{}
+	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	ctx := context.Background()
+
+	// Explicit Disconnect clears local away status & message and unmutes voice.
+	if err := sess.SetAway(ctx, true, "午休中"); err != nil {
+		t.Fatalf("SetAway: %v", err)
+	}
+	if err := sess.Disconnect(ctx); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	snap := sess.Snapshot()
+	if snap.Away || snap.AwayMessage != "" {
+		t.Fatalf("expected Disconnect to clear away state, got %+v", snap)
+	}
+	if vc.micMuted {
+		t.Fatalf("expected Disconnect clearing away to restore unmuted mic")
+	}
+
+	// Switching from Server A to Server B must clear away status before connecting to B.
+	sess.mu.Lock()
+	sess.hasLastParams = true
+	sess.lastParams = ConnectParams{Address: "server-a.local:9987", Nickname: "Alice"}
+	sess.mu.Unlock()
+	if err := sess.SetAway(ctx, true, "仅在 A 离开"); err != nil {
+		t.Fatalf("SetAway before switch: %v", err)
+	}
+
+	connectCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	_ = sess.Connect(connectCtx, ConnectParams{Address: "127.0.0.1:19988", Nickname: "Alice"})
+
+	snap = sess.Snapshot()
+	if snap.Away || snap.AwayMessage != "" {
+		t.Fatalf("expected switching servers to clear away state, got %+v", snap)
+	}
+}
+
+func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Mic mute server failure must NOT auto-unmute local mic.
+	t.Run("mic mute preserved on server failure", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess.mu.Lock()
+		sess.generation = 1
+		sess.updateClientFn = func(context.Context, ts.ClientUpdateOptions) error {
+			return errors.New("rpc timeout")
+		}
+		sess.mu.Unlock()
+
+		if err := sess.SetMicrophoneMuted(ctx, true); err == nil {
+			t.Fatalf("expected server error")
+		}
+		snap := sess.Snapshot()
+		if !snap.MicrophoneMuted || !vc.micMuted {
+			t.Fatalf("expected local mic mute preserved after server failure, snap=%v voice=%v", snap.MicrophoneMuted, vc.micMuted)
+		}
+	})
+
+	// 2. AFK failure still rolls back even if speaker mute changed concurrently.
+	t.Run("afk rollback independent of speaker toggle", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		callNum := 0
+		sess.mu.Lock()
+		sess.generation = 1
+		sess.updateClientFn = func(context.Context, ts.ClientUpdateOptions) error {
+			callNum++
+			if callNum == 1 {
+				started <- struct{}{}
+				<-release
+				return errors.New("away rejected")
+			}
+			return nil
+		}
+		sess.mu.Unlock()
+
+		afkDone := make(chan error, 1)
+		go func() { afkDone <- sess.SetAway(ctx, true, "午休") }()
+		<-started
+
+		spkDone := make(chan error, 1)
+		go func() { spkDone <- sess.SetSpeakerMuted(ctx, true) }()
+		// Wait until speaker local state has been updated before releasing AFK error.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if sess.Snapshot().SpeakerMuted {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(release)
+
+		if err := <-afkDone; err == nil {
+			t.Fatalf("expected SetAway error")
+		}
+		if err := <-spkDone; err != nil {
+			t.Fatalf("unexpected SetSpeakerMuted error: %v", err)
+		}
+
+		snap := sess.Snapshot()
+		if snap.Away || snap.AwayMessage != "" {
+			t.Fatalf("expected AFK rolled back despite concurrent speaker toggle, got %+v", snap)
+		}
+		if !snap.SpeakerMuted || !vc.spkMuted {
+			t.Fatalf("expected speaker mute preserved, got snap=%v voice=%v", snap.SpeakerMuted, vc.spkMuted)
+		}
+	})
+
+	// 3. Rapid SetAway(true) + SetAway(false) delivers strictly ordered final state (away=false).
+	t.Run("serialized server sync prevents out-of-order away", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		firstStarted := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		var (
+			mu   sync.Mutex
+			sent []bool
+		)
+		sess.mu.Lock()
+		sess.generation = 1
+		sess.updateClientFn = func(_ context.Context, opts ts.ClientUpdateOptions) error {
+			mu.Lock()
+			idx := len(sent)
+			sent = append(sent, opts.IsAway != nil && *opts.IsAway)
+			mu.Unlock()
+			if idx == 0 {
+				firstStarted <- struct{}{}
+				<-releaseFirst
+			}
+			return nil
+		}
+		sess.mu.Unlock()
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- sess.SetAway(ctx, true, "away") }()
+		<-firstStarted
+
+		done2 := make(chan error, 1)
+		go func() { done2 <- sess.SetAway(ctx, false, "") }()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if !sess.Snapshot().Away {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseFirst)
+
+		if err := <-done1; err != nil {
+			t.Fatalf("SetAway(true): %v", err)
+		}
+		if err := <-done2; err != nil {
+			t.Fatalf("SetAway(false): %v", err)
+		}
+
+		mu.Lock()
+		last := sent[len(sent)-1]
+		mu.Unlock()
+		if last {
+			t.Fatalf("expected final server RPC to have IsAway=false, sent=%v", sent)
+		}
+	})
+
+	// 4. Failing SetAway(false) from before Disconnect must NOT restore old AFK state.
+	t.Run("disconnect invalidates in-flight away rollback", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		sess.mu.Lock()
+		sess.generation = 1
+		sess.away = true
+		sess.awayMessage = "old away"
+		sess.updateClientFn = func(context.Context, ts.ClientUpdateOptions) error {
+			started <- struct{}{}
+			<-release
+			return errors.New("connection closed")
+		}
+		sess.mu.Unlock()
+
+		done := make(chan error, 1)
+		go func() { done <- sess.SetAway(ctx, false, "") }()
+		<-started
+
+		if err := sess.Disconnect(ctx); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+		close(release)
+		<-done
+
+		snap := sess.Snapshot()
+		if snap.Away || snap.AwayMessage != "" {
+			t.Fatalf("stale failed SetAway restored old AFK after Disconnect: %+v", snap)
+		}
+	})
+
+	// 5. Two consecutive failed SetAway updates roll back to the last server-confirmed AFK state,
+	// never to the intermediate optimistic false state (which would unmute the mic).
+	t.Run("consecutive failed afk updates preserve confirmed away", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		secondStarted := make(chan struct{}, 1)
+		releaseSecond := make(chan struct{})
+		var (
+			mu    sync.Mutex
+			calls int
+		)
+		sess.mu.Lock()
+		sess.generation = 1
+		sess.updateClientFn = func(context.Context, ts.ClientUpdateOptions) error {
+			mu.Lock()
+			calls++
+			n := calls
+			mu.Unlock()
+			switch n {
+			case 1:
+				return nil
+			case 2:
+				secondStarted <- struct{}{}
+				<-releaseSecond
+				return errors.New("reject cancel away")
+			default:
+				return errors.New("reject re-enable away")
+			}
+		}
+		sess.mu.Unlock()
+
+		// Step 1: initial AFK succeeds on server.
+		if err := sess.SetAway(ctx, true, "busy"); err != nil {
+			t.Fatalf("initial SetAway(true): %v", err)
+		}
+		if !vc.micMuted {
+			t.Fatalf("expected mic muted after confirmed AFK")
+		}
+
+		// Step 2: user cancels AFK (in flight, will fail).
+		cancelDone := make(chan error, 1)
+		go func() { cancelDone <- sess.SetAway(ctx, false, "") }()
+		<-secondStarted
+
+		// Step 3: while cancel is in flight, user enables AFK again (will also fail).
+		reEnableDone := make(chan error, 1)
+		go func() { reEnableDone <- sess.SetAway(ctx, true, "busy") }()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if sess.Snapshot().Away {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		close(releaseSecond)
+
+		if err := <-cancelDone; err == nil {
+			t.Fatalf("expected cancel SetAway error")
+		}
+		if err := <-reEnableDone; err == nil {
+			t.Fatalf("expected re-enable SetAway error")
+		}
+
+		snap := sess.Snapshot()
+		if !snap.Away || snap.AwayMessage != "busy" {
+			t.Fatalf("expected rollback to server-confirmed AFK, got %+v", snap)
+		}
+		vc.mu.Lock()
+		micMuted := vc.micMuted
+		vc.mu.Unlock()
+		if !micMuted {
+			t.Fatalf("expected mic to stay muted after consecutive failed AFK updates")
+		}
+	})
+
+	// 6. Disconnecting while AFK cancels the session and detaches voice BEFORE lifting AFK mic mute.
+	t.Run("disconnect detaches voice before lifting afk mute", func(t *testing.T) {
+		vc := &fakeVoiceController{}
+		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		if err := sess.SetAway(ctx, true, "afk"); err != nil {
+			t.Fatalf("SetAway: %v", err)
+		}
+		sess.mu.Lock()
+		sess.sessionCancel = func() { vc.record("cancel") }
+		sess.mu.Unlock()
+		vc.mu.Lock()
+		vc.events = nil
+		vc.mu.Unlock()
+
+		if err := sess.Disconnect(ctx); err != nil {
+			t.Fatalf("Disconnect: %v", err)
+		}
+
+		vc.mu.Lock()
+		events := append([]string(nil), vc.events...)
+		vc.mu.Unlock()
+		cancelIdx, detachIdx, unmuteIdx := -1, -1, -1
+		for i, ev := range events {
+			switch ev {
+			case "cancel":
+				cancelIdx = i
+			case "detach":
+				detachIdx = i
+			case "mic:false":
+				unmuteIdx = i
+			}
+		}
+		if cancelIdx < 0 || detachIdx < 0 || unmuteIdx < 0 || !(cancelIdx < detachIdx && detachIdx < unmuteIdx) {
+			t.Fatalf("expected cancel -> detach -> mic:false order on AFK disconnect, got events=%v", events)
+		}
+	})
+}
+
+func TestSessionAwayEditInterruptedByReconnect(t *testing.T) {
+	for _, result := range []struct {
+		name string
+		err  error
+	}{
+		{"late failure", ts.ErrNotConnected},
+		{"late success", nil},
+	} {
+		t.Run(result.name, func(t *testing.T) {
+			vc := &fakeVoiceController{}
+			sess := NewSession(nil, vc)
+			sess.updateClientFn = func(_ context.Context, opts ts.ClientUpdateOptions) error {
+				if *opts.AwayMessage == "meeting" {
+					sess.handleDisconnected(nil, sess.generation, tsclient.DisconnectedEvent{WillReconnect: true})
+					return result.err
+				}
+				return nil
+			}
+			if err := sess.SetAway(t.Context(), true, "lunch"); err != nil {
+				t.Fatal(err)
+			}
+			_ = sess.SetAway(t.Context(), true, "meeting")
+			snap := sess.Snapshot()
+			if !snap.Reconnecting || !snap.Away || snap.AwayMessage != "meeting" || !vc.micMuted {
+				t.Fatalf("lost local AFK during reconnect: %+v, micMuted=%v", snap, vc.micMuted)
+			}
+			if sess.confirmedAway || sess.confirmedAwayMessage != "" || sess.syncedStateSeq != 0 {
+				t.Fatal("old connection confirmed state for the next connection")
+			}
+		})
+	}
+}
+
+func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
+	vc := &fakeVoiceController{}
+	sess := NewSession(nil, vc)
+	if err := sess.SetAway(t.Context(), true, "lunch"); err != nil {
+		t.Fatal(err)
+	}
+	vc.onDetach = func() {
+		if err := sess.SetSpeakerMuted(t.Context(), true); err != nil {
+			t.Fatal(err)
+		}
+		if !vc.micMuted {
+			t.Error("speaker change unmuted the mic before detach completed")
+		}
+	}
+	if err := sess.Disconnect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if vc.micMuted || !vc.spkMuted {
+		t.Fatalf("after detach: micMuted=%v speakerMuted=%v", vc.micMuted, vc.spkMuted)
+	}
+}
+
+func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {
+	vc := &fakeVoiceController{}
+	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	ctx := context.Background()
+
+	// Going away with a message updates snapshot and mutes local voice transmission.
+	if err := sess.SetAway(ctx, true, "  吃饭中  "); err != nil {
+		t.Fatalf("SetAway(true): %v", err)
+	}
+	snap := sess.Snapshot()
+	if !snap.Away || snap.AwayMessage != "吃饭中" {
+		t.Fatalf("expected Away=true AwayMessage=吃饭中, got %+v", snap)
+	}
+	if !vc.micMuted {
+		t.Fatalf("expected effective mic muted while away")
+	}
+
+	// Unmuting mic button while still away keeps local transmission muted.
+	if err := sess.SetMicrophoneMuted(ctx, false); err != nil {
+		t.Fatalf("SetMicrophoneMuted(false): %v", err)
+	}
+	if !vc.micMuted {
+		t.Fatalf("expected mic transmission to remain muted while away")
+	}
+
+	// Leaving away clears away message and restores unmuted mic transmission.
+	if err := sess.SetAway(ctx, false, "ignored"); err != nil {
+		t.Fatalf("SetAway(false): %v", err)
+	}
+	snap = sess.Snapshot()
+	if snap.Away || snap.AwayMessage != "" {
+		t.Fatalf("expected Away=false and empty AwayMessage, got %+v", snap)
+	}
+	if vc.micMuted {
+		t.Fatalf("expected mic transmission restored after leaving away")
+	}
+
+	// When mic was explicitly muted, leaving away must keep mic muted.
+	if err := sess.SetMicrophoneMuted(ctx, true); err != nil {
+		t.Fatalf("SetMicrophoneMuted(true): %v", err)
+	}
+	if err := sess.SetAway(ctx, true, "马上回来"); err != nil {
+		t.Fatalf("SetAway(true): %v", err)
+	}
+	if err := sess.SetAway(ctx, false, ""); err != nil {
+		t.Fatalf("SetAway(false): %v", err)
+	}
+	if !vc.micMuted {
+		t.Fatalf("expected explicit mic mute preserved after leaving away")
 	}
 }
