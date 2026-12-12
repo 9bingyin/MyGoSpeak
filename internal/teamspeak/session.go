@@ -13,9 +13,6 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
 )
 
 var (
@@ -28,8 +25,7 @@ var (
 
 // Session manages a single active teamspeak-go client and publishes immutable snapshots.
 type Session struct {
-	identities *storage.IdentityStore
-	voice      VoiceController
+	voice VoiceController
 
 	// transitionMu serializes Connect and Disconnect lifecycle transitions without
 	// blocking Snapshot reads or normal commands.
@@ -63,7 +59,6 @@ type Session struct {
 	confirmedAway        bool
 	confirmedAwayMessage string
 	speaking             map[ts.ClientID]bool
-	speakerLevels        map[ts.ClientID]audioengine.SpeakerLevel
 	lastError            string
 	connectLogs          []string
 	nextMessageID        uint64
@@ -72,21 +67,19 @@ type Session struct {
 	listeners            map[uint64]func(ServerSnapshot)
 }
 
-// NewSession creates a Session backed by the given IdentityStore and optional VoiceController.
-func NewSession(identities *storage.IdentityStore, voice VoiceController) *Session {
+// NewSession creates a Session with an optional VoiceController.
+func NewSession(voice VoiceController) *Session {
 	if voice == nil {
 		voice = noopVoiceController{}
 	}
 	s := &Session{
-		identities: identities,
-		voice:      voice,
-		listeners:  make(map[uint64]func(ServerSnapshot)),
+		voice:     voice,
+		listeners: make(map[uint64]func(ServerSnapshot)),
 	}
 	voice.SetCallbacks(
-		func(active map[ts.ClientID]bool, levels map[ts.ClientID]audioengine.SpeakerLevel) {
+		func(active map[ts.ClientID]bool) {
 			s.mu.Lock()
 			s.speaking = maps.Clone(active)
-			s.speakerLevels = maps.Clone(levels)
 			s.mu.Unlock()
 			s.notify()
 		},
@@ -143,7 +136,6 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		Away:            s.away,
 		AwayMessage:     s.awayMessage,
 		Speaking:        maps.Clone(s.speaking),
-		SpeakerLevels:   maps.Clone(s.speakerLevels),
 		// Both histories are append-only. Speaker updates can share their existing prefix.
 		Messages:    slices.Clip(s.messages),
 		ConnectLogs: slices.Clip(s.connectLogs),
@@ -234,7 +226,6 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		s.awayMessage = ""
 	}
 	s.speaking = nil
-	s.speakerLevels = nil
 	s.lastError = ""
 	s.messages = nil
 	s.connectLogs = nil
@@ -244,8 +235,9 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	}
 	s.notify()
 
-	id, err := s.identities.LoadOrCreate(connectCtx)
-	if err != nil {
+	id := params.Identity
+	if id == nil {
+		err := errors.New("missing TeamSpeak identity")
 		s.failConnectSetup(gen, err)
 		return err
 	}
@@ -262,6 +254,9 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		opts = append(opts, tsclient.WithDefaultChannel(channel))
 	}
 
+	if params.ChannelPassword != "" {
+		opts = append(opts, tsclient.WithDefaultChannelPassword(params.ChannelPassword))
+	}
 	cli, err := tsclient.New(id, address, nickname, opts...)
 	if err != nil {
 		s.failConnectSetup(gen, err)
@@ -367,7 +362,6 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.bookmarkID = ""
 	s.address = ""
 	s.speaking = nil
-	s.speakerLevels = nil
 	s.messages = nil
 	s.connectLogs = nil
 	s.lastError = ""
@@ -388,7 +382,7 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	if cli != nil {
 		err = cli.Disconnect(ctx)
 	}
-	if stateChanged {
+	if stateChanged || explicit {
 		s.notify()
 	}
 	return err
@@ -670,6 +664,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			PeerID:     peerID,
 			PeerName:   peerName,
 			SenderID:   ev.InvokerID,
+			SenderUID:  ev.InvokerUID,
 			SenderName: ev.InvokerName,
 			Body:       ev.Message,
 			SentAt:     time.Now(),
@@ -689,7 +684,6 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 	s.resetClientSyncLocked()
 	if !ev.WillReconnect {
 		s.speaking = nil
-		s.speakerLevels = nil
 	}
 	if ev.Err != nil {
 		s.lastError = ev.Err.Error()
@@ -812,4 +806,17 @@ func (s *Session) appendConnectLog(gen uint64, line string) {
 	s.connectLogs = append(s.connectLogs, line)
 	s.mu.Unlock()
 	s.notify()
+}
+
+// ForgetConnection drops the last account's reconnect parameters on sign-out.
+func (s *Session) ForgetConnection(ctx context.Context) error {
+	s.cancelInFlightConnect()
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+	s.mu.Lock()
+	s.hasLastParams = false
+	s.lastParams = ConnectParams{}
+	s.nickname = ""
+	s.mu.Unlock()
+	return s.disconnectLocked(ctx, true)
 }

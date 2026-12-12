@@ -8,12 +8,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -24,7 +26,7 @@ const (
 	maxSidebarWidth       float32 = 480
 	minMainWorkspaceWidth float32 = 400
 	sidebarResizeStep     float32 = 10
-	topBarHeight          float32 = 52
+	TopBarHeight                  = 52
 )
 
 // Theme-adaptive semantic colors (TS6 slate-navy + Discord floating dock in dark mode, clean equivalents in light).
@@ -90,6 +92,7 @@ type treeNodeKey struct {
 }
 
 type connectFormState struct {
+	identityID     *ui.Signal[string]
 	open           *ui.Signal[bool]
 	editingID      *ui.Signal[string]
 	name           *ui.Signal[string]
@@ -121,6 +124,8 @@ type deviceOption struct {
 }
 
 const (
+	settingsTabAccount    = "account"
+	settingsTabIdentity   = "identity"
 	settingsTabVoice      = "voice"
 	settingsTabAppearance = "appearance"
 	settingsTabAbout      = "about"
@@ -161,11 +166,19 @@ type pendingToast struct {
 
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
-	service      Service
-	bookmarks    *storage.BookmarkStore
-	audioService AudioSettingsService
-	audioStore   *storage.AudioSettingsStore
-	rawDispatch  func(func())
+	service       Service
+	store         *storage.ProfileStore
+	profile       *ui.Signal[storage.Profile]
+	account       accountState
+	mediaCtx      context.Context
+	cancelMedia   context.CancelFunc
+	serverIcons   map[string]ui.ImageSource
+	artwork       map[teamspeak.Artwork]*ui.Signal[ui.ImageSource]
+	downloadSlots chan struct{}
+	badges        *ui.Signal[map[string]myteamspeak.Badge]
+	audioService  AudioSettingsService
+	audioStore    *storage.AudioSettingsStore
+	rawDispatch   func(func())
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -173,9 +186,7 @@ type Window struct {
 	uiCtx  *ui.Context
 
 	unsubscribe func()
-
-	savedBookmarks *ui.Signal[[]storage.Bookmark]
-	snapshot       *ui.Signal[teamspeak.ServerSnapshot]
+	snapshot    *ui.Signal[teamspeak.ServerSnapshot]
 
 	sidebarOpen       *ui.Signal[bool]
 	sidebarWidth      *ui.Signal[float32]
@@ -194,6 +205,7 @@ type Window struct {
 	quickOutputID      *ui.Signal[string]
 	quickAudioSettings *ui.Signal[storage.AudioSettings]
 	themeMode          *ui.Signal[int]
+	flushPreferences   func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
 	selectedTreeKey *ui.Signal[treeNodeKey]
@@ -220,6 +232,7 @@ type Window struct {
 	appAudio             appAudioPopoverState
 	deviceListGen        uint64
 	audioApplyMu         sync.Mutex
+	audioApplyWG         sync.WaitGroup
 	audioApplyPending    storage.AudioSettings
 	audioApplyPendingGen uint64
 	audioApplyQueued     bool
@@ -230,7 +243,7 @@ type Window struct {
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
-func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(func())) *Window {
+func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func())) *Window {
 	if dispatch == nil {
 		dispatch = func(fn func()) { fn() }
 	}
@@ -239,11 +252,15 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 
 	w := &Window{
 		service:            service,
-		bookmarks:          bookmarks,
+		store:              store,
+		profile:            ui.NewSignalFunc(storage.Profile{}, nil),
+		account:            newAccountState(),
+		serverIcons:        make(map[string]ui.ImageSource),
+		artwork:            make(map[teamspeak.Artwork]*ui.Signal[ui.ImageSource]),
+		downloadSlots:      make(chan struct{}, 3),
 		rawDispatch:        dispatch,
 		ctx:                ctx,
 		cancel:             cancel,
-		savedBookmarks:     ui.NewSignalFunc([]storage.Bookmark(nil), nil),
 		snapshot:           ui.NewSignalFunc(teamspeak.ServerSnapshot{}, nil),
 		sidebarOpen:        ui.NewSignal(true),
 		sidebarWidth:       ui.NewSignal(defaultSidebarWidth),
@@ -273,6 +290,7 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 		afkEditingMsg:      ui.NewSignal(false),
 		afkDraftMsg:        ui.NewSignal(""),
 		connectForm: connectFormState{
+			identityID:     ui.NewSignal(""),
 			open:           ui.NewSignal(false),
 			editingID:      ui.NewSignal(""),
 			name:           ui.NewSignal(""),
@@ -317,21 +335,16 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 		},
 	}
 
-	if bookmarks != nil {
-		loaded, err := bookmarks.Load()
+	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
+	if store != nil {
+		w.loadPreferences()
+		local, err := store.Load()
 		if err != nil {
-			w.pendingToasts = append(w.pendingToasts, pendingToast{
-				title: "读取书签失败：" + err.Error(),
-				kind:  "error",
-			})
+			w.pendingToasts = append(w.pendingToasts, pendingToast{title: "读取本地资料失败：" + err.Error(), kind: "error"})
 		} else {
-			w.savedBookmarks.Set(loaded)
-			if len(loaded) > 0 && strings.TrimSpace(loaded[0].Nickname) != "" {
-				w.quickNickname.Set(strings.TrimSpace(loaded[0].Nickname))
-			}
+			w.showProfile(local, true)
 		}
 	}
-
 	w.applySnapshot(service.Snapshot())
 	w.unsubscribe = service.OnChange(func(snap teamspeak.ServerSnapshot) {
 		w.dispatch(func() {
@@ -365,8 +378,12 @@ func (w *Window) SetAudioControls(audio AudioSettingsService, store *storage.Aud
 
 // Close cancels in-flight UI tasks, drops future updates, and unsubscribes from service updates.
 func (w *Window) Close() {
+	if w.flushPreferences != nil {
+		w.flushPreferences()
+	}
 	w.closed.Store(true)
 	w.cancel()
+	w.audioApplyWG.Wait()
 	if w.audioService != nil {
 		w.audioService.SetAppAudioCallback(nil)
 	}
@@ -410,6 +427,10 @@ func (w *Window) View() {
 	c := ui.Current()
 	w.uiCtx = c
 	c.SetMenuPresentation(ui.PopoverMenus)
+	w.applyThemeMode(w.themeMode.Peek())
+	if w.store != nil {
+		w.watchPreferences(c)
+	}
 	w.flushToasts(c)
 
 	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg))
@@ -580,6 +601,9 @@ func (w *Window) renderToastViewport() {
 
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	if snap.SessionGen != w.lastSessionGen {
+		w.cancelMedia()
+		w.mediaCtx, w.cancelMedia = context.WithCancel(w.ctx)
+		clear(w.artwork)
 		w.lastSessionGen = snap.SessionGen
 		w.lastViewRev = 0
 		w.lastSelfChannel = 0
@@ -627,7 +651,29 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	}
 }
 
-func (w *Window) connectWithParams(params teamspeak.ConnectParams) {
+func (w *Window) connectWithParams(params teamspeak.ConnectParams, identityID string) {
+	if w.account.signingOut {
+		return
+	}
+	if w.store != nil {
+		id, ok := w.profile.Peek().Identity(identityID)
+		if !ok {
+			w.notifyError("连接失败", errors.New("请先在设置中选择或创建身份"))
+			return
+		}
+		key, err := id.Parse()
+		if err != nil {
+			w.notifyError("读取身份失败", err)
+			return
+		}
+		params.Identity = key
+		if params.Nickname == "" {
+			params.Nickname = id.Nickname
+			if params.Nickname == "" {
+				params.Nickname = "TeamSpeakUser"
+			}
+		}
+	}
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Connect(ctx, params); err != nil {
@@ -638,15 +684,19 @@ func (w *Window) connectWithParams(params teamspeak.ConnectParams) {
 
 func (w *Window) connectBookmark(bm storage.Bookmark) {
 	w.connectWithParams(teamspeak.ConnectParams{
-		BookmarkID:     bm.ID,
-		Address:        bm.Address,
-		Nickname:       bm.Nickname,
-		ServerPassword: bm.ServerPassword,
-		DefaultChannel: bm.DefaultChannel,
-	})
+		BookmarkID:      bm.ID,
+		Address:         bm.Address,
+		Nickname:        bm.Nickname,
+		ServerPassword:  bm.ServerPassword,
+		DefaultChannel:  bm.DefaultChannel,
+		ChannelPassword: bm.ChannelPassword,
+	}, bm.IdentityID)
 }
 
 func (w *Window) reconnect() {
+	if w.account.signingOut {
+		return
+	}
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Reconnect(ctx); err != nil {
@@ -779,6 +829,7 @@ func (w *Window) sendCurrentMessage() {
 
 func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 	if existing != nil {
+		w.connectForm.identityID.Set(existing.IdentityID)
 		w.connectForm.editingID.Set(existing.ID)
 		w.connectForm.name.Set(existing.Name)
 		w.connectForm.address.Set(existing.Address)
@@ -791,11 +842,11 @@ func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 		return
 	}
 
-	defaultNick := w.displayNicknamePeek()
+	w.connectForm.identityID.Set("")
 	w.connectForm.editingID.Set("")
 	w.connectForm.name.Set("")
 	w.connectForm.address.Set("")
-	w.connectForm.nickname.Set(defaultNick)
+	w.connectForm.nickname.Set("")
 	w.connectForm.serverPassword.Set("")
 	w.connectForm.defaultChannel.Set("")
 	w.connectForm.saveBookmark.Set(true)
@@ -810,7 +861,7 @@ func (w *Window) requestDeleteBookmark(bm storage.Bookmark) {
 }
 
 func (w *Window) deleteBookmark(id string) {
-	next := slices.DeleteFunc(slices.Clone(w.savedBookmarks.Peek()), func(b storage.Bookmark) bool {
+	next := slices.DeleteFunc(slices.Clone(w.profile.Peek().Bookmarks), func(b storage.Bookmark) bool {
 		return b.ID == id
 	})
 	w.saveBookmarks(next)
@@ -870,11 +921,60 @@ func (w *Window) openAudioSettings() {
 	w.refreshAudioStats()
 }
 
-func (w *Window) applyThemeMode(mode int) {
-	w.themeMode.Set(mode)
-	if w.uiCtx == nil {
+func (w *Window) loadPreferences() {
+	prefs, err := w.store.LoadPreferences()
+	if err != nil {
+		w.pendingToasts = append(w.pendingToasts, pendingToast{title: "读取偏好设置失败：" + err.Error(), kind: "error"})
 		return
 	}
+	if prefs.Theme == 1 || prefs.Theme == 2 {
+		w.themeMode.Set(prefs.Theme)
+	}
+	if prefs.SidebarWidth > 0 {
+		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
+	}
+	w.sidebarOpen.Set(!prefs.SidebarHidden)
+	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
+	// Apply manual mute before the first connection can start capturing audio.
+	if prefs.MicrophoneMuted {
+		_ = w.service.SetMicrophoneMuted(w.ctx, true)
+	}
+	if prefs.SpeakerMuted {
+		_ = w.service.SetSpeakerMuted(w.ctx, true)
+	}
+}
+
+func (w *Window) watchPreferences(c *ui.Context) {
+	first := true
+	ui.Watch(func() storage.Preferences {
+		return storage.Preferences{
+			Theme:              w.themeMode.Get(),
+			SidebarWidth:       w.sidebarWidth.Get(),
+			SidebarHidden:      !w.sidebarOpen.Get(),
+			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
+			MicrophoneMuted:    w.micMuted.Get(),
+			SpeakerMuted:       w.speakerMuted.Get(),
+		}
+	}, func(next, prev storage.Preferences) {
+		if first {
+			first = false
+			return
+		}
+		save := func() {
+			w.flushPreferences = nil
+			w.notifyError("保存偏好设置失败", w.store.SavePreferences(next))
+		}
+		if next.SidebarWidth != prev.SidebarWidth {
+			cancel := c.After(200*time.Millisecond, save)
+			ui.OnCleanup(cancel)
+			w.flushPreferences = save
+			return
+		}
+		save()
+	})
+}
+
+func (w *Window) applyThemeMode(mode int) {
 	switch mode {
 	case 1:
 		w.uiCtx.SetTheme(ui.DarkTheme())
@@ -1012,7 +1112,7 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 
 	svc := w.audioService
 	store := w.audioStore
-	go func() {
+	w.audioApplyWG.Go(func() {
 		for {
 			w.audioApplyMu.Lock()
 			if !w.audioApplyQueued {
@@ -1042,7 +1142,7 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 				}
 			}
 		}
-	}()
+	})
 }
 
 func defaultDeviceMenuLabel(devices []audioengine.Device) string {
@@ -1072,14 +1172,14 @@ func (w *Window) activeOutputDeviceName() string {
 }
 
 func (w *Window) filteredBookmarks() []storage.Bookmark {
-	all := w.savedBookmarks.Get()
+	all := w.profile.Get().Bookmarks
 	q := strings.ToLower(strings.TrimSpace(w.sidebarSearch.Get()))
 	if q == "" {
 		return all
 	}
 	out := make([]storage.Bookmark, 0, len(all))
 	for _, bm := range all {
-		if strings.Contains(strings.ToLower(bm.Name), q) ||
+		if strings.Contains(strings.ToLower(bookmarkDisplayName(bm)), q) ||
 			strings.Contains(strings.ToLower(bm.Address), q) ||
 			strings.Contains(strings.ToLower(bm.Nickname), q) {
 			out = append(out, bm)
@@ -1094,7 +1194,7 @@ func (w *Window) submitSidebarSearch() {
 		return
 	}
 	lower := strings.ToLower(query)
-	all := w.savedBookmarks.Peek()
+	all := w.profile.Peek().Bookmarks
 	var matches []storage.Bookmark
 	for _, bm := range all {
 		if strings.EqualFold(bm.Name, query) || strings.EqualFold(bm.Address, query) {
@@ -1113,8 +1213,8 @@ func (w *Window) submitSidebarSearch() {
 	if !strings.ContainsAny(query, " \t") && (strings.Contains(query, ".") || strings.Contains(query, ":") || strings.EqualFold(query, "localhost")) {
 		w.connectWithParams(teamspeak.ConnectParams{
 			Address:  query,
-			Nickname: w.displayNicknamePeek(),
-		})
+			Nickname: w.defaultNickname(),
+		}, "")
 	}
 }
 
@@ -1130,7 +1230,7 @@ func (w *Window) submitQuickConnect() {
 	w.connectWithParams(teamspeak.ConnectParams{
 		Address:  addr,
 		Nickname: nick,
-	})
+	}, "")
 }
 
 func (w *Window) displayNickname() string {
@@ -1140,7 +1240,7 @@ func (w *Window) displayNickname() string {
 	if nick := strings.TrimSpace(w.quickNickname.Get()); nick != "" {
 		return nick
 	}
-	if bms := w.savedBookmarks.Get(); len(bms) > 0 && strings.TrimSpace(bms[0].Nickname) != "" {
+	if bms := w.profile.Get().Bookmarks; len(bms) > 0 && strings.TrimSpace(bms[0].Nickname) != "" {
 		return strings.TrimSpace(bms[0].Nickname)
 	}
 	return "TeamSpeakUser"
@@ -1313,18 +1413,14 @@ func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOp
 	return items
 }
 
-func (w *Window) saveBookmarks(next []storage.Bookmark) {
-	w.savedBookmarks.Set(next)
-	if w.bookmarks == nil {
-		return
-	}
-	if err := w.bookmarks.Save(next); err != nil {
-		w.notifyError("保存书签失败", err)
-	}
+func (w *Window) saveBookmarks(next []storage.Bookmark) bool {
+	p := w.profile.Peek()
+	p.Bookmarks = next
+	return w.saveProfile(p)
 }
 
 func (w *Window) currentBookmark() *storage.Bookmark {
-	return w.findBookmark(w.savedBookmarks.Peek(), w.snapshot.Peek().BookmarkID)
+	return w.findBookmark(w.profile.Peek().Bookmarks, w.snapshot.Peek().BookmarkID)
 }
 
 func (w *Window) findBookmark(bookmarks []storage.Bookmark, bookmarkID string) *storage.Bookmark {
@@ -1341,21 +1437,14 @@ func (w *Window) findBookmark(bookmarks []storage.Bookmark, bookmarkID string) *
 }
 
 func bookmarkDisplayName(bm storage.Bookmark) string {
-	if bm.Name != "" {
-		return bm.Name
+	name := bm.Name
+	if name == "" {
+		name = bm.Address
 	}
-	return bm.Address
-}
-
-func statusDotColor(status ts.Status, reconnecting bool) s.Color {
-	switch {
-	case status == ts.StatusConnected:
-		return s.Palette.Success
-	case status == ts.StatusConnecting || reconnecting:
-		return s.Palette.Warning
-	default:
-		return s.Palette.TextMuted.Alpha(0.45)
+	if bm.Folder != "" {
+		return bm.Folder + " / " + name
 	}
+	return name
 }
 
 func statusLabel(status ts.Status, reconnecting bool) string {

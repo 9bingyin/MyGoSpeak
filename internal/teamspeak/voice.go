@@ -3,8 +3,6 @@ package teamspeak
 import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-
-	"teamspeak-client/internal/audioengine"
 )
 
 // VoiceController bridges a live teamspeak-go client with the local audio pipeline.
@@ -14,10 +12,7 @@ type VoiceController interface {
 	DetachClient(cli *tsclient.Client)
 	SetMicrophoneMuted(muted bool)
 	SetSpeakerMuted(muted bool)
-	SetCallbacks(
-		onSpeaking func(active map[ts.ClientID]bool, levels map[ts.ClientID]audioengine.SpeakerLevel),
-		onError func(error),
-	)
+	SetCallbacks(onSpeaking func(active map[ts.ClientID]bool), onError func(error))
 }
 
 type noopVoiceController struct{}
@@ -26,5 +21,5 @@ func (noopVoiceController) AttachClient(*tsclient.Client) {}
 func (noopVoiceController) DetachClient(*tsclient.Client) {}
 func (noopVoiceController) SetMicrophoneMuted(bool)       {}
 func (noopVoiceController) SetSpeakerMuted(bool)          {}
-func (noopVoiceController) SetCallbacks(func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel), func(error)) {
+func (noopVoiceController) SetCallbacks(func(map[ts.ClientID]bool), func(error)) {
 }

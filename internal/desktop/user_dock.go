@@ -233,13 +233,7 @@ func (w *Window) renderUserDockRow() {
 			s.Gap(8),
 		).Children(func() {
 			ui.Box().Style(s.Width(34), s.Height(34), s.NoShrink(true)).Children(func() {
-				ui.DynamicOn(w.displayNickname, func(nick string) {
-					ui.Avatar(nick, nil).Style(
-						s.Width(34),
-						s.Height(34),
-						s.FontSize(13),
-					)
-				})
+				w.renderAvatar(34, w.selfAvatar)
 				ui.Box().Style(
 					s.Position(s.Absolute),
 					s.Bottom(-1),

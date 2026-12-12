@@ -42,19 +42,18 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>, AudioError> {
             continue;
         }
         let id = target.logical_id();
-        if id.is_empty() || !seen.insert(id.to_string()) {
+        if id.is_empty() || !seen.insert(id) {
             continue;
         }
         let name = target
             .name()
-            .map(|s| s.to_string())
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| target.app_id().map(|s| s.to_string()))
-            .unwrap_or_else(|| id.to_string());
+            .or_else(|| target.app_id())
+            .map_or(id, Arc::as_ref);
         let active = target.active_audio().unwrap_or(false);
         apps.push(AudioApp {
             id: id.to_string(),
-            name,
+            name: name.to_string(),
             active,
         });
     }
@@ -160,19 +159,15 @@ impl AppAudioCapture {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+}
 
-    pub fn stop(&mut self) {
+impl Drop for AppAudioCapture {
+    fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
         self.cancel.cancel();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-    }
-}
-
-impl Drop for AppAudioCapture {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -198,15 +193,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a live desktop audio daemon (PipeWire/PulseAudio/WASAPI/CoreAudio)"]
-    fn host_discovery_smoke() {
-        match list_audio_apps() {
-            Ok(apps) => {
-                eprintln!("discovered {} audio apps:", apps.len());
-                for app in apps.iter().take(15) {
-                    eprintln!("  [active={}] {} ({})", app.active, app.name, app.id);
-                }
-            }
-            Err(err) => panic!("list_audio_apps failed: {err}"),
-        }
+    fn host_discovery_smoke() -> Result<(), AudioError> {
+        list_audio_apps().map(drop)
     }
 }

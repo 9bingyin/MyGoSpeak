@@ -423,24 +423,14 @@ impl AdaptiveJitterBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::VoiceEncoder;
-
-    fn make_valid_opus_packet() -> Vec<u8> {
-        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
-        let pcm = [0.1f32; FRAME_SAMPLES];
-        let mut out = [0u8; MAX_RECV_OPUS_BYTES];
-        let n = enc
-            .encode_frame(&pcm, &mut out)
-            .unwrap_or_else(|e| panic!("{e}"));
-        out[..n].to_vec()
-    }
+    // 20 ms Opus silence packet.
+    const PACKET: [u8; 3] = [0xf8, 0xff, 0xfe];
 
     #[test]
     fn lone_packet_has_a_deadline_and_long_loss_preserves_recovered_audio() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let pkt = make_valid_opus_packet();
         let mut out = [0; MAX_RECV_OPUS_BYTES];
-        jb.push(0, &pkt, 0);
+        jb.push(0, &PACKET, 0);
         assert!(!jb.is_primed());
         std::thread::sleep(Duration::from_millis(jb.target_buffer_ms()));
         assert!(matches!(
@@ -450,8 +440,8 @@ mod tests {
         for _ in 0..MAX_CONSECUTIVE_PLC {
             assert!(matches!(jb.pop_deadline(&mut out), PopAction::Plc { .. }));
         }
-        jb.push(9, &pkt, 180_000);
-        jb.push(10, &pkt, 200_000);
+        jb.push(9, &PACKET, 180_000);
+        jb.push(10, &PACKET, 200_000);
         assert_eq!(jb.pop_deadline(&mut out), PopAction::EndOfSpeech);
         for _ in 0..2 {
             assert!(matches!(
@@ -464,7 +454,6 @@ mod tests {
     #[test]
     fn reorders_out_of_order_and_drops_duplicates_late_and_invalid() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let pkt = make_valid_opus_packet();
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
         assert_eq!(
@@ -472,22 +461,23 @@ mod tests {
             PushOutcome::Invalid
         );
 
-        assert_eq!(jb.push(2, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(jb.push(2, &PACKET, 0), PushOutcome::Accepted);
         assert_eq!(jb.pop_deadline(&mut out), PopAction::Idle);
 
-        assert_eq!(jb.push(1, &pkt, 5_000), PushOutcome::Reordered);
-        assert_eq!(jb.push(1, &pkt, 6_000), PushOutcome::Duplicate);
+        assert_eq!(jb.push(1, &PACKET, 5_000), PushOutcome::Reordered);
+        assert_eq!(jb.push(1, &PACKET, 6_000), PushOutcome::Duplicate);
 
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
         // Late packet for seq 1 after playout passed it.
-        assert_eq!(jb.push(1, &pkt, 25_000), PushOutcome::Late);
+        assert_eq!(jb.push(1, &PACKET, 25_000), PushOutcome::Late);
         // Drain expansion credit or decode seq 2.
         let mut decoded_second = false;
         for _ in 0..3 {
-            if matches!(jb.pop_deadline(&mut out), PopAction::Decode { len } if len == pkt.len()) {
+            if matches!(jb.pop_deadline(&mut out), PopAction::Decode { len } if len == PACKET.len())
+            {
                 decoded_second = true;
                 break;
             }
@@ -498,29 +488,28 @@ mod tests {
     #[test]
     fn uses_fec_when_next_packet_present_and_plc_otherwise() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let pkt = make_valid_opus_packet();
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        assert_eq!(jb.push(10, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(jb.push(10, &PACKET, 0), PushOutcome::Accepted);
         assert_eq!(jb.pop_deadline(&mut out), PopAction::Idle);
-        assert_eq!(jb.push(12, &pkt, 40_000), PushOutcome::Accepted);
+        assert_eq!(jb.push(12, &PACKET, 40_000), PushOutcome::Accepted);
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
 
         // Seq 11 is lost, seq 12 is available for FEC.
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Fec {
-                len: pkt.len(),
+                len: PACKET.len(),
                 expected_samples: FRAME_SAMPLES,
             }
         );
         // Seq 12 itself is decoded next.
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
 
         // Seq 13 and 14 both lost -> PLC.
@@ -535,42 +524,40 @@ mod tests {
     #[test]
     fn ordered_end_marker_preserves_next_talkspurt_and_handles_u16_wraparound() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let pkt = make_valid_opus_packet();
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        assert_eq!(jb.push(65534, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(jb.push(65534, &PACKET, 0), PushOutcome::Accepted);
         // End of speech at 65535 and next talkspurt packet at 0 already queued!
         assert_eq!(jb.push(65535, &[], 20_000), PushOutcome::EndOfSpeech);
-        assert_eq!(jb.push(0, &pkt, 60_000), PushOutcome::Accepted);
-        assert_eq!(jb.push(1, &pkt, 80_000), PushOutcome::Accepted);
+        assert_eq!(jb.push(0, &PACKET, 60_000), PushOutcome::Accepted);
+        assert_eq!(jb.push(1, &PACKET, 80_000), PushOutcome::Accepted);
 
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
         assert_eq!(jb.pop_deadline(&mut out), PopAction::EndOfSpeech);
         // Next talkspurt packets 0 and 1 were NOT wiped by end marker at 65535!
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
     }
 
     #[test]
     fn expands_depth_during_continuous_speech_under_jitter() {
         let mut jb = AdaptiveJitterBuffer::new();
-        let pkt = make_valid_opus_packet();
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        assert_eq!(jb.push(0, &pkt, 0), PushOutcome::Accepted);
-        assert_eq!(jb.push(1, &pkt, 20_000), PushOutcome::Accepted);
+        assert_eq!(jb.push(0, &PACKET, 0), PushOutcome::Accepted);
+        assert_eq!(jb.push(1, &PACKET, 20_000), PushOutcome::Accepted);
         assert_eq!(
             jb.pop_deadline(&mut out),
-            PopAction::Decode { len: pkt.len() }
+            PopAction::Decode { len: PACKET.len() }
         );
 
         // Inject heavy jitter so target_frames rises mid-talkspurt.
@@ -578,7 +565,7 @@ mod tests {
         for seq in 2u16..15 {
             let delta = if seq % 2 == 0 { 55_000 } else { 3_000 };
             t_us += delta;
-            let _ = jb.push(seq, &pkt, t_us);
+            let _ = jb.push(seq, &PACKET, t_us);
             let _ = jb.pop_deadline(&mut out);
         }
 

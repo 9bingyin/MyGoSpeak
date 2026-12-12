@@ -5,7 +5,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -19,12 +18,10 @@ func (w *Window) renderConnectModal() {
 	ui.Dialog(w.connectForm.open, func(panel ui.Element) {
 		panel.Label("连接服务器")
 		canSubmit := func() bool {
-			return strings.TrimSpace(w.connectForm.address.Get()) != "" &&
-				strings.TrimSpace(w.connectForm.nickname.Get()) != ""
+			return strings.TrimSpace(w.connectForm.address.Get()) != ""
 		}
 		submitIfReady := func() {
-			if strings.TrimSpace(w.connectForm.address.Peek()) != "" &&
-				strings.TrimSpace(w.connectForm.nickname.Peek()) != "" {
+			if strings.TrimSpace(w.connectForm.address.Peek()) != "" {
 				w.submitConnectForm()
 			}
 		}
@@ -46,9 +43,12 @@ func (w *Window) renderConnectModal() {
 						Style(s.Width(s.Fill))
 				})
 
+				ui.Field("身份", func() {
+					ui.Row().Style(s.Width(s.Fill)).Children(func() { w.identitySelect(w.connectForm.identityID, true) })
+				})
 				ui.Field("昵称", func() {
 					ui.TextInput(w.connectForm.nickname).
-						Placeholder("显示名称").
+						Placeholder("留空使用身份昵称").
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
@@ -108,7 +108,7 @@ func (w *Window) renderConnectModal() {
 func (w *Window) submitConnectForm() {
 	address := strings.TrimSpace(w.connectForm.address.Peek())
 	nickname := strings.TrimSpace(w.connectForm.nickname.Peek())
-	if address == "" || nickname == "" {
+	if address == "" {
 		return
 	}
 
@@ -117,16 +117,18 @@ func (w *Window) submitConnectForm() {
 		name = address
 	}
 
+	identityID := w.connectForm.identityID.Peek()
 	bookmarkID := w.connectForm.editingID.Peek()
 	serverPassword := w.connectForm.serverPassword.Peek()
 	defaultChannel := strings.TrimSpace(w.connectForm.defaultChannel.Peek())
 
 	if w.connectForm.saveBookmark.Peek() || bookmarkID != "" {
-		next := slices.Clone(w.savedBookmarks.Peek())
+		next := slices.Clone(w.profile.Peek().Bookmarks)
 		if bookmarkID == "" {
-			bookmarkID = fmt.Sprintf("srv-%d", time.Now().UnixNano())
+			bookmarkID = storage.NewID()
 			next = append(next, storage.Bookmark{
 				ID:             bookmarkID,
+				IdentityID:     identityID,
 				Name:           name,
 				Address:        address,
 				Nickname:       nickname,
@@ -136,16 +138,22 @@ func (w *Window) submitConnectForm() {
 		} else {
 			for i := range next {
 				if next[i].ID == bookmarkID {
+					next[i].IdentityID = identityID
 					next[i].Name = name
 					next[i].Address = address
 					next[i].Nickname = nickname
 					next[i].ServerPassword = serverPassword
+					if next[i].DefaultChannel != defaultChannel {
+						next[i].ChannelPassword = ""
+					}
 					next[i].DefaultChannel = defaultChannel
 					break
 				}
 			}
 		}
-		w.saveBookmarks(next)
+		if !w.saveBookmarks(next) {
+			return
+		}
 	}
 
 	shouldConnect := w.connectForm.connectNow
@@ -159,7 +167,7 @@ func (w *Window) submitConnectForm() {
 	w.connectForm.open.Set(false)
 
 	if shouldConnect {
-		w.connectWithParams(params)
+		w.connectWithParams(params, identityID)
 	}
 }
 
@@ -228,6 +236,8 @@ type settingsNavItem struct {
 }
 
 var settingsNavItems = []settingsNavItem{
+	{id: settingsTabAccount, group: "用户", label: "账户", icon: iconAccount, keywords: "myteamspeak 账号 登录 同步 书签"},
+	{id: settingsTabIdentity, group: "用户", label: "身份", icon: iconIdentity, keywords: "安全级别 默认 昵称 唯一标识符 导入 identity"},
 	{
 		id:       settingsTabVoice,
 		group:    "音频与体验",
@@ -299,9 +309,7 @@ func (w *Window) renderSettingsSidebar() {
 	).Children(func() {
 		// Top user identity summary matching Discord's settings rail header.
 		ui.Row().Style(s.Width(s.Fill), s.Padding(4, 6), s.Align(s.Center), s.Gap(10)).Children(func() {
-			ui.DynamicOn(w.displayNickname, func(nick string) {
-				ui.Avatar(nick, nil).Style(s.Width(36), s.Height(36), s.FontSize(13.5), s.NoShrink(true))
-			})
+			w.renderAvatar(36, w.selfAvatar)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 				ui.Text(w.displayNickname).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
 				ui.Text("TeamSpeak 客户端").Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
@@ -421,6 +429,10 @@ func (w *Window) renderSettingsContent() {
 				).Children(func() {
 					ui.DynamicOn(w.audioModal.activeTab.Get, func(tab string) {
 						switch tab {
+						case settingsTabAccount:
+							w.renderAccountTab()
+						case settingsTabIdentity:
+							w.renderIdentityTab()
 						case settingsTabAppearance:
 							w.renderSettingsAppearanceTab()
 						case settingsTabAbout:

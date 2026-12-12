@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -22,8 +23,7 @@ func main() {
 			log.Fatalf("resolve user data path: %v", err)
 		}
 
-		bookmarks := storage.NewBookmarkStore(dataDir)
-		identities := storage.NewIdentityStore(dataDir)
+		profiles := storage.NewProfileStore(dataDir, mygo.Secrets)
 		audioStore := storage.NewAudioSettingsStore(dataDir)
 
 		var voiceCtrl teamspeak.VoiceController
@@ -41,10 +41,10 @@ func main() {
 			voiceCtrl = audioPipeline
 		}
 
-		session := teamspeak.NewSession(identities, voiceCtrl)
+		session := teamspeak.NewSession(voiceCtrl)
 
 		var win *mygo.Window
-		view := desktop.NewWindow(session, bookmarks, func(fn func()) {
+		view := desktop.NewWindow(session, profiles, func(fn func()) {
 			if win != nil {
 				win.Update(fn)
 			}
@@ -53,7 +53,7 @@ func main() {
 			view.SetAudioControls(audioPipeline, audioStore)
 		}
 
-		win = mygo.NewWindow(mygo.WindowOptions{
+		opts := mygo.WindowOptions{
 			Title:     "TeamSpeak",
 			StateKey:  "main",
 			Width:     1200,
@@ -61,7 +61,13 @@ func main() {
 			MinWidth:  800,
 			MinHeight: 540,
 			Content:   ui.View(view.View),
-		})
+		}
+		if runtime.GOOS == "windows" {
+			opts.TitleBarStyle = mygo.TitleBarHidden
+			opts.TitleBarHeight = desktop.TopBarHeight
+		}
+		win = mygo.NewWindow(opts)
+		view.RestoreAccount()
 
 		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 			view.Close()

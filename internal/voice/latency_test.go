@@ -248,7 +248,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 
 		drainCtx, drainCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		for {
-			if _, err := engine.ReadCapturePCM(drainCtx, capBuf); err != nil {
+			if _, err := readCapture(drainCtx, engine.PollCapturePCM, capBuf); err != nil {
 				break
 			}
 		}
@@ -261,7 +261,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			time.Sleep(180 * time.Millisecond)
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
 			for {
-				if _, err := engine.ReadCapturePCM(flushCtx, capBuf); err != nil {
+				if _, err := readCapture(flushCtx, engine.PollCapturePCM, capBuf); err != nil {
 					break
 				}
 			}
@@ -275,7 +275,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 			detected := false
 			for {
-				nBytes, err := engine.ReadCapturePCM(waitCtx, capBuf)
+				nBytes, err := readCapture(waitCtx, engine.PollCapturePCM, capBuf)
 				if err != nil {
 					break
 				}
@@ -322,7 +322,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			// Wait until any previous trial's hangover tail finishes (nBytes == 0 or quiet).
 			drainCtx, drainCancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
 			for {
-				n, err := engine.ReadCaptureOpus(drainCtx, opusBuf)
+				n, err := readCapture(drainCtx, engine.PollCaptureOpus, opusBuf)
 				if err != nil || n == 0 {
 					break
 				}
@@ -340,7 +340,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 			detected := false
 			for {
-				nBytes, err := engine.ReadCaptureOpus(waitCtx, opusBuf)
+				nBytes, err := readCapture(waitCtx, engine.PollCaptureOpus, opusBuf)
 				if err != nil {
 					break
 				}

@@ -1,5 +1,5 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use opus2::{Channels, SoftClip};
@@ -12,7 +12,6 @@ use crate::denoise::NoiseSuppressor;
 use crate::device::SharedState;
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
-use crate::mygo::{Context, Error};
 
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
 const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
@@ -308,7 +307,7 @@ impl CapturePipeline {
         None
     }
 
-    fn step_opus_at(
+    pub fn step_opus_at(
         &mut self,
         shared: &SharedState,
         out: &mut [u8],
@@ -387,56 +386,24 @@ impl CapturePipeline {
         }
     }
 
-    /// Blocks until a voiced or app-audio Opus frame (> 0) or end-of-speech transition (0) is produced.
-    pub fn read_opus(
-        capture: &Mutex<Self>,
+    pub fn step_pcm(
+        &mut self,
         shared: &SharedState,
-        ctx: &Context,
         out: &mut [u8],
-    ) -> Result<usize, Error> {
-        loop {
-            ctx.check()?;
-            let result = {
-                let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-                cap.step_opus_at(shared, out, Instant::now())
-            };
-
-            match result {
-                Some(res) => return res.map_err(Into::into),
-                None => ctx.sleep(Duration::from_millis(2))?,
-            }
+    ) -> Option<Result<usize, AudioError>> {
+        if !self.pop_latest_mic_frame(shared) {
+            return None;
         }
-    }
-
-    /// Blocks until the next 20ms mono f32 LE frame is written into `out`.
-    pub fn read_pcm(
-        capture: &Mutex<Self>,
-        shared: &SharedState,
-        ctx: &Context,
-        out: &mut [u8],
-    ) -> Result<usize, Error> {
-        let required_bytes = FRAME_SAMPLES * 4;
-        loop {
-            ctx.check()?;
-            let got_frame = {
-                let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-                if cap.pop_latest_mic_frame(shared) {
-                    cap.process_mic_dsp(shared);
-                    for (i, sample) in cap.frame_scratch.iter().enumerate() {
-                        let off = i * 4;
-                        out[off..off + 4].copy_from_slice(&sample.to_le_bytes());
-                    }
-                    true
-                } else {
-                    false
-                }
-            };
-
-            if got_frame {
-                return Ok(required_bytes);
-            }
-            ctx.sleep(Duration::from_millis(2))?;
+        self.process_mic_dsp(shared);
+        for (bytes, sample) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.frame_scratch)
+        {
+            *bytes = sample.to_le_bytes();
         }
+        Some(Ok(FRAME_SAMPLES * 4))
     }
 }
 
@@ -488,7 +455,7 @@ mod tests {
                 panic!("missing music packet")
             };
             assert!(n > 0);
-            mixer.push_opus(1, seq, i64::from(seq) * 20_000, &out[..n], &stats)?;
+            mixer.push_opus(1, seq, i64::from(seq) * 20_000, &out[..n], &stats);
         }
         let mut decoded = [[0.0; 2]; FRAME_SAMPLES];
         assert!(mixer.mix_into(&mut decoded, false, true, 1.0, &stats));

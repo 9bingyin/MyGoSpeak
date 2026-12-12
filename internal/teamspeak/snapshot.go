@@ -5,17 +5,18 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-
-	"teamspeak-client/internal/audioengine"
+	"github.com/honeybbq/teamspeak-go/identity"
 )
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.
 type ConnectParams struct {
-	BookmarkID     string
-	Address        string
-	Nickname       string
-	ServerPassword string
-	DefaultChannel string
+	Identity        *identity.Identity
+	ChannelPassword string
+	BookmarkID      string
+	Address         string
+	Nickname        string
+	ServerPassword  string
+	DefaultChannel  string
 }
 
 // ChatMessage represents a single rendered chat line in a channel, server, or private thread.
@@ -26,6 +27,7 @@ type ChatMessage struct {
 	PeerID     ts.ClientID
 	PeerName   string
 	SenderID   ts.ClientID
+	SenderUID  ts.UID
 	SenderName string
 	Body       string
 	SentAt     time.Time
@@ -51,7 +53,6 @@ type ServerSnapshot struct {
 	Away            bool
 	AwayMessage     string
 	Speaking        map[ts.ClientID]bool
-	SpeakerLevels   map[ts.ClientID]audioengine.SpeakerLevel
 	Messages        []ChatMessage
 	ConnectLogs     []string
 	LastError       string
@@ -59,7 +60,7 @@ type ServerSnapshot struct {
 
 // ServerTitle returns the live virtual server name when available, falling back to address.
 func (s ServerSnapshot) ServerTitle() string {
-	if name := s.View.ServerName(); name != "" {
+	if name := s.View.Server.Name; name != "" {
 		return name
 	}
 	if s.Address != "" {

@@ -223,7 +223,7 @@ func (f *fakeService) SetAway(_ context.Context, away bool, message string) erro
 	return nil
 }
 
-func newTestHarness(t *testing.T, svc Service, bookmarks *storage.BookmarkStore) (*Window, *ui.Tester, func()) {
+func newTestHarness(t *testing.T, svc Service, bookmarks *storage.ProfileStore) (*Window, *ui.Tester, func()) {
 	t.Helper()
 	var mu sync.Mutex
 	var queued []func()
@@ -266,9 +266,33 @@ func newTestHarness(t *testing.T, svc Service, bookmarks *storage.BookmarkStore)
 	return win, tester, flush
 }
 
+func TestWindowPreferencesSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	t.Run("save", func(t *testing.T) {
+		svc := newFakeService(teamspeak.ServerSnapshot{})
+		w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
+		w.themeMode.Set(1)
+		w.bookmarksExpanded.Set(false)
+		w.sidebarOpen.Set(false)
+		svc.publish(teamspeak.ServerSnapshot{MicrophoneMuted: true, SpeakerMuted: true, Away: true})
+		flush()
+		w.sidebarWidth.Set(410)
+		flush()
+	})
+	svc := newFakeService(teamspeak.ServerSnapshot{})
+	w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
+	flush()
+	if w.themeMode.Peek() != 1 || w.bookmarksExpanded.Peek() || w.sidebarOpen.Peek() || w.sidebarWidth.Peek() != 410 {
+		t.Fatal("window preferences did not survive restart")
+	}
+	if snap := svc.Snapshot(); !snap.MicrophoneMuted || !snap.SpeakerMuted || snap.Away {
+		t.Fatal("expected only manual mute settings to survive restart")
+	}
+}
+
 func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
-	bookmarks := storage.NewBookmarkStore(t.TempDir())
+	bookmarks := storage.NewProfileStore(t.TempDir(), nil)
 
 	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
@@ -306,7 +330,8 @@ func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
 		t.Fatalf("expected 1 Connect call, got %d", calls)
 	}
 
-	saved, err := bookmarks.Load()
+	profile, err := bookmarks.Load()
+	saved := profile.Bookmarks
 	if err != nil {
 		t.Fatalf("load saved bookmarks: %v", err)
 	}
@@ -1025,11 +1050,16 @@ func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testin
 }
 
 func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
-	bookmarks := storage.NewBookmarkStore(t.TempDir())
+	bookmarks := storage.NewProfileStore(t.TempDir(), nil)
 	initialBM := []storage.Bookmark{
 		{ID: "bm-1", Name: "Work TS", Address: "ts.work.local:9987", Nickname: "Alice"},
 	}
-	if err := bookmarks.Save(initialBM); err != nil {
+	profile, err := bookmarks.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.Bookmarks = initialBM
+	if err := bookmarks.Save(profile); err != nil {
 		t.Fatalf("seed bookmarks: %v", err)
 	}
 
@@ -1066,8 +1096,8 @@ func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
 		t.Fatalf("expected delete confirmation alert open")
 	}
 	tester.Key(0, ui.KeyEnter)
-	if len(win.savedBookmarks.Peek()) != 1 {
-		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.savedBookmarks.Peek()))
+	if len(win.profile.Peek().Bookmarks) != 1 {
+		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.profile.Peek().Bookmarks))
 	}
 
 	win.requestDeleteBookmark(initialBM[0])
@@ -1075,8 +1105,8 @@ func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
 	if err := tester.Click("删除"); err != nil {
 		t.Fatalf("click destructive delete button: %v", err)
 	}
-	if len(win.savedBookmarks.Peek()) != 0 {
-		t.Fatalf("expected bookmark deleted, got %+v", win.savedBookmarks.Peek())
+	if len(win.profile.Peek().Bookmarks) != 0 {
+		t.Fatalf("expected bookmark deleted, got %+v", win.profile.Peek().Bookmarks)
 	}
 }
 
@@ -1312,12 +1342,17 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 }
 
 func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
-	bookmarks := storage.NewBookmarkStore(t.TempDir())
+	bookmarks := storage.NewProfileStore(t.TempDir(), nil)
 	seed := []storage.Bookmark{
 		{ID: "bm-1", Name: "Alpha Guild", Address: "alpha.ts.local:9987", Nickname: "Bingyin"},
 		{ID: "bm-2", Name: "Beta Lounge", Address: "beta.ts.local:9987", Nickname: "Bingyin"},
 	}
-	if err := bookmarks.Save(seed); err != nil {
+	profile, err := bookmarks.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile.Bookmarks = seed
+	if err := bookmarks.Save(profile); err != nil {
 		t.Fatalf("seed bookmarks: %v", err)
 	}
 

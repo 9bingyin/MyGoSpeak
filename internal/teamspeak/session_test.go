@@ -9,13 +9,11 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"github.com/honeybbq/teamspeak-go/identity"
 )
 
 func TestSessionValidationAndErrorsAreEnglishOrRawSDK(t *testing.T) {
-	sess := NewSession(storage.NewIdentityStore(t.TempDir()), nil)
+	sess := NewSession(nil)
 	ctx := context.Background()
 
 	if err := sess.Connect(ctx, ConnectParams{Nickname: "Alice"}); !errors.Is(err, ErrEmptyAddress) {
@@ -36,7 +34,7 @@ func TestSessionValidationAndErrorsAreEnglishOrRawSDK(t *testing.T) {
 }
 
 func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
-	sess := NewSession(storage.NewIdentityStore(t.TempDir()), nil)
+	sess := NewSession(nil)
 
 	var (
 		mu            sync.Mutex
@@ -67,11 +65,15 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
+	id, err := identity.Generate(ctx, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
 		// Unused local UDP port triggers immediate resolve + handshake packets & debug logs.
 		done <- sess.Connect(ctx, ConnectParams{
-			Address:  "127.0.0.1:19987",
+			Identity: id, Address: "127.0.0.1:19987",
 			Nickname: "Alice",
 		})
 	}()
@@ -138,13 +140,13 @@ func (f *fakeVoiceController) SetSpeakerMuted(muted bool) {
 	f.spkMuted = muted
 	f.mu.Unlock()
 }
-func (f *fakeVoiceController) SetCallbacks(func(map[ts.ClientID]bool, map[ts.ClientID]audioengine.SpeakerLevel), func(error)) {
+func (f *fakeVoiceController) SetCallbacks(func(map[ts.ClientID]bool), func(error)) {
 }
 func (f *fakeVoiceController) Close() error { return nil }
 
 func TestSessionConcurrentAFKAndMicMuteConvergesVoiceState(t *testing.T) {
 	vc := &fakeVoiceController{delay: time.Millisecond}
-	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	sess := NewSession(vc)
 	ctx := context.Background()
 
 	var wg sync.WaitGroup
@@ -175,7 +177,7 @@ func TestSessionConcurrentAFKAndMicMuteConvergesVoiceState(t *testing.T) {
 
 func TestSessionAwayClearedOnDisconnectAndServerSwitch(t *testing.T) {
 	vc := &fakeVoiceController{}
-	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	sess := NewSession(vc)
 	ctx := context.Background()
 
 	// Explicit Disconnect clears local away status & message and unmutes voice.
@@ -218,7 +220,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// 1. Mic mute server failure must NOT auto-unmute local mic.
 	t.Run("mic mute preserved on server failure", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		sess.mu.Lock()
 		sess.generation = 1
 		sess.updateClientFn = func(context.Context, ts.ClientUpdateOptions) error {
@@ -238,7 +240,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// 2. AFK failure still rolls back even if speaker mute changed concurrently.
 	t.Run("afk rollback independent of speaker toggle", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		started := make(chan struct{}, 1)
 		release := make(chan struct{})
 		callNum := 0
@@ -290,7 +292,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// 3. Rapid SetAway(true) + SetAway(false) delivers strictly ordered final state (away=false).
 	t.Run("serialized server sync prevents out-of-order away", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		firstStarted := make(chan struct{}, 1)
 		releaseFirst := make(chan struct{})
 		var (
@@ -345,7 +347,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// 4. Failing SetAway(false) from before Disconnect must NOT restore old AFK state.
 	t.Run("disconnect invalidates in-flight away rollback", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		started := make(chan struct{}, 1)
 		release := make(chan struct{})
 		sess.mu.Lock()
@@ -379,7 +381,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// never to the intermediate optimistic false state (which would unmute the mic).
 	t.Run("consecutive failed afk updates preserve confirmed away", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		secondStarted := make(chan struct{}, 1)
 		releaseSecond := make(chan struct{})
 		var (
@@ -453,7 +455,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 	// 6. Disconnecting while AFK cancels the session and detaches voice BEFORE lifting AFK mic mute.
 	t.Run("disconnect detaches voice before lifting afk mute", func(t *testing.T) {
 		vc := &fakeVoiceController{}
-		sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+		sess := NewSession(vc)
 		if err := sess.SetAway(ctx, true, "afk"); err != nil {
 			t.Fatalf("SetAway: %v", err)
 		}
@@ -498,7 +500,7 @@ func TestSessionAwayEditInterruptedByReconnect(t *testing.T) {
 	} {
 		t.Run(result.name, func(t *testing.T) {
 			vc := &fakeVoiceController{}
-			sess := NewSession(nil, vc)
+			sess := NewSession(vc)
 			sess.updateClientFn = func(_ context.Context, opts ts.ClientUpdateOptions) error {
 				if *opts.AwayMessage == "meeting" {
 					sess.handleDisconnected(nil, sess.generation, tsclient.DisconnectedEvent{WillReconnect: true})
@@ -523,7 +525,7 @@ func TestSessionAwayEditInterruptedByReconnect(t *testing.T) {
 
 func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
 	vc := &fakeVoiceController{}
-	sess := NewSession(nil, vc)
+	sess := NewSession(vc)
 	if err := sess.SetAway(t.Context(), true, "lunch"); err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +547,7 @@ func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
 
 func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {
 	vc := &fakeVoiceController{}
-	sess := NewSession(storage.NewIdentityStore(t.TempDir()), vc)
+	sess := NewSession(vc)
 	ctx := context.Background()
 
 	// Going away with a message updates snapshot and mutes local voice transmission.

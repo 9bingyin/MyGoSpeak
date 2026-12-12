@@ -150,9 +150,6 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 	return nil
 }
 func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
-func (f *fakeAudioEngine) SpeakerLevels() ([]audioengine.SpeakerLevel, error) {
-	return nil, nil
-}
 func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -200,19 +197,18 @@ func (f *fakeAudioEngine) SetOutputVolume(volume float64) error {
 	return nil
 }
 
-func (f *fakeAudioEngine) ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error) {
+func (f *fakeAudioEngine) PollCaptureOpus(buf *native.Buffer) (int, error) {
 	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
+	case <-time.After(20 * time.Millisecond):
+		return -1, nil
 	case pkt := <-f.captureQueue:
 		copy(buf.Bytes(), pkt)
 		return len(pkt), nil
 	}
 }
 
-func (f *fakeAudioEngine) ReadCapturePCM(ctx context.Context, _ *native.Buffer) (int, error) {
-	<-ctx.Done()
-	return 0, ctx.Err()
+func (f *fakeAudioEngine) PollCapturePCM(*native.Buffer) (int, error) {
+	return -1, nil
 }
 
 type fakeVoiceStream struct {
@@ -316,7 +312,7 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 
 	p := NewPipeline(eng)
 	speaking := make(chan map[ts.ClientID]bool, 8)
-	p.SetCallbacks(func(active map[ts.ClientID]bool, _ map[ts.ClientID]audioengine.SpeakerLevel) {
+	p.SetCallbacks(func(active map[ts.ClientID]bool) {
 		speaking <- active
 	}, nil)
 	waitForSpeaker := func(id ts.ClientID) {

@@ -12,8 +12,7 @@ crate-type = ["cdylib"]
 capture-system-or-process-audio = "1.4"
 cpal = "0.18"
 nnnoiseless = { version = "0.5", default-features = false }
-libopus_sys = { version = "0.3", features = ["dynamic"] }
-opus2 = { version = "0.4", default-features = false, features = ["backend-libopus", "dynamic"] }
+opus2 = { version = "0.4", default-features = false, features = ["backend-libopus"] }
 ringbuf = "0.4"
 rubato = "0.16"
 sonora = "0.3"
@@ -21,3 +20,7 @@ thiserror = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
+opus2 = { version = "0.4", default-features = false, features = ["dynamic"] }
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+opus2 = { version = "0.4", default-features = false, features = ["static", "bundled"] }

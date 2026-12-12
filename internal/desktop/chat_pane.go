@@ -3,6 +3,7 @@ package desktop
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"time"
 
@@ -69,7 +70,7 @@ func (w *Window) renderMainWorkspace() {
 }
 
 func (w *Window) renderUnifiedToolbar() {
-	ui.Toolbar(func() {
+	toolbar := ui.Toolbar(func() {
 		sidebarLabel := func() string {
 			return ternaryString(w.sidebarOpen.Get(), "隐藏侧边栏", "显示侧边栏")
 		}
@@ -201,13 +202,19 @@ func (w *Window) renderUnifiedToolbar() {
 		Label("主工具栏").
 		Style(
 			s.Width(s.Fill),
-			s.Height(topBarHeight),
+			s.Height(TopBarHeight),
 			s.NoShrink(true),
 			s.Padding(0, 12),
 			s.Gap(4),
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(colorHairline),
 		)
+	if runtime.GOOS == "windows" {
+		bar := ui.Current().TitleBar()
+		toolbar.DragWindow().Style(s.Dynamic(func() s.Attr {
+			return s.Padding(0, 12+bar.Get().Right, 0, 12)
+		}))
+	}
 }
 
 func (w *Window) renderAppAudioPopover() {
@@ -378,7 +385,7 @@ func (w *Window) renderConnectingState() {
 	targetText := func() string {
 		snap := w.snapshot.Get()
 		target := snap.Address
-		if bm := w.findBookmark(w.savedBookmarks.Get(), snap.BookmarkID); bm != nil {
+		if bm := w.findBookmark(w.profile.Get().Bookmarks, snap.BookmarkID); bm != nil {
 			name := bookmarkDisplayName(*bm)
 			if name != bm.Address {
 				target = name + " (" + bm.Address + ")"
@@ -578,9 +585,9 @@ func (w *Window) renderWelcomeState() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Text("已保存的服务器").Style(s.FontSize(14), s.FontWeight(s.Semibold))
-						ui.Show(func() bool { return len(w.savedBookmarks.Get()) > 0 }, func() {
+						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
 							ui.Badge(func() string {
-								return fmt.Sprintf("%d", len(w.savedBookmarks.Get()))
+								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
 							}).Style(s.FontFeatures("tnum"))
 						})
 						ui.Spacer()
@@ -589,7 +596,7 @@ func (w *Window) renderWelcomeState() {
 							Style(s.FontSize(12), s.Padding(4, 10))
 					})
 
-					ui.Show(func() bool { return len(w.savedBookmarks.Get()) == 0 }, func() {
+					ui.Show(func() bool { return len(w.profile.Get().Bookmarks) == 0 }, func() {
 						ui.Column().Style(
 							s.Width(s.Fill),
 							s.Padding(32, 24),
@@ -620,7 +627,7 @@ func (w *Window) renderWelcomeState() {
 							s.Columns(s.Repeat(2, s.Fr(1))),
 							s.Gap(12),
 						).Children(func() {
-							ui.For(w.savedBookmarks, func(bm storage.Bookmark) string { return bm.ID }, func(bm storage.Bookmark) {
+							ui.For(func() []storage.Bookmark { return w.profile.Get().Bookmarks }, func(bm storage.Bookmark) string { return bm.ID }, func(bm storage.Bookmark) {
 								w.renderWelcomeBookmarkCard(bm)
 							})
 						})
@@ -664,7 +671,7 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 
 	card.Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-			ui.Avatar(name, nil).Style(s.Width(36), s.Height(36), s.FontSize(13), s.NoShrink(true))
+			w.renderBookmarkIcon(bm, 36)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				ui.Text(name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
 				ui.Text(bm.Address).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
@@ -757,13 +764,14 @@ func (w *Window) renderMessageList() {
 						s.Hover(s.Background(colorRowHoverSoft)),
 					).Children(func() {
 						if !it.compact {
-							ui.Avatar(msg.SenderName, nil).Style(
-								s.Width(26),
-								s.Height(26),
-								s.FontSize(10),
-								s.Margin(2, 0, 0, 0),
-								s.NoShrink(true),
-							)
+							w.renderAvatar(26, func() avatarSource {
+								snap := w.snapshot.Get()
+								member, ok := snap.View.Client(msg.SenderID)
+								if !ok || msg.SenderUID != "" && (member.UID == nil || *member.UID != msg.SenderUID) {
+									return avatarSource{}
+								}
+								return w.memberAvatar(member, msg.SenderID == snap.SelfID)
+							}, s.Margin(2, 0, 0, 0))
 						} else {
 							ui.Box().Style(s.Width(26), s.NoShrink(true))
 						}

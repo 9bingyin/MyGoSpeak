@@ -1,7 +1,7 @@
 package storage
 
 import (
-	"context"
+	"bytes"
 	"os"
 	"path/filepath"
 	"sync"
@@ -10,16 +10,16 @@ import (
 	"github.com/honeybbq/teamspeak-go/identity"
 )
 
-func TestBookmarkStoreRoundTrip(t *testing.T) {
+func TestProfileStoreRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	store := NewBookmarkStore(dir)
+	store := NewProfileStore(dir, nil)
 
 	empty, err := store.Load()
 	if err != nil {
 		t.Fatalf("Load empty: %v", err)
 	}
-	if len(empty) != 0 {
-		t.Fatalf("expected 0 bookmarks, got %d", len(empty))
+	if len(empty.Bookmarks) != 0 {
+		t.Fatalf("expected 0 bookmarks, got %d", len(empty.Bookmarks))
 	}
 
 	want := []Bookmark{
@@ -31,11 +31,13 @@ func TestBookmarkStoreRoundTrip(t *testing.T) {
 			DefaultChannel: "Lobby",
 		},
 	}
-	if err := store.Save(want); err != nil {
+	empty.Bookmarks = want
+	if err := store.Save(empty); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
 
-	got, err := store.Load()
+	profile, err := store.Load()
+	got := profile.Bookmarks
 	if err != nil {
 		t.Fatalf("Load saved: %v", err)
 	}
@@ -48,15 +50,14 @@ func TestBookmarkStoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadDir: %v", err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "bookmarks.json" {
+	if len(entries) != 1 || entries[0].Name() != "local.dat" {
 		t.Fatalf("unexpected files after Save: %+v", entries)
 	}
 }
 
-func TestIdentityStoreConcurrentLoadOrCreateReturnsSameIdentity(t *testing.T) {
+func TestConcurrentProfileLoadReturnsSameIdentity(t *testing.T) {
 	dir := t.TempDir()
-	store := NewIdentityStore(dir)
-	ctx := context.Background()
+	store := NewProfileStore(dir, nil)
 
 	const workers = 4
 	uids := make([]string, workers)
@@ -66,7 +67,12 @@ func TestIdentityStoreConcurrentLoadOrCreateReturnsSameIdentity(t *testing.T) {
 	for i := range workers {
 		go func(idx int) {
 			defer wg.Done()
-			id, err := store.LoadOrCreate(ctx)
+			p, err := store.Load()
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			id, err := p.Identities[0].Parse()
 			if err != nil {
 				errs[idx] = err
 				return
@@ -124,5 +130,48 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 	}
 	if reloaded != want {
 		t.Fatalf("got %+v, want %+v", reloaded, want)
+	}
+}
+
+type testSecrets map[string][]byte
+
+func (s testSecrets) Get(key string) ([]byte, error)    { return s[key], nil }
+func (s testSecrets) Set(key string, data []byte) error { s[key] = data; return nil }
+
+func TestEncryptedProfileAndIdentityExport(t *testing.T) {
+	dir := t.TempDir()
+	secrets := testSecrets{}
+	store := NewProfileStore(dir, secrets)
+	p, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := p.Identities[0]
+	p.Bookmarks = []Bookmark{{ID: NewID(), IdentityID: id.ID, ServerPassword: "private password"}}
+	if err := store.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(store.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(id.Key)) || bytes.Contains(raw, []byte(p.Bookmarks[0].ServerPassword)) {
+		t.Fatal("plaintext profile data")
+	}
+	locked := NewProfileStore(dir, testSecrets{})
+	if _, err := locked.Load(); err == nil || locked.Save(Profile{}) == nil {
+		t.Fatal("missing key did not protect existing profile")
+	}
+	got, err := NewProfileStore(dir, secrets).Load()
+	if err != nil || !got.Equal(p) {
+		t.Fatalf("encrypted profile round trip: %v", err)
+	}
+	path := filepath.Join(dir, "identity.ini")
+	if err := id.Export(path); err != nil {
+		t.Fatal(err)
+	}
+	imported, err := ImportIdentity(path)
+	if err != nil || imported.Key != id.Key || imported.Name != id.Name || imported.Nickname != id.Nickname {
+		t.Fatalf("identity round trip: %v", err)
 	}
 }

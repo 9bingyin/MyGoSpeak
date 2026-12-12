@@ -37,38 +37,6 @@ pub enum FrameKind {
     Plc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GainLimitReason {
-    None,
-    ColdStart,
-    NoiseFloor,
-    PeakHeadroom,
-    MaxGain,
-}
-
-impl GainLimitReason {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::ColdStart => "cold",
-            Self::NoiseFloor => "noise",
-            Self::PeakHeadroom => "peak",
-            Self::MaxGain => "max",
-        }
-    }
-}
-
-/// Real-time per-speaker loudness and gain telemetry for diagnostics.
-#[derive(Clone, Copy, Debug)]
-pub struct LevelDebugSnapshot {
-    pub input_lufs: f64,
-    pub output_lufs: f64,
-    pub gain_db: f64,
-    pub noise_dbfs: f64,
-    pub speech_prob: f64,
-    pub limit_reason: GainLimitReason,
-}
-
 /// ITU-R BS.1770-4 two-stage K-weighting biquad filter at 48kHz.
 struct KWeightFilter {
     // Stage 1: pre-filter high-shelf (+4 dB @ ~1.68 kHz)
@@ -179,10 +147,7 @@ pub struct SpeakerLeveler {
     noise_floor_dbfs: Option<f64>,
     headroom_db: f64,
 
-    gain_db: f64,
-    pub bypassed: bool,
-    last_speech_prob: f64,
-    last_limit_reason: GainLimitReason,
+    pub(super) gain_db: f64,
 }
 
 impl SpeakerLeveler {
@@ -200,9 +165,6 @@ impl SpeakerLeveler {
             noise_floor_dbfs: None,
             headroom_db: 14.0,
             gain_db: 0.0,
-            bypassed: false,
-            last_speech_prob: 0.0,
-            last_limit_reason: GainLimitReason::ColdStart,
         }
     }
 
@@ -212,7 +174,6 @@ impl SpeakerLeveler {
             return;
         }
 
-        self.bypassed = false;
         let prev_gain = db_to_linear(self.gain_db);
         let frame_dt = samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
 
@@ -223,8 +184,8 @@ impl SpeakerLeveler {
                 FrameKind::Fec => 0.5,
                 FrameKind::Plc => 0.0,
             };
-            self.analyze_frame(samples, quality_weight);
-            self.update_gain(frame_dt, target_lufs);
+            let has_speech = self.analyze_frame(samples, quality_weight);
+            self.update_gain(frame_dt, target_lufs, has_speech);
         }
 
         ramp_gain(samples, 1, prev_gain, db_to_linear(self.gain_db));
@@ -232,7 +193,6 @@ impl SpeakerLeveler {
 
     // Release a previous voice gain without learning from music or boosting it into the limiter.
     pub fn release_voice_gain(&mut self, samples: &mut [f32], channels: usize) -> bool {
-        self.bypassed = true;
         let headroom = (PEAK_CEILING_DBFS - peak_dbfs(samples)).max(0.0);
         self.gain_db = self.gain_db.min(headroom);
         let start = db_to_linear(self.gain_db);
@@ -242,41 +202,20 @@ impl SpeakerLeveler {
         self.gain_db == 0.0
     }
 
-    pub fn debug_snapshot(&self) -> LevelDebugSnapshot {
-        let input_lufs = self.speech_lufs.unwrap_or(-90.0);
-        LevelDebugSnapshot {
-            input_lufs,
-            output_lufs: input_lufs + self.gain_db,
-            gain_db: self.gain_db,
-            noise_dbfs: self.noise_floor_dbfs.unwrap_or(-90.0),
-            speech_prob: self.last_speech_prob,
-            limit_reason: self.last_limit_reason,
-        }
-    }
-
-    fn analyze_frame(&mut self, samples: &[f32], quality_weight: f64) {
-        let mut max_prob = 0.0f32;
-        let mut chunk_offset = 0usize;
-
-        while chunk_offset < samples.len() {
-            let end = (chunk_offset + VAD_CHUNK_SAMPLES).min(samples.len());
-            let chunk = &samples[chunk_offset..end];
-            chunk_offset = end;
-
+    fn analyze_frame(&mut self, samples: &[f32], quality_weight: f64) -> bool {
+        let mut has_speech = false;
+        for chunk in samples.chunks(VAD_CHUNK_SAMPLES) {
             let dt = chunk.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
             let k_power = self.k_filter.filter_mean_square(chunk);
-            let prob = self.estimate_speech_prob(chunk);
-            if prob > max_prob {
-                max_prob = prob;
-            }
-
             let peak = chunk.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
             if peak < DIGITAL_SILENCE_PEAK {
                 self.finish_speech_run();
                 continue;
             }
 
+            let prob = self.estimate_speech_prob(chunk);
             if prob >= VAD_SPEECH_THRESHOLD {
+                has_speech = true;
                 self.adjacent_noise = 0;
                 self.adjacent_speech = self.adjacent_speech.saturating_add(1);
                 let weight = f64::from(prob) * quality_weight;
@@ -316,7 +255,7 @@ impl SpeakerLeveler {
             }
         }
 
-        self.last_speech_prob = f64::from(max_prob);
+        has_speech
     }
 
     fn finish_speech_run(&mut self) {
@@ -329,11 +268,6 @@ impl SpeakerLeveler {
     }
 
     fn estimate_speech_prob(&mut self, chunk: &[f32]) -> f32 {
-        let peak = chunk.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        if peak < DIGITAL_SILENCE_PEAK {
-            return 0.0;
-        }
-
         // Feed original amplitude directly to RNNoise so its absolute-energy and spectral
         // features stay within the distribution it was trained on (no fake noise boost).
         self.vad_in.fill(0.0);
@@ -343,47 +277,20 @@ impl SpeakerLeveler {
         self.vad.process_frame(&mut self.vad_out, &self.vad_in)
     }
 
-    fn update_gain(&mut self, dt_secs: f64, target_lufs: f64) {
+    fn update_gain(&mut self, dt_secs: f64, target_lufs: f64, has_speech: bool) {
         let Some(speech_lufs) = self.speech_lufs else {
-            self.last_limit_reason = GainLimitReason::ColdStart;
             return;
         };
 
-        let raw_desired = target_lufs - speech_lufs;
-        let (target_gain_db, reason) = if raw_desired <= 0.0 {
-            (raw_desired.max(MIN_GAIN_DB), GainLimitReason::None)
-        } else {
-            let mut allowed = raw_desired;
-            let mut limit_reason = GainLimitReason::None;
-
-            if allowed > MAX_GAIN_DB {
-                allowed = MAX_GAIN_DB;
-                limit_reason = GainLimitReason::MaxGain;
-            }
-
-            // Peak headroom constraint: avoid driving typical speech peaks into the bus limiter.
-            let peak_allowed = (PEAK_CEILING_DBFS - (speech_lufs + self.headroom_db)).max(0.0);
-            if peak_allowed < allowed {
-                allowed = peak_allowed;
-                limit_reason = GainLimitReason::PeakHeadroom;
-            }
-
-            // Noise floor constraint: cap boost so background hiss stays below MAX_OUTPUT_NOISE_DBFS.
+        let mut target_gain_db = (target_lufs - speech_lufs).clamp(MIN_GAIN_DB, MAX_GAIN_DB);
+        if target_gain_db > 0.0 {
+            let peak_limit = PEAK_CEILING_DBFS - (speech_lufs + self.headroom_db);
+            target_gain_db = target_gain_db.min(peak_limit.max(0.0));
             if let Some(noise_db) = self.noise_floor_dbfs {
-                let noise_allowed = (MAX_OUTPUT_NOISE_DBFS - noise_db).max(0.0);
-                if noise_allowed < allowed {
-                    allowed = noise_allowed;
-                    limit_reason = GainLimitReason::NoiseFloor;
-                }
+                target_gain_db = target_gain_db.min((MAX_OUTPUT_NOISE_DBFS - noise_db).max(0.0));
             }
-
-            (allowed, limit_reason)
-        };
-
-        self.last_limit_reason = reason;
-
-        if target_gain_db < self.gain_db || self.last_speech_prob >= f64::from(VAD_SPEECH_THRESHOLD)
-        {
+        }
+        if target_gain_db < self.gain_db || has_speech {
             self.slew_to(target_gain_db, dt_secs);
         }
     }
@@ -467,14 +374,7 @@ mod tests {
             loud_out_db = rms_dbfs(&l);
         }
 
-        let snap = quiet.debug_snapshot();
-        assert!(
-            snap.gain_db > 15.0,
-            "expected > +15 dB boost for very quiet speech, got {:.1} dB (input={:.1} LUFS, limit={:?})",
-            snap.gain_db,
-            snap.input_lufs,
-            snap.limit_reason
-        );
+        assert!(quiet.gain_db > 15.0, "gain = {} dB", quiet.gain_db);
         let diff = (quiet_out_db - loud_out_db).abs();
         assert!(
             diff < 5.0,
@@ -486,14 +386,13 @@ mod tests {
     fn changing_target_slews_speech_gain_at_six_db_per_second() {
         let mut leveler = SpeakerLeveler::new();
         leveler.speech_lufs = Some(-24.0);
-        leveler.last_speech_prob = 1.0;
         for target in [-18.0, -24.0] {
             for _ in 0..50 {
                 let before = leveler.gain_db;
-                leveler.update_gain(0.02, target);
+                leveler.update_gain(0.02, target, true);
                 assert!((leveler.gain_db - before).abs() <= 0.12 + 1e-9);
             }
-            assert!((leveler.debug_snapshot().output_lufs - target).abs() < 1e-9);
+            assert!((-24.0 + leveler.gain_db - target).abs() < 1e-9);
         }
     }
 
@@ -532,18 +431,18 @@ mod tests {
             lvl.process_in_place(&mut frame, FrameKind::Normal, DEFAULT_TARGET_LUFS);
         }
 
-        let snap = lvl.debug_snapshot();
-        assert_eq!(
-            snap.limit_reason,
-            GainLimitReason::NoiseFloor,
-            "expected noise floor constraint to engage, got {:?}",
-            snap
+        let Some(noise) = lvl.noise_floor_dbfs else {
+            panic!("noise floor was not learned")
+        };
+        let limit = (MAX_OUTPUT_NOISE_DBFS - noise).max(0.0);
+        assert!(
+            lvl.speech_lufs
+                .is_some_and(|lufs| DEFAULT_TARGET_LUFS - lufs > limit)
         );
         assert!(
-            snap.gain_db <= (MAX_OUTPUT_NOISE_DBFS - snap.noise_dbfs).max(0.0) + 1e-6,
-            "amplified noise should stay bounded: noise={:.1}, gain={:.1}",
-            snap.noise_dbfs,
-            snap.gain_db
+            lvl.gain_db <= limit + 1e-6,
+            "noise={noise}, gain={}",
+            lvl.gain_db
         );
     }
 

@@ -9,12 +9,29 @@ pub const MAX_OPUS_FRAME_BYTES: usize = 484;
 pub const MAX_DECODED_SAMPLES: usize = 5_760;
 const MIN_DECODED_SAMPLES: usize = 120; // Opus specification minimum frame length at 48kHz (2.5ms)
 
-// opus2 does not expose libopus's LBRR probe. decode_fec alone also succeeds on PLC.
-#[allow(unsafe_code)]
 pub fn has_fec(packet: &[u8]) -> bool {
-    // SAFETY: the borrowed packet stays live and libopus reads at most its supplied length.
-    !packet.is_empty()
-        && unsafe { libopus_sys::opus_packet_has_lbrr(packet.as_ptr(), packet.len() as i32) == 1 }
+    // CELT has no LBRR. Each SILK channel starts with one VAD bit per
+    // 20 ms frame (at least one), followed by its LBRR flag (RFC 6716 §4.2.3).
+    if packet.first().is_none_or(|toc| toc & 0x80 != 0) {
+        return false;
+    }
+    let Ok(parsed) = packet::parse(packet) else {
+        return false;
+    };
+    let Some(header) = parsed.frames.first().and_then(|frame| frame.first()) else {
+        return false;
+    };
+    let Ok(samples) = packet::get_samples_per_frame(packet, TARGET_SAMPLE_RATE) else {
+        return false;
+    };
+    let vad_bits = (samples / crate::dsp::FRAME_SAMPLES).max(1);
+    let left = 0x80 >> vad_bits;
+    let right = if parsed.toc & 0x04 != 0 {
+        left >> (vad_bits + 1)
+    } else {
+        0
+    };
+    header & (left | right) != 0
 }
 
 /// Reads the decoded sample count of an Opus packet at 48kHz without decoding it.
@@ -125,9 +142,9 @@ mod tests {
     use crate::dsp::FRAME_SAMPLES;
 
     #[test]
-    fn opus_roundtrip_fec_and_plc_produce_valid_audio() {
-        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
-        let mut dec = VoiceDecoder::new(Channels::Mono).unwrap_or_else(|e| panic!("{e}"));
+    fn opus_roundtrip_fec_and_plc_produce_valid_audio() -> Result<(), AudioError> {
+        let mut enc = VoiceEncoder::new()?;
+        let mut dec = VoiceDecoder::new(Channels::Mono)?;
 
         let mut pcm = [0.0f32; FRAME_SAMPLES];
         for (i, s) in pcm.iter_mut().enumerate() {
@@ -136,36 +153,24 @@ mod tests {
         }
 
         let mut pkt1 = [0u8; MAX_OPUS_FRAME_BYTES];
-        let n1 = enc
-            .encode_frame(&pcm, &mut pkt1)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let n1 = enc.encode_frame(&pcm, &mut pkt1)?;
         assert!(n1 > 0 && n1 <= MAX_OPUS_FRAME_BYTES);
-        assert_eq!(
-            packet_sample_count(&pkt1[..n1]).unwrap_or_else(|e| panic!("{e}")),
-            FRAME_SAMPLES
-        );
+        assert_eq!(packet_sample_count(&pkt1[..n1])?, FRAME_SAMPLES);
 
         let mut pkt2 = [0u8; MAX_OPUS_FRAME_BYTES];
-        let n2 = enc
-            .encode_frame(&pcm, &mut pkt2)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let n2 = enc.encode_frame(&pcm, &mut pkt2)?;
 
-        let decoded = dec
-            .decode_packet(&pkt1[..n1])
-            .unwrap_or_else(|e| panic!("{e}"));
+        let decoded = dec.decode_packet(&pkt1[..n1])?;
         assert_eq!(decoded.len(), FRAME_SAMPLES);
         assert!(decoded.iter().all(|s| s.is_finite()));
 
-        let fec = dec
-            .decode_fec(&pkt2[..n2], FRAME_SAMPLES)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let fec = dec.decode_fec(&pkt2[..n2], FRAME_SAMPLES)?;
         assert_eq!(fec.len(), FRAME_SAMPLES);
         assert!(fec.iter().all(|s| s.is_finite()));
 
-        let plc = dec
-            .decode_plc(FRAME_SAMPLES)
-            .unwrap_or_else(|e| panic!("{e}"));
+        let plc = dec.decode_plc(FRAME_SAMPLES)?;
         assert_eq!(plc.len(), FRAME_SAMPLES);
         assert!(plc.iter().all(|s| s.is_finite()));
+        Ok(())
     }
 }

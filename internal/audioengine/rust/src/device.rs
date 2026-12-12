@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -19,7 +19,7 @@ use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::mixer::SpeakerMixer;
-use crate::mygo::{AudioApp, Device, SpeakerLevel};
+use crate::mygo::{AudioApp, Device};
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK, fixed_resampler};
 use crate::stats::AtomicStats;
 
@@ -33,7 +33,6 @@ const MAX_GAIN: f32 = 2.0;
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
 const CALLBACK_CHUNK_FRAMES: usize = 480; // bounded chunk size inside CPAL callbacks
-const LEVEL_PUBLISH_INTERVAL: Duration = Duration::from_millis(60);
 
 pub struct SharedState {
     pub stats: AtomicStats,
@@ -47,7 +46,6 @@ pub struct SharedState {
     input_volume_bits: AtomicU32,
     output_volume_bits: AtomicU32,
     app_audio_alive: Mutex<Option<Arc<AtomicBool>>>,
-    pub speaker_levels: Mutex<Vec<SpeakerLevel>>,
 }
 
 impl SharedState {
@@ -64,7 +62,6 @@ impl SharedState {
             input_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
             output_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
             app_audio_alive: Mutex::new(None),
-            speaker_levels: Mutex::new(Vec::new()),
         }
     }
 
@@ -172,26 +169,6 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
     let mut mixer = SpeakerMixer::new();
     let mut sink: Option<HeapProd<[f32; 2]>> = None;
     let mut mix_buf = [[0.0; 2]; PLAYBACK_CHUNK_SAMPLES];
-    let mut last_level_publish = Instant::now() - LEVEL_PUBLISH_INTERVAL;
-
-    let publish_levels = |mixer: &SpeakerMixer| {
-        let levels: Vec<SpeakerLevel> = mixer
-            .speaker_debug_snapshots()
-            .into_iter()
-            .map(|(speaker_key, snap)| SpeakerLevel {
-                speaker_key,
-                input_lufs: snap.input_lufs,
-                output_lufs: snap.output_lufs,
-                gain_db: snap.gain_db,
-                noise_dbfs: snap.noise_dbfs,
-                speech_prob: snap.speech_prob,
-                limit_reason: snap.limit_reason.as_str().to_string(),
-            })
-            .collect();
-        if let Ok(mut guard) = shared.speaker_levels.lock() {
-            *guard = levels;
-        }
-    };
 
     let apply_event =
         |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<[f32; 2]>>| -> bool {
@@ -203,8 +180,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     packet,
                 } => {
                     if sink.is_some() {
-                        let _ =
-                            mixer.push_opus(speaker_key, seq, arrival_us, &packet, &shared.stats);
+                        mixer.push_opus(speaker_key, seq, arrival_us, &packet, &shared.stats);
                     }
                 }
                 MixerEvent::Pcm {
@@ -212,18 +188,11 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     mut samples,
                 } => {
                     let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
-                    let _ = mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
+                    mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
                 }
                 MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
-                MixerEvent::RemoveSpeaker(key) => {
-                    if mixer.remove_speaker(key) {
-                        publish_levels(mixer);
-                    }
-                }
-                MixerEvent::ResetAll => {
-                    mixer.clear();
-                    publish_levels(mixer);
-                }
+                MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
+                MixerEvent::ResetAll => mixer.clear(),
                 MixerEvent::AttachSink(prod) => {
                     *sink = Some(prod);
                     shared.playback_active.store(false, Ordering::Relaxed);
@@ -231,7 +200,6 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 MixerEvent::DetachSink => {
                     *sink = None;
                     mixer.clear();
-                    publish_levels(mixer);
                     shared.playback_active.store(false, Ordering::Relaxed);
                     shared.stats.set_jitter_buffer_ms(0);
                 }
@@ -248,7 +216,6 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
         }
 
         if let Some(prod) = sink.as_mut() {
-            let mut produced_any = false;
             while !mixer.is_idle()
                 && prod.occupied_len() < PLAYBACK_TARGET_RING_SAMPLES
                 && prod.vacant_len() >= PLAYBACK_CHUNK_SAMPLES
@@ -259,17 +226,10 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 let produced =
                     mixer.mix_into(&mut mix_buf, muted, auto_leveling, out_vol, &shared.stats);
                 if produced {
-                    produced_any = true;
                     let _ = prod.push_slice(&mix_buf);
                 } else {
                     break;
                 }
-            }
-            if produced_any
-                && (mixer.is_idle() || last_level_publish.elapsed() >= LEVEL_PUBLISH_INTERVAL)
-            {
-                publish_levels(&mixer);
-                last_level_publish = Instant::now();
             }
             shared
                 .playback_active
@@ -380,21 +340,14 @@ pub fn run_controller(
                 // preserves any active working capture without desynchronizing state.
                 let rb = HeapRb::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let res = AppAudioCapture::start(&app_id, prod).and_then(|mut new_cap| {
+                let res = AppAudioCapture::start(&app_id, prod).and_then(|new_cap| {
                     let alive = new_cap.alive_flag();
-                    let attach_res = capture
+                    capture
                         .lock()
-                        .map_err(|_| AudioError::LockPoisoned)
-                        .and_then(|mut cap| cap.attach_app_audio(cons, Arc::clone(&alive)));
-                    if let Err(err) = attach_res {
-                        new_cap.stop();
-                        return Err(err);
-                    }
+                        .map_err(|_| AudioError::LockPoisoned)?
+                        .attach_app_audio(cons, Arc::clone(&alive))?;
                     shared.set_app_audio_alive(Some(alive));
-                    let old = app_capture.replace(new_cap);
-                    if let Some(mut old_cap) = old {
-                        old_cap.stop();
-                    }
+                    app_capture = Some(new_cap);
                     Ok(())
                 });
                 let _ = reply.send(res);
@@ -429,9 +382,7 @@ fn stop_app_audio(
     if let Ok(mut cap) = capture.lock() {
         cap.detach_app_audio();
     }
-    if let Some(mut old) = app_capture.take() {
-        old.stop();
-    }
+    *app_capture = None;
 }
 
 fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Option<Device> {

@@ -1,0 +1,41 @@
+package storage
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+// Preferences belong to this device across local and cloud profiles.
+type Preferences struct {
+	Theme              int     `json:"theme"`
+	SidebarWidth       float32 `json:"sidebar_width"`
+	SidebarHidden      bool    `json:"sidebar_hidden"`
+	BookmarksCollapsed bool    `json:"bookmarks_collapsed"`
+	MicrophoneMuted    bool    `json:"microphone_muted"`
+	SpeakerMuted       bool    `json:"speaker_muted"`
+}
+
+func (s *ProfileStore) LoadPreferences() (Preferences, error) {
+	var prefs Preferences
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.path), "preferences.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return prefs, nil
+	}
+	if err != nil {
+		return prefs, err
+	}
+	if err := json.Unmarshal(data, &prefs); err != nil {
+		return Preferences{}, err
+	}
+	return prefs, nil
+}
+
+func (s *ProfileStore) SavePreferences(prefs Preferences) error {
+	data, err := json.MarshalIndent(prefs, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(filepath.Dir(s.path), "preferences.json"), append(data, '\n'))
+}

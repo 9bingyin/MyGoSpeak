@@ -1,15 +1,23 @@
 package desktop
 
 import (
+	"bytes"
+	"cmp"
+	"context"
 	"fmt"
+	"image"
+	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/netimage"
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/internal/teamspeak"
 )
 
 func (w *Window) renderSidebar() {
@@ -38,7 +46,7 @@ func (w *Window) renderSidebar() {
 func (w *Window) renderBrandHeader() {
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(topBarHeight),
+		s.Height(TopBarHeight),
 		s.NoShrink(true),
 		s.Padding(0, 12, 0, 14),
 		s.Align(s.Center),
@@ -124,9 +132,9 @@ func (w *Window) renderDisconnectedSidebarBody() {
 					Children(func() {
 						ui.Icon(iconBookmark).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 						ui.Text("书签").Style(s.FontSize(12), s.FontWeight(s.Semibold))
-						ui.Show(func() bool { return len(w.savedBookmarks.Get()) > 0 }, func() {
+						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
 							ui.Badge(func() string {
-								return fmt.Sprintf("%d", len(w.savedBookmarks.Get()))
+								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
 							}).Style(s.FontSize(10.5), s.FontFeatures("tnum"))
 						})
 						ui.Spacer()
@@ -219,7 +227,7 @@ func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 	})
 
 	row.Children(func() {
-		ui.Avatar(name, nil).Style(s.Width(24), s.Height(24), s.FontSize(10), s.NoShrink(true))
+		w.renderBookmarkIcon(bm, 24)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 			ui.Text(name).Style(s.FontSize(13), s.FontWeight(s.Medium), s.SingleLine(true))
 			if name != bm.Address {
@@ -239,7 +247,7 @@ func (w *Window) renderServerSwitcherHeader() {
 
 	ui.Row().Style(
 		s.Width(s.Fill),
-		s.Height(topBarHeight),
+		s.Height(TopBarHeight),
 		s.NoShrink(true),
 		s.Padding(0, 10),
 		s.Align(s.Center),
@@ -261,17 +269,7 @@ func (w *Window) renderServerSwitcherHeader() {
 			)
 
 		switcher.Children(func() {
-			ui.Box().Style(
-				s.Width(8),
-				s.Height(8),
-				s.Radius(4),
-				s.NoShrink(true),
-				s.Background(func() s.Color {
-					snap := w.snapshot.Get()
-					return statusDotColor(snap.Status, snap.Reconnecting)
-				}),
-			)
-
+			ui.DynamicOn(func() ts.IconID { return w.snapshot.Get().View.Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, "服务器", 19) })
 			ui.Text(serverTitle).
 				TooltipTruncated().
 				Style(
@@ -291,7 +289,7 @@ func (w *Window) renderServerSwitcherHeader() {
 		switcher.PopoverMenuButton(func(m *ui.Menu) {
 			m.MaxWidth(280)
 			snap := w.snapshot.Peek()
-			bookmarks := w.savedBookmarks.Peek()
+			bookmarks := w.profile.Peek().Bookmarks
 			curBM := w.findBookmark(bookmarks, snap.BookmarkID)
 			connected := snap.Status == ts.StatusConnected
 			connecting := snap.Status == ts.StatusConnecting || snap.Reconnecting
@@ -462,21 +460,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID) {
 	)
 
 	row.Children(func() {
-		ui.Icon(func() *ui.SVG {
-			if isCurrent() {
-				return iconVolume
-			}
-			return iconHash
-		}).Style(
-			s.FontSize(13),
-			s.NoShrink(true),
-			s.TextColor(func() s.Color {
-				if isCurrent() {
-					return s.Palette.Accent
-				}
-				return s.Palette.TextMuted
-			}),
-		)
+		ui.DynamicOn(func() ts.IconID { ch, _ := w.snapshot.Get().View.Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, "频道", 16) })
 
 		ui.Text(channelName).
 			TooltipTruncated().
@@ -528,23 +512,21 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 	isSpeaking := func() bool {
 		return w.snapshot.Get().Speaking[clientID]
 	}
+	member := ui.NewMemoFunc(func() ts.ClientEntry {
+		m, _ := w.snapshot.Get().View.Client(clientID)
+		return m
+	}, nil)
 	isAway := func() bool {
-		m, ok := w.snapshot.Get().View.Client(clientID)
-		return ok && m.IsAway != nil && *m.IsAway
+		away := member.Get().IsAway
+		return away != nil && *away
 	}
 	awayMsg := func() string {
-		m, ok := w.snapshot.Get().View.Client(clientID)
-		if !ok || m.AwayMessage == nil {
-			return ""
-		}
-		return strings.TrimSpace(*m.AwayMessage)
-	}
-	nickname := func() string {
-		if m, ok := w.snapshot.Get().View.Client(clientID); ok {
-			return m.Nickname
+		if msg := member.Get().AwayMessage; msg != nil {
+			return strings.TrimSpace(*msg)
 		}
 		return ""
 	}
+	nickname := func() string { return member.Get().Nickname }
 
 	ui.Row().Style(
 		s.Width(s.Fill),
@@ -554,15 +536,7 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 		s.Align(s.Center),
 		s.Gap(7),
 	).Children(func() {
-		ui.DynamicOn(nickname, func(nick string) {
-			ui.Avatar(nick, nil).Style(
-				s.Width(18),
-				s.Height(18),
-				s.FontSize(9),
-				s.NoShrink(true),
-				s.When(isSpeaking, s.BorderWidth(1.5), s.BorderColor(colorOnlineGreen)),
-			)
-		})
+		w.renderAvatar(18, func() avatarSource { return w.memberAvatar(member.Get(), isSelf()) }, s.When(isSpeaking, s.BorderWidth(1.5), s.BorderColor(colorOnlineGreen)))
 
 		ui.Text(nickname).
 			TooltipTruncated().
@@ -570,12 +544,10 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 				s.FontSize(13),
 				s.SingleLine(true),
 				s.Grow(1),
+				s.MinWidth(s.Percent(25)),
 				s.Dynamic(func() s.Attr {
 					if isSelf() {
 						return s.Of(s.TextColor(s.Palette.Accent), s.FontWeight(s.Medium))
-					}
-					if isSpeaking() {
-						return s.FontWeight(s.Semibold)
 					}
 					if isAway() {
 						return s.TextColor(s.Palette.TextMuted)
@@ -583,54 +555,6 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 					return s.Attr{}
 				}),
 			)
-
-		ui.Show(func() bool {
-			snap := w.snapshot.Get()
-			_, hasLevel := snap.SpeakerLevels[clientID]
-			return snap.SelfID != clientID && hasLevel
-		}, func() {
-			ui.Text(func() string {
-				if lv, ok := w.snapshot.Get().SpeakerLevels[clientID]; ok {
-					return formatSpeakerLevelCompact(lv)
-				}
-				return ""
-			}).Tooltip(func() string {
-				if lv, ok := w.snapshot.Get().SpeakerLevels[clientID]; ok {
-					return formatSpeakerLevelTooltip(lv)
-				}
-				return ""
-			}).Style(
-				s.Font("monospace"),
-				s.FontSize(10),
-				s.FontFeatures("tnum"),
-				s.NoShrink(true),
-				s.TextColor(func() s.Color {
-					snap := w.snapshot.Get()
-					lv := snap.SpeakerLevels[clientID]
-					speaking := snap.Speaking[clientID]
-					if lv.LimitReason == "noise" || lv.LimitReason == "peak" || lv.LimitReason == "max" {
-						if speaking {
-							return s.Palette.Warning
-						}
-						return s.Palette.Warning.Alpha(0.7)
-					}
-					if speaking {
-						return s.Palette.TextMuted
-					}
-					return s.Palette.TextMuted.Alpha(0.6)
-				}),
-			)
-		})
-
-		ui.Show(isSpeaking, func() {
-			ui.Box().Style(
-				s.Width(6),
-				s.Height(6),
-				s.Radius(3),
-				s.Background(colorOnlineGreen),
-				s.NoShrink(true),
-			)
-		})
 
 		ui.Show(isAway, func() {
 			ui.Show(func() bool { return awayMsg() != "" }, func() {
@@ -653,19 +577,28 @@ func (w *Window) renderMemberRow(clientID ts.ClientID) {
 				Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 		})
 
-		ui.Show(func() bool {
-			m, ok := w.snapshot.Get().View.Client(clientID)
-			return ok && m.IsOutputMuted != nil && *m.IsOutputMuted
-		}, func() {
-			ui.Icon(iconHeadphonesOff).Style(s.FontSize(12), s.TextColor(colorMutedIcon), s.NoShrink(true))
-		}, func() {
-			ui.Show(func() bool {
-				m, ok := w.snapshot.Get().View.Client(clientID)
-				return ok && m.IsInputMuted != nil && *m.IsInputMuted
-			}, func() {
-				ui.Icon(iconMicOff).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		ui.Show(func() bool { v := member.Get().IsInputMuted; return v != nil && *v }, func() {
+			ui.Icon(iconMicOff).Tooltip("已闭麦").Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+		})
+		ui.Show(func() bool { v := member.Get().IsOutputMuted; return v != nil && *v }, func() {
+			ui.Icon(iconHeadphonesOff).Tooltip("已静音").Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+		})
+		groups := ui.NewMemoFunc(func() []groupIcon { return memberGroups(w.snapshot.Get().View, member.Get()) }, slices.Equal[[]groupIcon])
+		ui.Show(func() bool { return len(groups.Get()) != 0 }, func() {
+			ui.Row().Style(s.Gap(4), s.MaxWidth(s.Percent(40)), s.Overflow(s.Clip), s.Align(s.Center)).Children(func() {
+				ui.Dynamic(func() {
+					for _, g := range groups.Get() {
+						w.renderGroupIcon(g)
+					}
+				})
 			})
 		})
+		ui.DynamicOn(func() string {
+			if b := member.Get().Badges; b != nil {
+				return *b
+			}
+			return ""
+		}, w.renderBadges)
 	})
 }
 
@@ -702,31 +635,151 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 	return out
 }
 
-func formatSpeakerLevelCompact(lv audioengine.SpeakerLevel) string {
-	if lv.InputLUFS <= -89.0 {
-		return fmt.Sprintf("vad %.2f", lv.SpeechProb)
-	}
-	base := fmt.Sprintf("%.0f %+.0fdB", lv.InputLUFS, lv.GainDB)
-	if lv.LimitReason != "" {
-		return base + "[" + lv.LimitReason + "]"
-	}
-	return base
+type groupIcon struct {
+	id   ts.IconID
+	name string
 }
 
-func formatSpeakerLevelTooltip(lv audioengine.SpeakerLevel) string {
-	limit := lv.LimitReason
-	if limit == "" {
-		limit = "none"
+func memberGroups(view tsclient.ServerView, member ts.ClientEntry) []groupIcon {
+	var icons []groupIcon
+	if member.IconID != nil && *member.IconID != 0 {
+		icons = append(icons, groupIcon{*member.IconID, "用户图标"})
 	}
-	noise := "n/a"
-	if lv.NoiseDBFS > -89.0 {
-		noise = fmt.Sprintf("%.1f dBFS", lv.NoiseDBFS)
+	var groups []ts.ServerGroup
+	for _, id := range member.ServerGroups {
+		if g, ok := view.ServerGroup(id); ok && g.IconID != 0 {
+			groups = append(groups, g)
+		}
 	}
-	if lv.InputLUFS <= -89.0 {
-		return fmt.Sprintf("等待有效语音 · 噪声底 %s · VAD %.2f · 限制 %s", noise, lv.SpeechProb, limit)
+	slices.SortStableFunc(groups, func(a, b ts.ServerGroup) int { return cmp.Compare(a.SortID, b.SortID) })
+	for _, g := range groups {
+		icons = append(icons, groupIcon{g.IconID, "服务器组：" + g.Name})
 	}
-	return fmt.Sprintf(
-		"输入 %.1f LUFS → 输出 %.1f LUFS · 增益 %+.1f dB · 噪声底 %s · VAD %.2f · 限制 %s",
-		lv.InputLUFS, lv.OutputLUFS, lv.GainDB, noise, lv.SpeechProb, limit,
-	)
+	if id := member.ChannelGroupID; id != nil {
+		if g, ok := view.ChannelGroup(*id); ok && g.IconID != 0 {
+			icons = append(icons, groupIcon{g.IconID, "频道组：" + g.Name})
+		}
+	}
+	return icons
+}
+
+// TeamSpeak reserves these IDs for icons bundled with the client.
+var builtInGroups = map[ts.IconID]string{100: "C", 200: "O", 300: "S", 400: "@", 500: "S", 600: "V"}
+
+func (w *Window) renderGroupIcon(group groupIcon) {
+	letter, ok := builtInGroups[group.id]
+	if !ok {
+		w.renderIcon(group.id, iconGroup, group.name, 16)
+		return
+	}
+	ui.Box().Tooltip(group.name).Style(s.Width(16), s.Height(16), s.NoShrink(true)).Children(func() {
+		ui.Icon(iconDefaultAvatar).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted))
+		ui.Text(letter).Style(s.Position(s.Absolute), s.Right(-1), s.Bottom(-2), s.FontSize(10), s.FontWeight(s.Bold), s.TextColor(colorMutedIcon))
+	})
+}
+
+func (w *Window) renderIcon(id ts.IconID, fallback *ui.SVG, label string, size float32) {
+	ui.Dynamic(func() {
+		if id != 0 {
+			src := w.artworkFor(teamspeak.Artwork{Icon: id})
+			if src.Get() != nil {
+				ui.Image(src).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
+				return
+			}
+		}
+		if fallback == iconGroup {
+			ui.Icon(fallback).Tooltip(label).Style(s.FontSize(size), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
+			return
+		}
+		ui.Image(fallback).Tooltip(label).Style(s.Width(size), s.Height(size), s.NoShrink(true))
+	})
+}
+
+func (w *Window) artworkFor(key teamspeak.Artwork) *ui.Signal[ui.ImageSource] {
+	if sig := w.artwork[key]; sig != nil {
+		return sig
+	}
+	sig := ui.NewSignal[ui.ImageSource](nil)
+	w.artwork[key] = sig
+	svc, ok := w.service.(interface {
+		DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
+	})
+	if !ok {
+		return sig
+	}
+	ctx, gen := w.mediaCtx, w.lastSessionGen
+	go func() {
+		select {
+		case w.downloadSlots <- struct{}{}:
+			defer func() { <-w.downloadSlots }()
+		case <-ctx.Done():
+			return
+		}
+		data, err := svc.DownloadArtwork(ctx, gen, key)
+		if err != nil || len(data) == 0 || ctx.Err() != nil {
+			return
+		}
+		var source ui.ImageSource
+		if cfg, _, err := image.DecodeConfig(bytes.NewReader(data)); err == nil {
+			if int64(cfg.Width)*int64(cfg.Height) > 16<<20 {
+				return
+			}
+			bitmap, err := ui.DecodeBitmapScaled(data, 96)
+			if err != nil {
+				return
+			}
+			source = bitmap
+		} else if key.Icon != 0 {
+			svg, err := ui.ParseSVG(data)
+			if err != nil {
+				return
+			}
+			source = svg
+		} else {
+			return
+		}
+		w.dispatch(func() {
+			if ctx.Err() == nil {
+				if snap := w.snapshot.Peek(); key.Icon != 0 && snap.View.Server.IconID == key.Icon {
+					w.serverIcons[snap.Address] = source
+				}
+				sig.Set(source)
+			}
+		})
+	}()
+	return sig
+}
+
+func (w *Window) renderBadges(value string) {
+	var ids []string
+	for token := range strings.SplitSeq(value, ":") {
+		if list, ok := strings.CutPrefix(token, "badges="); ok && list != "" {
+			ids = append(ids, strings.Split(list, ",")...)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	badges := w.badgeCatalog()
+	ui.Dynamic(func() {
+		catalog := badges.Get()
+		for _, id := range ids {
+			if b, ok := catalog[id]; ok {
+				netimage.Image(b.URL).Tooltip(b.Name).Style(s.Width(16), s.Height(16), s.NoShrink(true))
+			}
+		}
+	})
+}
+
+func (w *Window) badgeCatalog() *ui.Signal[map[string]myteamspeak.Badge] {
+	if w.badges == nil {
+		w.badges = ui.NewSignalFunc(map[string]myteamspeak.Badge(nil), nil)
+		go func() {
+			catalog, err := myteamspeak.Badges(w.ctx)
+			if err == nil {
+				w.dispatch(func() { w.badges.Set(catalog) })
+			}
+		}()
+	}
+	return w.badges
 }

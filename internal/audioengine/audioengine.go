@@ -5,7 +5,6 @@
 package audioengine
 
 import (
-	"context"
 	"io"
 
 	"github.com/egoist/mygo/native"
@@ -51,18 +50,6 @@ type AudioApp struct {
 	ID     string
 	Name   string
 	Active bool
-}
-
-// SpeakerLevel reports real-time loudness, gain, and active limiter diagnostics
-// for a single speaker track inside the audio mixer.
-type SpeakerLevel struct {
-	SpeakerKey  uint64
-	InputLUFS   float64
-	OutputLUFS  float64
-	GainDB      float64
-	NoiseDBFS   float64
-	SpeechProb  float64
-	LimitReason string
 }
 
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
@@ -119,14 +106,10 @@ type Engine interface {
 	RemoveSpeaker(speakerKey uint64) error
 	// ResetSpeakers drops all per-speaker jitter buffers, decoders, and buffered audio.
 	ResetSpeakers() error
-	// ReadCaptureOpus blocks until the microphone produces a voiced Opus packet
-	// (returned byte count > 0) or an end-of-speech transition (returned byte count == 0).
-	// Silence frames are discarded inside Rust without waking Go.
-	ReadCaptureOpus(ctx context.Context, buf *native.Buffer) (int, error)
-	// ReadCapturePCM writes the next captured 20ms 48kHz mono float32 LE frame into buf.
-	ReadCapturePCM(ctx context.Context, buf *native.Buffer) (int, error)
+	// PollCaptureOpus waits up to one frame period. A negative count means no packet yet, zero ends speech.
+	PollCaptureOpus(buf *native.Buffer) (int, error)
+	// PollCapturePCM returns a 20ms mono float32 LE frame or a negative count if none is ready.
+	PollCapturePCM(buf *native.Buffer) (int, error)
 	// Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 	Stats() (Stats, error)
-	// SpeakerLevels returns real-time per-speaker loudness and gain telemetry for diagnostics.
-	SpeakerLevels() ([]SpeakerLevel, error)
 }

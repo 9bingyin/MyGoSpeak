@@ -4,11 +4,15 @@ import "github.com/egoist/mygo/ui"
 
 // Minimal 24x24 outline icons (1.75px stroke) aligned with macOS SF Symbols proportions.
 var (
+	iconDefaultAvatar  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="currentColor"><circle cx="16" cy="11.5" r="6"/><path d="M5.5 26a10.5 8.5 0 0 1 21 0A14 14 0 0 1 5.5 26Z"/></svg>`))
+	iconDefaultChannel = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="#b5c9df" d="M12 0.8 22 6.4v11.2l-10 5.6-10-5.6V6.4Z"/><path fill="#d8e6f4" d="m12 1 9.7 5.5v11L12 12Z"/><path fill="#92abc6" d="M2.3 17.5 12 12l9.7 5.5L12 23Z"/><path d="M12 1 22 6.5v11L12 23 2 17.5v-11Z" fill="none" stroke="#e1ebf6" stroke-width="1.1" stroke-linejoin="round"/></svg>`))
+	iconDefaultServer  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" stroke-linejoin="round"><path fill="#172230" stroke="#9eb5ca" stroke-width="1.6" d="M16 1 29 8.5v15L16 31 3 23.5v-15Z"/><path fill="#a0b9d2" d="m5 22 11-6 11 6-11 6Z"/><path fill="#c2d5e8" d="m5 17 11-6 11 6-11 6Z"/><path fill="#e3eef9" d="m5 12 11-6 11 6-11 6Z"/></svg>`))
+
+	iconAccount  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/></svg>`))
+	iconIdentity = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="2" y="4" width="20" height="16" rx="3"/><circle cx="8" cy="10" r="2"/><path d="M5 16a3 3 0 0 1 6 0m3-7h5m-5 4h5"/></svg>`))
+	iconGroup    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 6v5c0 5 5 9 9 11 4-2 9-6 9-11V6L12 2Z"/><path d="m8 12 3 3 5-6"/></svg>`))
+
 	iconPlus = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`))
-
-	iconHash = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>`))
-
-	iconVolume = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`))
 
 	iconLock = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`))
 

@@ -99,26 +99,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn passthrough_preserves_samples() {
-        let mut r = MonoResampler::new(48_000, 48_000).unwrap_or_else(|e| panic!("{e}"));
+    fn passthrough_preserves_samples() -> Result<(), AudioError> {
+        let mut r = MonoResampler::new(48_000, 48_000)?;
         let input = vec![0.1, -0.2, 0.3, 0.4];
         let mut out = Vec::with_capacity(r.max_output_frames(input.len()));
-        r.process(&input, &mut out)
-            .unwrap_or_else(|e| panic!("{e}"));
+        r.process(&input, &mut out)?;
         assert_eq!(out, input);
+        Ok(())
     }
 
     #[test]
-    fn resamples_44100_to_48000_length() {
-        let mut r = MonoResampler::new(44_100, 48_000).unwrap_or_else(|e| panic!("{e}"));
+    fn resamples_44100_to_48000_length() -> Result<(), AudioError> {
+        let mut r = MonoResampler::new(44_100, 48_000)?;
         let input = vec![0.25; 4410];
         let mut out = Vec::with_capacity(r.max_output_frames(input.len()));
-        r.process(&input, &mut out)
-            .unwrap_or_else(|e| panic!("{e}"));
+        r.process(&input, &mut out)?;
         assert!(
             out.len() > 4400 && out.len() < 4900,
             "unexpected len {}",
             out.len()
         );
+        Ok(())
     }
 }

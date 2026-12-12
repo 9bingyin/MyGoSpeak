@@ -28,13 +28,14 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use capture::CapturePipeline;
 use codec::MAX_OPUS_FRAME_BYTES;
 use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
-use mygo::{AudioApp, Buffer, Context, Device, Engine, Error, SpeakerLevel, Stats};
+use mygo::{AudioApp, Buffer, Device, Engine, Error, Stats};
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
@@ -55,7 +56,6 @@ struct EngineWorkers {
 
 struct NativeAudioEngine {
     workers: Mutex<EngineWorkers>,
-    mixer_tx: Mutex<Option<Sender<MixerEvent>>>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
 }
@@ -85,11 +85,10 @@ impl NativeAudioEngine {
         Ok(Self {
             workers: Mutex::new(EngineWorkers {
                 cmd_tx: Some(cmd_tx),
-                mixer_tx: Some(mixer_tx.clone()),
+                mixer_tx: Some(mixer_tx),
                 ctl_handle: Some(ctl_handle),
                 mix_handle: Some(mix_handle),
             }),
-            mixer_tx: Mutex::new(Some(mixer_tx)),
             shared,
             capture,
         })
@@ -112,16 +111,41 @@ impl NativeAudioEngine {
     }
 
     fn send_mixer(&self, ev: MixerEvent) -> Result<(), Error> {
-        let guard = self.mixer_tx.lock().map_err(|_| AudioError::LockPoisoned)?;
-        let tx = guard.as_ref().ok_or(AudioError::Closed)?;
+        let workers = self.workers.lock().map_err(|_| AudioError::LockPoisoned)?;
+        let tx = workers.mixer_tx.as_ref().ok_or(AudioError::Closed)?;
         tx.send(ev).map_err(|_| AudioError::Closed)?;
         Ok(())
     }
 
-    fn shutdown(&self) {
-        if let Ok(mut tx) = self.mixer_tx.lock() {
-            tx.take();
+    fn poll_capture(
+        &self,
+        mut buf: Buffer,
+        required: usize,
+        mut step: impl FnMut(&mut CapturePipeline, &mut [u8]) -> Option<Result<usize, AudioError>>,
+    ) -> Result<i64, Error> {
+        if buf.len() < required {
+            return Err(AudioError::InvalidBuffer(format!(
+                "capture buffer too small: {} < {required}",
+                buf.len()
+            ))
+            .into());
         }
+        // Return to Go once per frame even during silence so cancellation stays bounded.
+        let deadline = Instant::now() + Duration::from_millis(20);
+        loop {
+            let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+            if let Some(result) = step(&mut cap, buf.bytes_mut()) {
+                return Ok(result? as i64);
+            }
+            drop(cap);
+            if Instant::now() >= deadline {
+                return Ok(-1);
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn shutdown(&self) {
         let (ctl_handle, mix_handle) = {
             let Ok(mut workers) = self.workers.lock() else {
                 return;
@@ -294,42 +318,20 @@ impl Engine for NativeAudioEngine {
         self.send_mixer(MixerEvent::ResetAll)
     }
 
-    fn read_capture_opus(&self, ctx: &Context, mut buf: Buffer) -> Result<i64, Error> {
-        if buf.len() < MAX_OPUS_FRAME_BYTES {
-            return Err(AudioError::InvalidBuffer(format!(
-                "opus capture buffer too small: {} < {MAX_OPUS_FRAME_BYTES}",
-                buf.len()
-            ))
-            .into());
-        }
-        let n = CapturePipeline::read_opus(&self.capture, &self.shared, ctx, buf.bytes_mut())?;
-        Ok(n as i64)
+    fn poll_capture_opus(&self, buf: Buffer) -> Result<i64, Error> {
+        self.poll_capture(buf, MAX_OPUS_FRAME_BYTES, |cap, out| {
+            cap.step_opus_at(&self.shared, out, Instant::now())
+        })
     }
 
-    fn read_capture_pcm(&self, ctx: &Context, mut buf: Buffer) -> Result<i64, Error> {
-        let required_bytes = FRAME_SAMPLES * 4;
-        if buf.len() < required_bytes {
-            return Err(AudioError::InvalidBuffer(format!(
-                "pcm capture buffer too small: {} < {required_bytes}",
-                buf.len()
-            ))
-            .into());
-        }
-        let n = CapturePipeline::read_pcm(&self.capture, &self.shared, ctx, buf.bytes_mut())?;
-        Ok(n as i64)
+    fn poll_capture_pcm(&self, buf: Buffer) -> Result<i64, Error> {
+        self.poll_capture(buf, FRAME_SAMPLES * 4, |cap, out| {
+            cap.step_pcm(&self.shared, out)
+        })
     }
 
     fn stats(&self) -> Result<Stats, Error> {
         Ok(self.shared.stats.snapshot())
-    }
-
-    fn speaker_levels(&self) -> Result<Vec<SpeakerLevel>, Error> {
-        let guard = self
-            .shared
-            .speaker_levels
-            .lock()
-            .map_err(|_| AudioError::LockPoisoned)?;
-        Ok(guard.clone())
     }
 }
 
@@ -341,6 +343,7 @@ mod latency_tests {
     use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
     use crate::denoise::NoiseSuppressor;
     use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+    use crate::error::AudioError;
     use crate::leveler::{FrameKind, SpeakerLeveler};
     use crate::mixer::SpeakerMixer;
     use crate::resampler::MonoResampler;
@@ -369,7 +372,7 @@ mod latency_tests {
 
     #[test]
     #[ignore = "run with `cargo test --release -- --ignored --nocapture` for DSP benchmark"]
-    fn rust_dsp_frame_latency_report() {
+    fn rust_dsp_frame_latency_report() -> Result<(), AudioError> {
         const WARMUP: usize = 25;
         const ITERS: usize = 300;
 
@@ -411,8 +414,8 @@ mod latency_tests {
             }
         }
 
-        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
-        let mut dec = VoiceDecoder::new(opus2::Channels::Mono).unwrap_or_else(|e| panic!("{e}"));
+        let mut enc = VoiceEncoder::new()?;
+        let mut dec = VoiceDecoder::new(opus2::Channels::Mono)?;
         let mut enc_times = Vec::with_capacity(ITERS);
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
@@ -433,13 +436,9 @@ mod latency_tests {
             }
             ns.process_in_place(&mut frame);
             let t1 = Instant::now();
-            let n = enc
-                .encode_frame(&frame, &mut pkt)
-                .unwrap_or_else(|e| panic!("{e}"));
+            let n = enc.encode_frame(&frame, &mut pkt)?;
             let t2 = Instant::now();
-            let decoded = dec
-                .decode_packet(&pkt[..n])
-                .unwrap_or_else(|e| panic!("{e}"));
+            let decoded = dec.decode_packet(&pkt[..n])?;
             let t3 = Instant::now();
             lvl.process_in_place(
                 decoded,
@@ -466,26 +465,24 @@ mod latency_tests {
             let mut f3 = make_speech_frame(i, 0.3);
             let mut f4 = make_speech_frame(i, 0.1);
             let t0 = Instant::now();
-            let _ = mixer_lvl.push_pcm(1, &mut f1, true);
-            let _ = mixer_lvl.push_pcm(2, &mut f2, true);
-            let _ = mixer_lvl.push_pcm(3, &mut f3, true);
-            let _ = mixer_lvl.push_pcm(4, &mut f4, true);
+            mixer_lvl.push_pcm(1, &mut f1, true);
+            mixer_lvl.push_pcm(2, &mut f2, true);
+            mixer_lvl.push_pcm(3, &mut f3, true);
+            mixer_lvl.push_pcm(4, &mut f4, true);
             mixer_lvl.mix_into(&mut out, false, true, 1.0, &bench_stats);
             if i >= WARMUP {
                 mix_lvl_times.push(t0.elapsed().as_secs_f64() * 1e6);
             }
         }
 
-        let mut resamp = MonoResampler::new(44_100, 48_000).unwrap_or_else(|e| panic!("{e}"));
+        let mut resamp = MonoResampler::new(44_100, 48_000)?;
         let mut resamp_times = Vec::with_capacity(ITERS);
         let mut resamp_out = Vec::with_capacity(resamp.max_output_frames(882));
         for i in 0..(WARMUP + ITERS) {
             let frame = make_speech_frame(i, 0.2);
             resamp_out.clear();
             let t0 = Instant::now();
-            resamp
-                .process(&frame[..882], &mut resamp_out)
-                .unwrap_or_else(|e| panic!("{e}"));
+            resamp.process(&frame[..882], &mut resamp_out)?;
             if i >= WARMUP {
                 resamp_times.push(t0.elapsed().as_secs_f64() * 1e6);
             }
@@ -500,5 +497,6 @@ mod latency_tests {
         summarize_us("Full Rust Chain (AEC3+NS+Opus+Leveling)", full_times);
         summarize_us("Mixer (4 speakers + Leveling + Limiter)", mix_lvl_times);
         summarize_us("Resampler (44.1k -> 48k, 20ms)", resamp_times);
+        Ok(())
     }
 }
