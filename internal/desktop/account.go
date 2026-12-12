@@ -490,7 +490,7 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 					}
 					icons := catalog.Get()
 					if len(icons) == 0 {
-						ui.Text(fmt.Sprintf("已获得 %d 枚徽章", len(badges)))
+						ui.Textf("已获得 %d 枚徽章", len(badges))
 						return
 					}
 					selected := displayedBadgeIDs(w.account.base.Get().DisplayedBadges)
@@ -719,7 +719,7 @@ func (w *Window) renderIdentityTab() {
 			level := key.SecurityLevel()
 			target := ui.NewSignal(float64(level))
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Text(fmt.Sprintf("安全级别  %d", level)).Style(s.Grow(1))
+				ui.Textf("安全级别  %d", level).Style(s.Grow(1))
 				ui.Show(a.upgrading.Get, func() {
 					ui.Spinner()
 					ui.Button("取消提升").OnClick(func() {

@@ -1,20 +1,21 @@
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use capture_system_or_process_audio::{
-    ByteOrder, Cancellation, CaptureManager, CaptureTarget, Channel, DiscoveryQuery, DitherMode,
-    Format, Layout, OutputConverterConfig, PartialReason, SampleType, Stop, discover_query,
-    request,
+    discover_query, request, ByteOrder, Cancellation, CaptureManager, CaptureTarget, Channel,
+    DiscoveryQuery, DitherMode, Format, Layout, OutputConverterConfig, PartialReason, SampleType,
+    Stop,
 };
-use ringbuf::HeapProd;
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
-use crate::mygo::AudioApp;
+use crate::mygo::{AudioApp, BroadcastAudio, Error};
+use std::sync::Mutex;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -52,6 +53,7 @@ pub fn list_audio_apps() -> Result<Vec<AudioApp>, AudioError> {
             .map_or(id, Arc::as_ref);
         let active = target.active_audio().unwrap_or(false);
         apps.push(AudioApp {
+            pid: target.pid().unwrap_or_default(),
             id: id.to_string(),
             name: name.to_string(),
             active,
@@ -185,6 +187,60 @@ fn find_target(app_id: &str) -> Result<CaptureTarget, AudioError> {
         }
     }
     Err(AudioError::DeviceNotFound(app_id.to_string()))
+}
+
+struct BroadcastInput {
+    capture: AppAudioCapture,
+    frames: HeapCons<[f32; 2]>,
+    gain: f32,
+}
+struct BroadcastMix(Mutex<Vec<BroadcastInput>>);
+
+pub fn open_broadcast(ids: Vec<String>, gains: Vec<f64>) -> Result<Arc<dyn BroadcastAudio>, Error> {
+    if ids.is_empty() || ids.len() != gains.len() {
+        return Err(Error::other("invalid audio sources"));
+    }
+    let mut inputs = Vec::with_capacity(ids.len());
+    for (id, gain) in ids.into_iter().zip(gains) {
+        let (tx, frames) = HeapRb::new(FRAME_SAMPLES * 5).split();
+        inputs.push(BroadcastInput {
+            capture: AppAudioCapture::start(&id, tx)?,
+            frames,
+            gain: gain.clamp(0.0, 4.0) as f32,
+        });
+    }
+    Ok(Arc::new(BroadcastMix(Mutex::new(inputs))))
+}
+
+impl BroadcastAudio for BroadcastMix {
+    fn close(&self) -> Result<(), Error> {
+        self.0
+            .lock()
+            .map_err(|_| Error::other("audio mix unavailable"))?
+            .clear();
+        Ok(())
+    }
+    fn read_pcm(&self) -> Result<Vec<u8>, Error> {
+        let mut inputs = self
+            .0
+            .lock()
+            .map_err(|_| Error::other("audio mix unavailable"))?;
+        let mut mix = [[0.0_f32; 2]; FRAME_SAMPLES];
+        for input in inputs.iter_mut().filter(|i| i.capture.is_alive()) {
+            for frame in &mut mix {
+                let Some([l, r]) = input.frames.try_pop() else {
+                    break;
+                };
+                frame[0] += l * input.gain;
+                frame[1] += r * input.gain;
+            }
+        }
+        Ok(mix
+            .into_iter()
+            .flatten()
+            .flat_map(|x| x.clamp(-1.0, 1.0).to_le_bytes())
+            .collect())
+    }
 }
 
 #[cfg(test)]

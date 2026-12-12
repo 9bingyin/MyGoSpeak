@@ -49,7 +49,7 @@ func (w *Window) renderMainWorkspace() {
 		s.Align(s.Stretch),
 		s.Background(colorContentBg),
 	).Children(func() {
-		w.renderUnifiedToolbar()
+		ui.Show(func() bool { return !w.video.fullscreen.Get() }, w.renderUnifiedToolbar)
 
 		ui.DynamicOn(w.workspaceMode, func(m workspaceMode) {
 			switch m {
@@ -58,9 +58,12 @@ func (w *Window) renderMainWorkspace() {
 			case workspaceConnecting:
 				ui.DynamicOn(func() uint64 { return w.snapshot.Get().SessionGen }, func(uint64) { w.renderConnectingState() })
 			default:
-				w.renderConnectionBanner()
-				w.renderMessageList()
-				w.renderComposer()
+				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+					w.renderConnectionBanner()
+					w.renderMessageList()
+					w.renderComposer()
+					w.renderLiveStage()
+				})
 			}
 		})
 	})
@@ -125,59 +128,7 @@ func (w *Window) renderUnifiedToolbar() {
 					)
 				})
 
-			micLabel := func() string {
-				return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
-			}
-			ui.Toggle(w.micMuted, "").
-				Label(micLabel).
-				Tooltip(micLabel).
-				OnChange(func() { w.setMicrophoneMuted(w.micMuted.Peek()) }).
-				Style(
-					s.Width(30),
-					s.Height(30),
-					s.Padding(0),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.When(w.micMuted, s.Background(colorMutedPillBg)),
-				).
-				Children(func() {
-					ui.Icon(func() *ui.SVG {
-						if w.micMuted.Get() {
-							return iconMicOff
-						}
-						return iconMic
-					}).Style(
-						s.FontSize(15),
-						s.When(w.micMuted, s.TextColor(colorMutedIcon)),
-					)
-				})
-
-			speakerLabel := func() string {
-				return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
-			}
-			ui.Toggle(w.speakerMuted, "").
-				Label(speakerLabel).
-				Tooltip(speakerLabel).
-				OnChange(func() { w.setSpeakerMuted(w.speakerMuted.Peek()) }).
-				Style(
-					s.Width(30),
-					s.Height(30),
-					s.Padding(0),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
-				).
-				Children(func() {
-					ui.Icon(func() *ui.SVG {
-						if w.speakerMuted.Get() {
-							return iconHeadphonesOff
-						}
-						return iconHeadphones
-					}).Style(
-						s.FontSize(15),
-						s.When(w.speakerMuted, s.TextColor(colorMutedIcon)),
-					)
-				})
+			w.renderVoiceToggles()
 
 			ui.Button("").
 				Label("音频设置").
@@ -735,4 +686,60 @@ func sameMessageGroup(prev, cur teamspeak.ChatMessage) bool {
 		return false
 	}
 	return cur.SentAt.Sub(prev.SentAt) <= 3*time.Minute
+}
+
+func (w *Window) renderVoiceToggles() {
+	micLabel := func() string {
+		return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
+	}
+	ui.Toggle(w.micMuted, "").
+		Label(micLabel).
+		Tooltip(micLabel).
+		OnChange(func() { w.setMicrophoneMuted(w.micMuted.Peek()) }).
+		Style(
+			s.Width(30),
+			s.Height(30),
+			s.Padding(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.When(w.micMuted, s.Background(colorMutedPillBg)),
+		).
+		Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if w.micMuted.Get() {
+					return iconMicOff
+				}
+				return iconMic
+			}).Style(
+				s.FontSize(15),
+				s.When(w.micMuted, s.TextColor(colorMutedIcon)),
+			)
+		})
+
+	speakerLabel := func() string {
+		return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
+	}
+	ui.Toggle(w.speakerMuted, "").
+		Label(speakerLabel).
+		Tooltip(speakerLabel).
+		OnChange(func() { w.setSpeakerMuted(w.speakerMuted.Peek()) }).
+		Style(
+			s.Width(30),
+			s.Height(30),
+			s.Padding(0),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
+		).
+		Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if w.speakerMuted.Get() {
+					return iconHeadphonesOff
+				}
+				return iconHeadphones
+			}).Style(
+				s.FontSize(15),
+				s.When(w.speakerMuted, s.TextColor(colorMutedIcon)),
+			)
+		})
 }

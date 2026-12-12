@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"teamspeak-client/internal/live"
 )
 
 type MemberVolume struct {
@@ -14,6 +16,7 @@ type MemberVolume struct {
 
 // Preferences belong to this device across local and cloud profiles.
 type Preferences struct {
+	Video              live.Settings           `json:"video"`
 	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
 	Theme              int                     `json:"theme"`
 	SidebarWidth       float32                 `json:"sidebar_width"`

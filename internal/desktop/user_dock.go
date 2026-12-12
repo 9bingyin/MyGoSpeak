@@ -43,11 +43,9 @@ func (w *Window) renderVoiceConnectedStrip() {
 	ui.Show(showStrip, func() {
 		ui.Row().Style(
 			s.Width(s.Fill),
-			s.Padding(8, 10),
+			s.Padding(8, 10, 6, 10),
 			s.Align(s.Center),
 			s.Gap(6),
-			s.BorderWidth(0, 0, 1, 0),
-			s.BorderColor(colorHairline),
 		).Children(func() {
 			ui.Column().Style(
 				s.Grow(1),
@@ -184,6 +182,7 @@ func (w *Window) renderVoiceConnectedStrip() {
 					ui.Icon(iconPhoneOff).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
 				})
 		})
+		w.renderStreamButtons()
 	})
 }
 

@@ -556,3 +556,7 @@ func TestPipelineDetectsTargetAppExitAndNotifiesCallback(t *testing.T) {
 		t.Fatalf("expected activeID cleared after natural exit, got %q", activeID)
 	}
 }
+
+func (f *fakeAudioEngine) OpenBroadcastAudio([]string, []float64) (audioengine.BroadcastAudio, error) {
+	return nil, nil
+}

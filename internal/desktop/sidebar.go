@@ -570,6 +570,7 @@ func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
 		ui.Show(func() bool { return mutedLabel.Get() != "" }, func() {
 			ui.Icon(iconHeadphonesOff).Tooltip(mutedLabel.Get).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
 		})
+		w.renderLiveBadge(clientID)
 		icons := ui.NewMemoFunc(func() []memberIcon { return memberIcons(w.serverView.Get(), member.Get()) }, slices.Equal[[]memberIcon])
 		ui.DynamicOn(func() string { return memberBadges(member.Get()) }, func(value string) {
 			w.renderMemberIcons(icons, displayedBadgeIDs(value))

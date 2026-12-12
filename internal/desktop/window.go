@@ -156,6 +156,7 @@ type pendingToast struct {
 
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
+	video         videoState
 	memberVolumes *ui.Signal[map[string]storage.MemberVolume]
 	memberPrompt  *ui.Signal[*memberPrompt]
 	service       Service
@@ -334,6 +335,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		},
 	}
 
+	w.video = newVideoState()
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
 	if store != nil {
 		w.loadPreferences()
@@ -380,6 +382,7 @@ func (w *Window) Close() {
 	if w.flushPreferences != nil {
 		w.flushPreferences()
 	}
+	w.stopLive()
 	w.closed.Store(true)
 	w.cancel()
 	w.audioApplyWG.Wait()
@@ -428,9 +431,9 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	w.applyThemeMode(w.themeMode.Peek())
 	if w.store != nil {
-		w.watchPreferences(c)
+		w.watchPreferences()
 	}
-	w.flushToasts(c)
+	w.flushToasts()
 
 	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
 		s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
@@ -453,7 +456,7 @@ func (w *Window) View() {
 	}
 
 	rootRow.Children(func() {
-		ui.Show(w.sidebarOpen, func() {
+		ui.Show(func() bool { return w.sidebarOpen.Get() && !w.video.fullscreen.Get() }, func() {
 			ui.Box().Style(
 				s.Width(effectiveSidebarWidth),
 				s.MinWidth(minSidebarWidth),
@@ -479,6 +482,7 @@ func (w *Window) View() {
 		})
 	})
 
+	w.renderLiveDialogs()
 	w.renderImageViewer()
 	w.renderConnectModal()
 	w.renderChannelPasswordModal()
@@ -578,7 +582,8 @@ func (w *Window) renderSidebarResizer(
 	})
 }
 
-func (w *Window) flushToasts(c *ui.Context) {
+func (w *Window) flushToasts() {
+	c := ui.Current()
 	if len(w.pendingToasts) == 0 {
 		return
 	}
@@ -608,6 +613,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	newSession := snap.SessionGen != previous.SessionGen
 	newConnection := newSession || snap.ConnectionID != previous.ConnectionID
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
+		w.stopLive()
+		w.video.picker.Set(nil)
 		w.clearImage()
 		w.zoomImage.Set(nil)
 	}
@@ -955,6 +962,7 @@ func (w *Window) loadPreferences() {
 		w.pendingToasts = append(w.pendingToasts, pendingToast{title: "读取偏好设置失败：" + err.Error(), kind: "error"})
 		return
 	}
+	w.video.settings.Set(prefs.Video.Normalize())
 	if prefs.Theme == 1 || prefs.Theme == 2 {
 		w.themeMode.Set(prefs.Theme)
 	}
@@ -973,11 +981,13 @@ func (w *Window) loadPreferences() {
 	}
 }
 
-func (w *Window) watchPreferences(c *ui.Context) {
+func (w *Window) watchPreferences() {
+	c := ui.Current()
 	first := true
 	ui.WatchFunc(func() storage.Preferences {
 		return storage.Preferences{
 			MemberVolumes:      w.memberVolumes.Get(),
+			Video:              w.video.settings.Get(),
 			Theme:              w.themeMode.Get(),
 			SidebarWidth:       w.sidebarWidth.Get(),
 			SidebarHidden:      !w.sidebarOpen.Get(),

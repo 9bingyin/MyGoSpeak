@@ -14,6 +14,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/identity"
+	"github.com/honeybbq/teamspeak-go/stream"
 )
 
 var (
@@ -41,6 +42,7 @@ type Session struct {
 	syncedStateSeq       uint64
 	awaySeq              uint64
 	client               *tsclient.Client
+	streams              *stream.Streams
 	updateClientFn       func(ctx context.Context, opts ts.ClientUpdateOptions) error
 	sessionCancel        context.CancelFunc
 	connectCancel        context.CancelFunc
@@ -159,6 +161,10 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		snap.Status = s.client.Status()
 		if s.connecting && snap.Status == ts.StatusDisconnected {
 			snap.Status = ts.StatusConnecting
+		}
+		if s.streams != nil && snap.Status == ts.StatusConnected && !snap.Reconnecting && s.streams.Supported() {
+			snap.StreamP2P = true
+			snap.Streams = s.streams.List()
 		}
 		snap.ConnectionID = s.client.Session()
 		snap.View = s.client.View()
@@ -288,6 +294,13 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		return context.Canceled
 	}
 	s.client = cli
+	streams := stream.New(cli, stream.Options{})
+	s.streams = streams
+	streams.OnError(func(err error) { s.appendStreamLog(gen, cli.Session(), fmt.Sprintf("SDK %T: %v", err, err)) })
+	streams.OnWarning(func(w stream.WarningEvent) { s.appendStreamLog(gen, cli.Session(), fmt.Sprintf("SDK warning: %+v", w)) })
+	streams.OnStarted(func(stream.Info) { s.notify() })
+	streams.OnUpdated(func(stream.Info) { s.notify() })
+	streams.OnStopped(func(stream.StoppedEvent) { s.notify() })
 	s.sessionCancel = sessionCancel
 	s.mu.Unlock()
 
@@ -307,6 +320,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	if err != nil {
 		if stillActive {
 			s.client = nil
+			s.streams = nil
 			s.sessionCancel = nil
 			s.reconnecting = false
 			if errors.Is(err, context.Canceled) {
@@ -320,6 +334,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		}
 		s.mu.Unlock()
 		sessionCancel()
+		_ = streams.Close(context.Background())
 		s.notify()
 		return err
 	}
@@ -360,6 +375,8 @@ func (s *Session) Disconnect(ctx context.Context) error {
 func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.mu.Lock()
 	cli := s.client
+	streams := s.streams
+	s.streams = nil
 	sessionCancel := s.sessionCancel
 	wasActive := cli != nil || s.connecting || s.reconnecting || s.address != "" || len(s.messages) > 0
 	stateChanged := wasActive || (explicit && s.away)
@@ -384,6 +401,9 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.lastError = ""
 	s.mu.Unlock()
 
+	if streams != nil {
+		_ = streams.Close(ctx)
+	}
 	if sessionCancel != nil {
 		sessionCancel()
 	}
@@ -595,6 +615,9 @@ func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, e
 func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
 	var publicKey string
 	return &tsclient.Trace{
+		AttemptFailed: func(info tsclient.AttemptFailedInfo) {
+			s.appendConnectLog(gen, fmt.Sprintf("time=%s level=DEBUG connect target=%s phase=%v waiting=%s duration=%s %T: %v", time.Now().Format("15:04:05.000"), info.Target, info.Phase, info.WaitingFor, info.Duration, info.Err, info.Err))
+		},
 		HandshakeDone: func(info tsclient.HandshakeDoneInfo) {
 			publicKey = info.ServerPublicKey
 		},
@@ -894,4 +917,25 @@ func (s *Session) ForgetConnection(ctx context.Context) error {
 	s.nickname = ""
 	s.mu.Unlock()
 	return s.disconnectLocked(ctx, true)
+}
+
+func (s *Session) appendStreamLog(gen, connection uint64, message string) {
+	line := "time=" + time.Now().Format("15:04:05.000") + " level=DEBUG [live] " + message
+	s.mu.Lock()
+	if s.generation != gen || s.client == nil || s.client.Session() != connection || s.streams == nil || s.reconnecting {
+		s.mu.Unlock()
+		return
+	}
+	s.connectLogs = appendHistory(s.connectLogs, line, 500)
+	s.mu.Unlock()
+	s.notify()
+}
+
+func (s *Session) Streams(gen, connection uint64) (*stream.Streams, func(string), error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if gen != s.generation || s.client == nil || s.client.Session() != connection || s.streams == nil || !s.streams.Supported() || s.reconnecting {
+		return nil, nil, ErrStaleSession
+	}
+	return s.streams, func(message string) { s.appendStreamLog(gen, connection, message) }, nil
 }

@@ -896,3 +896,15 @@ func (p *Pipeline) deliverSpeaking(cb func(map[ts.ClientID]bool), snap map[ts.Cl
 		cb(snap)
 	}
 }
+
+// Stream tracks use keys above the TeamSpeak client ID range. Playback shares
+// the output mixer and echo reference, never the microphone encoder.
+func (p *Pipeline) PlayStream(id uint64, seq uint16, arrival int64, gain float64, data []byte) error {
+	return p.engine.WriteSpeakerOpus(id, seq, arrival, gain, data)
+}
+
+func (p *Pipeline) EndStream(id uint64) { _ = p.engine.RemoveSpeaker(id) }
+
+func (p *Pipeline) OpenBroadcastAudio(ids []string, gains []float64) (audioengine.BroadcastAudio, error) {
+	return p.engine.OpenBroadcastAudio(ids, gains)
+}

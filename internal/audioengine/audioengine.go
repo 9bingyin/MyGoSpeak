@@ -53,9 +53,16 @@ type Stats struct {
 
 // AudioApp describes a running application or process whose audio output can be captured.
 type AudioApp struct {
+	PID    uint32
 	ID     string
 	Name   string
 	Active bool
+}
+
+// BroadcastAudio mixes selected application outputs for the independent live track.
+type BroadcastAudio interface {
+	io.Closer
+	ReadPCM() ([]byte, error)
 }
 
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
@@ -77,6 +84,7 @@ type Engine interface {
 	StopCapture() error
 	// AudioApps lists running applications whose audio output can be shared.
 	AudioApps() ([]AudioApp, error)
+	OpenBroadcastAudio(ids []string, gains []float64) (BroadcastAudio, error)
 	// StartAppAudio captures audio from the selected application ID and mixes it into outgoing audio.
 	StartAppAudio(appID string) error
 	// StopAppAudio stops any active application audio capture.

@@ -1824,3 +1824,57 @@ func TestChatImageDraft(t *testing.T) {
 		t.Fatal("retry did not send exactly once")
 	}
 }
+
+func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7}
+	w, tt, flush := newTestHarness(t, newFakeService(snap), nil)
+	if w.video.settings.Peek().SoftwareOnly {
+		t.Fatal("hardware acceleration should be enabled by default")
+	}
+	for _, label := range []string{"共享屏幕", "开启摄像头"} {
+		if _, ok := tt.Find(label); !ok {
+			t.Fatalf("missing %s", label)
+		}
+		_ = tt.Click(label)
+		if w.video.picker.Peek() != nil {
+			t.Fatalf("opened %s without STREAM_P2P", label)
+		}
+	}
+	snap.StreamP2P = true
+	w.applySnapshot(snap)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	session := &liveSession{publishing: true, cancel: cancel, ready: ui.NewSignal(true)}
+	w.video.current.Set(session)
+	flush()
+	if err := tt.Click("展开画面"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("全屏"); err != nil {
+		t.Fatal(err)
+	}
+	tt.SetWindowActive(false)
+	if _, ok := tt.Find("已暂停本地预览"); !ok || !session.display.Paused.Load() || ctx.Err() != nil {
+		t.Fatal("losing focus should pause only the preview")
+	}
+	tt.SetWindowActive(true)
+	if session.display.Paused.Load() {
+		t.Fatal("preview did not resume")
+	}
+	tt.SetWindowHidden(true)
+	if !session.display.Paused.Load() || ctx.Err() != nil {
+		t.Fatal("minimizing should pause only the preview")
+	}
+	tt.SetWindowHidden(false)
+	tt.Key(0, ui.KeyEscape)
+	flush()
+	if w.video.fullscreen.Peek() || !w.video.expanded.Peek() {
+		t.Fatal("Escape should leave full screen")
+	}
+	snap.SelfChannelID++
+	w.applySnapshot(snap)
+	flush()
+	if ctx.Err() == nil || w.video.current.Peek() != nil || w.video.expanded.Peek() {
+		t.Fatal("live session survived a channel change")
+	}
+}

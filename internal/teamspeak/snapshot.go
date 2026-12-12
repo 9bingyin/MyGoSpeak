@@ -1,6 +1,7 @@
 package teamspeak
 
 import (
+	"github.com/honeybbq/teamspeak-go/stream"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -38,6 +39,8 @@ type ChatMessage struct {
 // ServerSnapshot is an immutable view of the active TeamSpeak session for the desktop UI.
 type ServerSnapshot struct {
 	SessionGen      uint64
+	StreamP2P       bool
+	Streams         []stream.Info
 	ConnectionID    uint64
 	ServerUID       string
 	BookmarkID      string
