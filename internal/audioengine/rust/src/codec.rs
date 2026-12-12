@@ -9,6 +9,14 @@ pub const MAX_OPUS_FRAME_BYTES: usize = 484;
 pub const MAX_DECODED_SAMPLES: usize = 5_760;
 const MIN_DECODED_SAMPLES: usize = 120; // Opus specification minimum frame length at 48kHz (2.5ms)
 
+// opus2 does not expose libopus's LBRR probe. decode_fec alone also succeeds on PLC.
+#[allow(unsafe_code)]
+pub fn has_fec(packet: &[u8]) -> bool {
+    // SAFETY: the borrowed packet stays live and libopus reads at most its supplied length.
+    !packet.is_empty()
+        && unsafe { libopus_sys::opus_packet_has_lbrr(packet.as_ptr(), packet.len() as i32) == 1 }
+}
+
 /// Reads the decoded sample count of an Opus packet at 48kHz without decoding it.
 pub fn packet_sample_count(packet_bytes: &[u8]) -> Result<usize, AudioError> {
     let n = packet::get_nb_samples(packet_bytes, TARGET_SAMPLE_RATE)?;

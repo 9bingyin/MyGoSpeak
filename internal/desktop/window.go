@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -72,7 +71,6 @@ type AudioSettingsService interface {
 	AudioApps() ([]audioengine.AudioApp, error)
 	StartAppAudio(appID string) error
 	StopAppAudio() error
-	SetAppAudioVolume(volume float64) error
 	AppAudioState() (string, float64)
 	SetAppAudioCallback(fn func(activeID string))
 }
@@ -139,6 +137,7 @@ type audioSettingsModalState struct {
 	noiseSuppression *ui.Signal[bool]
 	echoCancellation *ui.Signal[bool]
 	autoLeveling     *ui.Signal[bool]
+	targetLUFS       *ui.Signal[float64]
 	stats            *ui.Signal[audioengine.Stats]
 	hasStats         *ui.Signal[bool]
 }
@@ -148,7 +147,6 @@ type appAudioPopoverState struct {
 	loading    *ui.Signal[bool]
 	busy       *ui.Signal[bool]
 	loadGen    uint64
-	opGen      uint64
 	loadError  *ui.Signal[string]
 	apps       *ui.Signal[[]audioengine.AudioApp]
 	activeID   *ui.Signal[string]
@@ -220,8 +218,7 @@ type Window struct {
 	deleteConfirm        deleteBookmarkState
 	audioModal           audioSettingsModalState
 	appAudio             appAudioPopoverState
-	appAudioVolTarget    atomic.Uint64
-	appAudioVolFlushing  atomic.Bool
+	deviceListGen        uint64
 	audioApplyMu         sync.Mutex
 	audioApplyPending    storage.AudioSettings
 	audioApplyPendingGen uint64
@@ -304,6 +301,7 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 			noiseSuppression: ui.NewSignal(true),
 			echoCancellation: ui.NewSignal(true),
 			autoLeveling:     ui.NewSignal(true),
+			targetLUFS:       ui.NewSignal(float64(storage.DefaultTargetLUFS)),
 			stats:            ui.NewSignal(audioengine.Stats{}),
 			hasStats:         ui.NewSignal(false),
 		},
@@ -315,7 +313,7 @@ func NewWindow(service Service, bookmarks *storage.BookmarkStore, dispatch func(
 			apps:       ui.NewSignalFunc([]audioengine.AudioApp(nil), nil),
 			activeID:   ui.NewSignal(""),
 			activeName: ui.NewSignal(""),
-			volume:     ui.NewSignal(0.5),
+			volume:     ui.NewSignal(storage.DefaultAudioSettings().AppAudioVolume),
 		},
 	}
 
@@ -353,22 +351,13 @@ func (w *Window) SetAudioControls(audio AudioSettingsService, store *storage.Aud
 	if audio == nil {
 		return
 	}
-	cur := normalizeAudioSettings(audio.Settings())
+	cur := audio.Settings().Normalized()
 	w.syncQuickAudioSignals(cur)
-	activeID, vol := audio.AppAudioState()
-	w.appAudio.activeID.Set(activeID)
-	w.appAudio.volume.Set(vol)
-	w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), activeID, w.appAudio.activeName.Peek()))
-	audio.SetAppAudioCallback(func(nextID string) {
+	w.refreshAppAudioState()
+	audio.SetAppAudioCallback(func(string) {
 		w.dispatch(func() {
-			if w.appAudio.busy.Peek() {
-				return
-			}
-			w.appAudio.activeID.Set(nextID)
-			if nextID == "" {
-				w.appAudio.activeName.Set("")
-			} else {
-				w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), nextID, w.appAudio.activeName.Peek()))
+			if !w.appAudio.busy.Peek() {
+				w.refreshAppAudioState()
 			}
 		})
 	})
@@ -599,8 +588,6 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.treeExpanded.Clear()
 		w.passwordPrompt.open.Set(false)
 
-		w.appAudio.opGen++
-		w.appAudio.busy.Set(false)
 		w.appAudio.activeID.Set("")
 		w.appAudio.activeName.Set("")
 	}
@@ -614,10 +601,6 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.quickNickname.Set(nick)
 	}
 	if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
-		if w.appAudio.activeID.Peek() != "" || w.appAudio.busy.Peek() {
-			w.appAudio.opGen++
-			w.appAudio.busy.Set(false)
-		}
 		w.appAudio.activeID.Set("")
 		w.appAudio.activeName.Set("")
 	}
@@ -874,47 +857,17 @@ func (w *Window) openAudioSettings() {
 
 	// Read from the UI's latest pending/applied audio settings so an in-flight
 	// ApplySettings call cannot flash stale values back into the modal.
-	settings := normalizeAudioSettings(w.quickAudioSettings.Peek())
+	settings := w.quickAudioSettings.Peek()
 
 	w.audioModal.loadGen++
-	gen := w.audioModal.loadGen
 	w.audioModal.activeTab.Set(settingsTabVoice)
 	w.audioModal.searchQuery.Set("")
 	w.syncQuickAudioSignals(settings)
 	w.audioModal.hasStats.Set(false)
 	w.audioModal.open.Set(true)
 
-	if w.audioService == nil {
-		return
-	}
-	svc := w.audioService
-	go func() {
-		inputs, inErr := svc.InputDevices()
-		outputs, outErr := svc.OutputDevices()
-		stats, statsErr := svc.Stats()
-
-		w.dispatch(func() {
-			if inErr == nil {
-				w.quickInputDevices.Set(inputs)
-			}
-			if outErr == nil {
-				w.quickOutputDevices.Set(outputs)
-			}
-			if !w.audioModal.open.Peek() || w.audioModal.loadGen != gen {
-				return
-			}
-			if inErr != nil {
-				w.notifyError("枚举输入设备失败", inErr)
-			}
-			if outErr != nil {
-				w.notifyError("枚举输出设备失败", outErr)
-			}
-			if statsErr == nil {
-				w.audioModal.stats.Set(stats)
-				w.audioModal.hasStats.Set(true)
-			}
-		})
-	}()
+	w.refreshQuickAudioDevices()
+	w.refreshAudioStats()
 }
 
 func (w *Window) applyThemeMode(mode int) {
@@ -963,10 +916,12 @@ func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
 	w.audioModal.noiseSuppression.Set(cur.NoiseSuppression)
 	w.audioModal.echoCancellation.Set(cur.EchoCancellation)
 	w.audioModal.autoLeveling.Set(cur.AutoLeveling)
+	w.audioModal.targetLUFS.Set(cur.TargetLUFS)
+	w.appAudio.volume.Set(cur.AppAudioVolume)
 }
 
 func (w *Window) applyAudioModalSettings() {
-	next := normalizeAudioSettings(storage.AudioSettings{
+	next := storage.AudioSettings{
 		InputDeviceID:    w.quickInputID.Peek(),
 		OutputDeviceID:   w.quickOutputID.Peek(),
 		InputVolume:      w.audioModal.inputVolume.Peek(),
@@ -974,61 +929,58 @@ func (w *Window) applyAudioModalSettings() {
 		NoiseSuppression: w.audioModal.noiseSuppression.Peek(),
 		EchoCancellation: w.audioModal.echoCancellation.Peek(),
 		AutoLeveling:     w.audioModal.autoLeveling.Peek(),
-	})
+		TargetLUFS:       w.audioModal.targetLUFS.Peek(),
+		AppAudioVolume:   w.appAudio.volume.Peek(),
+	}.Normalized()
 	w.syncQuickAudioSignals(next)
 	w.enqueueAudioSettingsApply(next)
 }
 
 func (w *Window) setInputVolume(volume float64) {
-	vol := normalizeAudioVolume(volume)
-	w.audioModal.inputVolume.Set(vol)
-	next := normalizeAudioSettings(w.quickAudioSettings.Peek())
-	next.InputVolume = vol
-	w.quickAudioSettings.Set(next)
-	w.enqueueAudioSettingsApply(next)
+	w.audioModal.inputVolume.Set(volume)
+	w.applyAudioModalSettings()
 }
 
 func (w *Window) setOutputVolume(volume float64) {
-	vol := normalizeAudioVolume(volume)
-	w.audioModal.outputVolume.Set(vol)
-	next := normalizeAudioSettings(w.quickAudioSettings.Peek())
-	next.OutputVolume = vol
-	w.quickAudioSettings.Set(next)
-	w.enqueueAudioSettingsApply(next)
+	w.audioModal.outputVolume.Set(volume)
+	w.applyAudioModalSettings()
 }
 
 func (w *Window) selectQuickInputDevice(id string) {
-	next := normalizeAudioSettings(w.quickAudioSettings.Peek())
-	next.InputDeviceID = id
-	w.quickAudioSettings.Set(next)
 	w.quickInputID.Set(id)
 	w.micDeviceMenuOpen.Set(false)
-	w.enqueueAudioSettingsApply(next)
+	w.applyAudioModalSettings()
 }
 
 func (w *Window) selectQuickOutputDevice(id string) {
-	next := normalizeAudioSettings(w.quickAudioSettings.Peek())
-	next.OutputDeviceID = id
-	w.quickAudioSettings.Set(next)
 	w.quickOutputID.Set(id)
 	w.spkDeviceMenuOpen.Set(false)
-	w.enqueueAudioSettingsApply(next)
+	w.applyAudioModalSettings()
 }
 
 func (w *Window) refreshQuickAudioDevices() {
 	if w.audioService == nil {
 		return
 	}
+	w.deviceListGen++
+	gen := w.deviceListGen
 	svc := w.audioService
 	go func() {
 		inputs, inErr := svc.InputDevices()
 		outputs, outErr := svc.OutputDevices()
 		w.dispatch(func() {
+			if gen != w.deviceListGen {
+				return
+			}
 			if inErr == nil {
 				w.quickInputDevices.Set(inputs)
+			} else {
+				w.notifyError("枚举输入设备失败", inErr)
 			}
 			if outErr == nil {
 				w.quickOutputDevices.Set(outputs)
+			} else {
+				w.notifyError("枚举输出设备失败", outErr)
 			}
 		})
 	}()
@@ -1074,7 +1026,7 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 			w.audioApplyMu.Unlock()
 
 			if err := svc.ApplySettings(target); err != nil {
-				actual := normalizeAudioSettings(svc.Settings())
+				actual := svc.Settings().Normalized()
 				w.dispatch(func() {
 					if w.audioSettingsGen == gen {
 						w.syncQuickAudioSignals(actual)
@@ -1091,19 +1043,6 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 			}
 		}
 	}()
-}
-
-func normalizeAudioVolume(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 1.0
-	}
-	return max(0.0, min(2.0, v))
-}
-
-func normalizeAudioSettings(s storage.AudioSettings) storage.AudioSettings {
-	s.InputVolume = normalizeAudioVolume(s.InputVolume)
-	s.OutputVolume = normalizeAudioVolume(s.OutputVolume)
-	return s
 }
 
 func defaultDeviceMenuLabel(devices []audioengine.Device) string {
@@ -1211,6 +1150,19 @@ func (w *Window) displayNicknamePeek() string {
 	return ui.Untrack(w.displayNickname)
 }
 
+func (w *Window) outgoingMuted() bool {
+	return w.micMuted.Get() || w.away.Get()
+}
+
+func (w *Window) refreshAppAudioState() {
+	if w.audioService == nil {
+		return
+	}
+	id, _ := w.audioService.AppAudioState()
+	w.appAudio.activeID.Set(id)
+	w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), id, w.appAudio.activeName.Peek()))
+}
+
 func (w *Window) toggleAppAudioPopover() {
 	if w.appAudio.open.Peek() {
 		w.appAudio.open.Set(false)
@@ -1218,9 +1170,7 @@ func (w *Window) toggleAppAudioPopover() {
 	}
 	w.appAudio.open.Set(true)
 	if w.audioService != nil && !w.appAudio.busy.Peek() {
-		activeID, _ := w.audioService.AppAudioState()
-		w.appAudio.activeID.Set(activeID)
-		w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), activeID, w.appAudio.activeName.Peek()))
+		w.refreshAppAudioState()
 	}
 	w.refreshAppAudioList()
 }
@@ -1274,98 +1224,42 @@ func (w *Window) selectAppAudio(app audioengine.AudioApp) {
 		return
 	}
 
-	w.appAudio.opGen++
-	opGen := w.appAudio.opGen
-	sessionGen := snap.SessionGen
 	w.appAudio.busy.Set(true)
 	svc := w.audioService
 	go func() {
 		err := svc.StartAppAudio(app.ID)
-		actualID, _ := svc.AppAudioState()
 		w.dispatch(func() {
-			curGen := w.snapshot.Peek().SessionGen
-			stale := curGen != sessionGen || w.appAudio.opGen != opGen
-			if w.appAudio.opGen == opGen {
-				w.appAudio.busy.Set(false)
-			}
-			if stale {
-				if err == nil && actualID == app.ID && curGen != sessionGen {
-					go func() { _ = svc.StopAppAudio() }()
+			w.appAudio.busy.Set(false)
+			cur := w.snapshot.Peek()
+			if cur.SessionGen != snap.SessionGen || cur.Status != ts.StatusConnected {
+				if err == nil {
+					w.stopAppAudio()
 				}
 				return
 			}
+			w.refreshAppAudioState()
 			if err != nil {
-				w.appAudio.activeID.Set(actualID)
-				w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), actualID, w.appAudio.activeName.Peek()))
 				w.notifyError("共享应用音频失败", err)
-				return
 			}
-			w.appAudio.activeID.Set(app.ID)
-			w.appAudio.activeName.Set(app.Name)
 		})
 	}()
 }
 
 func (w *Window) stopAppAudio() {
-	if w.appAudio.busy.Peek() {
+	if w.appAudio.busy.Peek() || w.audioService == nil {
 		return
 	}
-	if w.audioService == nil {
-		w.appAudio.activeID.Set("")
-		w.appAudio.activeName.Set("")
-		return
-	}
-
-	w.appAudio.opGen++
-	opGen := w.appAudio.opGen
 	w.appAudio.busy.Set(true)
 	svc := w.audioService
 	go func() {
 		err := svc.StopAppAudio()
-		actualID, _ := svc.AppAudioState()
 		w.dispatch(func() {
-			if w.appAudio.opGen != opGen {
-				return
-			}
 			w.appAudio.busy.Set(false)
+			w.refreshAppAudioState()
 			if err != nil {
-				w.appAudio.activeID.Set(actualID)
-				w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), actualID, w.appAudio.activeName.Peek()))
 				w.notifyError("停止共享失败", err)
-				return
 			}
-			w.appAudio.activeID.Set("")
-			w.appAudio.activeName.Set("")
 		})
-	}()
-}
-
-func (w *Window) setAppAudioVolume(volume float64) {
-	if math.IsNaN(volume) || math.IsInf(volume, 0) {
-		return
-	}
-	volume = max(0.0, min(1.0, volume))
-	w.appAudio.volume.Set(volume)
-	if w.audioService == nil {
-		return
-	}
-	w.appAudioVolTarget.Store(math.Float64bits(volume))
-	if !w.appAudioVolFlushing.CompareAndSwap(false, true) {
-		return
-	}
-	svc := w.audioService
-	go func() {
-		for {
-			bits := w.appAudioVolTarget.Load()
-			latest := math.Float64frombits(bits)
-			if err := svc.SetAppAudioVolume(latest); err != nil {
-				w.notifyError("调节应用音量失败", err)
-			}
-			w.appAudioVolFlushing.Store(false)
-			if w.appAudioVolTarget.Load() == bits || !w.appAudioVolFlushing.CompareAndSwap(false, true) {
-				return
-			}
-		}
 	}()
 }
 

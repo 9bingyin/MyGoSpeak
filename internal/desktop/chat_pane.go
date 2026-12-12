@@ -303,7 +303,7 @@ func (w *Window) renderAppAudioPopover() {
 			})
 			ui.Slider(w.appAudio.volume, 0, 1).
 				Label("应用音量").
-				OnChange(func() { w.setAppAudioVolume(w.appAudio.volume.Peek()) }).
+				OnChange(w.applyAudioModalSettings).
 				Style(s.Width(s.Fill))
 		})
 
@@ -311,14 +311,14 @@ func (w *Window) renderAppAudioPopover() {
 			if w.snapshot.Get().Status != ts.StatusConnected {
 				return "连接语音频道后可开始共享"
 			}
-			if w.micMuted.Get() && w.appAudio.activeID.Get() != "" {
-				return "当前已闭麦，应用音频同步静音"
+			if w.outgoingMuted() && w.appAudio.activeID.Get() != "" {
+				return "当前已闭麦或离开，应用音频同步静音"
 			}
-			return "绕过降噪与回声消除 · 闭麦时同步静音"
+			return "绕过降噪与回声消除 · 闭麦或离开时同步静音"
 		}).Style(
 			s.FontSize(11),
 			s.TextColor(func() s.Color {
-				if w.snapshot.Get().Status == ts.StatusConnected && w.micMuted.Get() && w.appAudio.activeID.Get() != "" {
+				if w.snapshot.Get().Status == ts.StatusConnected && w.outgoingMuted() && w.appAudio.activeID.Get() != "" {
 					return s.Palette.Warning
 				}
 				return s.Palette.TextMuted

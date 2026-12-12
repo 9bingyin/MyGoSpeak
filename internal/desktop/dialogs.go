@@ -233,7 +233,7 @@ var settingsNavItems = []settingsNavItem{
 		group:    "音频与体验",
 		label:    "语音和音频",
 		icon:     iconMic,
-		keywords: "语音 音频 麦克风 扬声器 输入 输出 音量 降噪 噪音 抑制 回声 消除 抵消 平衡 诊断 voice audio mic speaker",
+		keywords: "语音 音频 麦克风 扬声器 输入 输出 音量 降噪 噪音 抑制 回声 消除 抵消 平衡 响度 诊断 voice audio mic speaker LUFS",
 	},
 	{
 		id:       settingsTabAppearance,
@@ -513,11 +513,23 @@ func (w *Window) renderSettingsVoiceTab() {
 
 		renderSettingsSwitchRow(
 			"自动平衡成员音量",
-			"基于 BS.1770 K 加权与语音/噪声估计自适应平衡各发言人响度",
+			"逐个调节收到的人声音量，保留立体声共享的原始动态",
 			w.audioModal.autoLeveling,
 			"启用自动平衡成员音量",
 			w.applyAudioModalSettings,
 		)
+		ui.Show(w.audioModal.autoLeveling, func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+				ui.Text("目标响度").Style(s.FontSize(13))
+				ui.StepSlider(w.audioModal.targetLUFS, storage.MinTargetLUFS, storage.MaxTargetLUFS, 1).
+					Label("目标响度").OnChange(w.applyAudioModalSettings).Style(s.Grow(1), s.MinWidth(0))
+				ui.Textf("%.0f LUFS", w.audioModal.targetLUFS).Style(s.FontFeatures("tnum"), s.FontSize(13))
+				ui.Button("恢复默认").Label("恢复默认响度").OnClick(func() {
+					w.audioModal.targetLUFS.Set(storage.DefaultTargetLUFS)
+					w.applyAudioModalSettings()
+				})
+			})
+		})
 	})
 
 	ui.Divider()
@@ -635,7 +647,7 @@ func (w *Window) renderSettingsAboutTab() {
 	}{
 		{"客户端", "TeamSpeak Desktop Client (Go + MyGo 1.0)"},
 		{"协议栈", "teamspeak-go (支持 TeamSpeak 3 & TeamSpeak 6)"},
-		{"音频引擎", "纯 Rust 低延迟管线（WebRTC AEC3 · RNNoise · AGC2 · libopus · 单应用音频捕获）"},
+		{"音频引擎", "Rust 音频管线（WebRTC AEC3 · RNNoise · BS.1770 响度平衡 · libopus · 单应用音频捕获）"},
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {

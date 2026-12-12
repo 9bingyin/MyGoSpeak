@@ -1,6 +1,6 @@
 // Package audioengine provides low-latency cross-platform audio capture,
 // RNNoise denoising with neural VAD, libopus encoding/decoding with
-// adaptive jitter buffering (FEC + PLC), and per-speaker EBU R128 loudness-balanced
+// adaptive jitter buffering (FEC + PLC), and per-speaker loudness-balanced
 // mixing via a MyGo Rust native module.
 package audioengine
 
@@ -106,8 +106,10 @@ type Engine interface {
 	SetEchoCancellation(enabled bool) error
 	// SetAutoLeveling toggles per-speaker loudness normalization.
 	SetAutoLeveling(enabled bool) error
+	// SetTargetLUFS sets the desired active-speech loudness of remote speakers.
+	SetTargetLUFS(target float64) error
 	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerKey's adaptive
-	// jitter buffer for sequence reordering, FEC/PLC, EBU R128 leveling, and mixing.
+	// jitter buffer for sequence reordering, FEC/PLC, speech leveling, and mixing.
 	// arrivalUs is a relative monotonic arrival timestamp in microseconds.
 	// An empty opusPacket signals end-of-speech for speakerKey.
 	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, opusPacket []byte) error

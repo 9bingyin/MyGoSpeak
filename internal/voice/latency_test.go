@@ -84,7 +84,7 @@ func formatLatencyStats(name string, durs []time.Duration) string {
 	)
 }
 
-func BenchmarkWriteSpeakerPCMZeroCopy(b *testing.B) {
+func BenchmarkWriteSpeakerPCMEnqueue(b *testing.B) {
 	engine, err := audioengine.NewEngine()
 	if err != nil {
 		b.Skipf("native audioengine unavailable: %v", err)
@@ -98,7 +98,7 @@ func BenchmarkWriteSpeakerPCMZeroCopy(b *testing.B) {
 		leveling bool
 	}{
 		{name: "Raw", leveling: false},
-		{name: "WithEbuR128", leveling: true},
+		{name: "WithLeveling", leveling: true},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			if err := engine.SetAutoLeveling(tc.leveling); err != nil {
@@ -115,7 +115,7 @@ func BenchmarkWriteSpeakerPCMZeroCopy(b *testing.B) {
 	}
 }
 
-// TestSoftwarePipelineLatencyReport measures Go->Rust zero-copy FFI + Rust mixer/EBU R128
+// TestSoftwarePipelineLatencyReport measures Go->Rust asynchronous PCM enqueue
 // latency both idle and under background Go GC allocation pressure.
 func TestSoftwarePipelineLatencyReport(t *testing.T) {
 	if os.Getenv("VOICE_LATENCY_REPORT") != "1" {
@@ -173,9 +173,9 @@ func TestSoftwarePipelineLatencyReport(t *testing.T) {
 		t.Log(formatLatencyStats(label, durs))
 	}
 
-	runPass("Idle Heap | Zero-Copy FFI + Mixer (raw)", false, false)
-	runPass("Idle Heap | Zero-Copy FFI + EBU R128", true, false)
-	runPass("GC Stress | Zero-Copy FFI + EBU R128", true, true)
+	runPass("Idle Heap | PCM enqueue (raw)", false, false)
+	runPass("Idle Heap | PCM enqueue (leveling enabled)", true, false)
+	runPass("GC Stress | PCM enqueue (leveling enabled)", true, true)
 }
 
 // TestHardwareLoopbackLatencyReport measures real wall-clock OS audio I/O loopback latency
@@ -362,7 +362,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	}
 
 	measurePCM("HW Loopback: Raw OS I/O (10ms + ringbuf)", false, false)
-	measurePCM("HW Loopback: + RNNoise + EBU R128", true, true)
+	measurePCM("HW Loopback: + RNNoise + Leveling", true, true)
 	measureOpusLoopback("HW Loopback: Full Rust (RNNoise+VAD+libopus)")
 
 	if stats, err := engine.Stats(); err == nil {

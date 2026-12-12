@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	speakerExpiryWindow   = 450 * time.Millisecond
-	speakerPollInterval   = 150 * time.Millisecond
-	defaultAppAudioVolume = 0.5
+	speakerExpiryWindow = 450 * time.Millisecond
+	speakerPollInterval = 150 * time.Millisecond
+	deviceRetryInterval = 2 * time.Second
 )
 
 // VoiceStream is the minimal receive interface implemented by *tsclient.VoiceReceiver.
@@ -54,9 +54,10 @@ func (c clientTransport) SendVoice(data []byte, codec ts.Codec, opts tsclient.Vo
 }
 
 type activeRun struct {
-	owner  any
-	cancel context.CancelFunc
-	done   chan struct{}
+	owner       any
+	cancel      context.CancelFunc
+	done        chan struct{}
+	unsubscribe func()
 }
 
 // Pipeline bridges compressed TeamSpeak Opus packets with the Rust audioengine,
@@ -64,13 +65,14 @@ type activeRun struct {
 type Pipeline struct {
 	engine audioengine.Engine
 
-	micMuted     atomic.Bool
+	micMuted     bool
 	speakerMuted atomic.Bool
 
 	// opMu serializes Attach, Detach, ApplySettings, Start/StopAppAudio, and Close transitions.
-	opMu sync.Mutex
-	// volMu serializes app audio volume updates without blocking behind device open/close.
-	volMu sync.Mutex
+	opMu                            sync.Mutex
+	sendMu                          sync.Mutex
+	captureRunning, playbackRunning bool
+	captureErrors, playbackErrors   uint64
 	// speakingPubMu serializes speaking callback invocations so updates never reorder.
 	speakingPubMu sync.Mutex
 
@@ -86,7 +88,6 @@ type Pipeline struct {
 	selfSpeaking     bool
 	selfID           ts.ClientID
 	appAudioID       string
-	appAudioVolume   float64
 }
 
 // NewPipeline creates a voice Pipeline backed by a non-nil audioengine.Engine.
@@ -100,7 +101,6 @@ func NewPipeline(engine audioengine.Engine) *Pipeline {
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 		publishedLevels: make(map[ts.ClientID]audioengine.SpeakerLevel),
-		appAudioVolume:  defaultAppAudioVolume,
 	}
 	return p
 }
@@ -130,39 +130,37 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 	attached := p.run != nil
 	p.mu.Unlock()
 
-	if math.IsNaN(next.InputVolume) || math.IsInf(next.InputVolume, 0) {
-		next.InputVolume = 1.0
-	}
-	if math.IsNaN(next.OutputVolume) || math.IsInf(next.OutputVolume, 0) {
-		next.OutputVolume = 1.0
-	}
-	next.InputVolume = max(0.0, min(2.0, next.InputVolume))
-	next.OutputVolume = max(0.0, min(2.0, next.OutputVolume))
-
+	next = next.Normalized()
 	applied := prev
-	switchDevice := func(id *string, target string, start func(string) error) error {
+	switchDevice := func(id *string, target string, running *bool, start func(string) error) error {
 		if !attached {
 			*id = target
-		}
-		if *id == target {
 			return nil
 		}
-		return setAudioValue(id, target, start)
-	}
-	err := switchDevice(&applied.InputDeviceID, next.InputDeviceID, p.engine.StartCapture)
-	if err == nil {
-		err = switchDevice(&applied.OutputDeviceID, next.OutputDeviceID, p.engine.StartPlayback)
-	}
-	if err == nil {
-		if err = p.applyDSP(&applied, next); err != nil {
-			err = errors.Join(err, p.applyDSP(&applied, prev))
+		if *id == target && (*running || next != prev) {
+			return nil
 		}
+		if err := start(target); err != nil {
+			return err
+		}
+		*id, *running = target, true
+		return nil
 	}
-	if err != nil {
-		err = errors.Join(err,
-			switchDevice(&applied.InputDeviceID, prev.InputDeviceID, p.engine.StartCapture),
-			switchDevice(&applied.OutputDeviceID, prev.OutputDeviceID, p.engine.StartPlayback),
-		)
+	input := func(id string) error {
+		return switchDevice(&applied.InputDeviceID, id, &p.captureRunning, p.engine.StartCapture)
+	}
+	output := func(id string) error {
+		return switchDevice(&applied.OutputDeviceID, id, &p.playbackRunning, p.engine.StartPlayback)
+	}
+	err := input(next.InputDeviceID)
+	if err == nil {
+		err = output(next.OutputDeviceID)
+	}
+	if err == nil {
+		err = p.applyDSP(&applied, next, false)
+	}
+	if err != nil && applied != prev {
+		err = errors.Join(err, p.applyDSP(&applied, prev, false), input(prev.InputDeviceID), output(prev.OutputDeviceID))
 	}
 	p.mu.Lock()
 	p.settings = applied
@@ -171,7 +169,10 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 }
 
 // Keep the reported settings in sync with the engine even if a rollback fails.
-func setAudioValue[T any](current *T, value T, set func(T) error) error {
+func setAudioValue[T comparable](current *T, value T, set func(T) error, force bool) error {
+	if !force && *current == value {
+		return nil
+	}
 	if err := set(value); err != nil {
 		return err
 	}
@@ -179,13 +180,15 @@ func setAudioValue[T any](current *T, value T, set func(T) error) error {
 	return nil
 }
 
-func (p *Pipeline) applyDSP(current *storage.AudioSettings, next storage.AudioSettings) error {
+func (p *Pipeline) applyDSP(current *storage.AudioSettings, next storage.AudioSettings, force bool) error {
 	return errors.Join(
-		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, p.engine.SetNoiseSuppression),
-		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation),
-		setAudioValue(&current.AutoLeveling, next.AutoLeveling, p.engine.SetAutoLeveling),
-		setAudioValue(&current.InputVolume, next.InputVolume, p.engine.SetInputVolume),
-		setAudioValue(&current.OutputVolume, next.OutputVolume, p.engine.SetOutputVolume),
+		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, p.engine.SetNoiseSuppression, force),
+		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation, force),
+		setAudioValue(&current.AutoLeveling, next.AutoLeveling, p.engine.SetAutoLeveling, force),
+		setAudioValue(&current.InputVolume, next.InputVolume, p.engine.SetInputVolume, force),
+		setAudioValue(&current.OutputVolume, next.OutputVolume, p.engine.SetOutputVolume, force),
+		setAudioValue(&current.TargetLUFS, next.TargetLUFS, p.engine.SetTargetLUFS, force),
+		setAudioValue(&current.AppAudioVolume, next.AppAudioVolume, p.engine.SetAppAudioVolume, force),
 	)
 }
 
@@ -261,11 +264,13 @@ func (p *Pipeline) StopAppAudio() error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
-	err := p.engine.StopAppAudio()
+	if err := p.engine.StopAppAudio(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	p.appAudioID = ""
 	p.mu.Unlock()
-	return err
+	return nil
 }
 
 // SetAppAudioVolume updates the linear mix gain (0.0 to 1.0) for shared application audio.
@@ -275,52 +280,41 @@ func (p *Pipeline) SetAppAudioVolume(volume float64) error {
 	}
 	volume = max(0.0, min(1.0, volume))
 
-	p.volMu.Lock()
-	defer p.volMu.Unlock()
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
 	if err := p.engine.SetAppAudioVolume(volume); err != nil {
 		return err
 	}
 	p.mu.Lock()
-	p.appAudioVolume = volume
+	p.settings.AppAudioVolume = volume
 	p.mu.Unlock()
 	return nil
 }
 
 // AppAudioState returns the currently shared application ID (empty if stopped) and mix volume.
 func (p *Pipeline) AppAudioState() (string, float64) {
+	p.syncAppAudioLiveness()
 	p.mu.Lock()
-	id := p.appAudioID
-	vol := p.appAudioVolume
-	p.mu.Unlock()
-
-	if id != "" {
-		if active, err := p.engine.AppAudioActive(); err == nil && !active {
-			p.mu.Lock()
-			if p.appAudioID == id {
-				p.appAudioID = ""
-			}
-			id = p.appAudioID
-			vol = p.appAudioVolume
-			p.mu.Unlock()
-		}
-	}
-	return id, vol
+	defer p.mu.Unlock()
+	return p.appAudioID, p.settings.AppAudioVolume
 }
 
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
 func (p *Pipeline) SetMicrophoneMuted(muted bool) {
-	p.micMuted.Store(muted)
-	if err := p.engine.SetInputMuted(muted); err != nil {
-		p.emitError(err)
-	}
+	p.sendMu.Lock()
+	p.micMuted = muted
+	err := p.engine.SetInputMuted(muted)
+	p.sendMu.Unlock()
+	p.emitError(err)
 }
 
 // SetSpeakerMuted updates playback mute state immediately in Go and Rust.
 func (p *Pipeline) SetSpeakerMuted(muted bool) {
+	p.sendMu.Lock()
 	p.speakerMuted.Store(muted)
-	if err := p.engine.SetOutputMuted(muted); err != nil {
-		p.emitError(err)
-	}
+	err := p.engine.SetOutputMuted(muted)
+	p.sendMu.Unlock()
+	p.emitError(err)
 }
 
 // AttachClient implements teamspeak.VoiceController for a live teamspeak-go client.
@@ -376,25 +370,28 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 	settings := p.settings
 	p.mu.Unlock()
 
-	if err := p.engine.SetInputMuted(p.micMuted.Load()); err != nil {
-		p.emitError(err)
+	p.sendMu.Lock()
+	muteErr := errors.Join(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
+	p.sendMu.Unlock()
+	p.emitError(muteErr)
+	p.emitError(p.applyDSP(&settings, settings, true))
+	if cli, ok := owner.(*tsclient.Client); ok {
+		run.unsubscribe = cli.OnClientLeave(func(ev tsclient.ClientLeaveEvent) {
+			p.opMu.Lock()
+			defer p.opMu.Unlock()
+			if p.run == run {
+				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, false)))
+				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, true)))
+				p.markRemoteStopped(ev.ClientID)
+			}
+		})
 	}
-	if err := p.engine.SetOutputMuted(p.speakerMuted.Load()); err != nil {
-		p.emitError(err)
-	}
-	p.emitError(p.applyDSP(&settings, settings))
-	p.volMu.Lock()
-	p.mu.Lock()
-	appVol := p.appAudioVolume
-	p.mu.Unlock()
-	if err := p.engine.SetAppAudioVolume(appVol); err != nil {
-		p.emitError(err)
-	}
-	p.volMu.Unlock()
 
 	var wg sync.WaitGroup
-	p.emitError(p.engine.StartPlayback(settings.OutputDeviceID))
-	p.emitError(p.engine.StartCapture(settings.InputDeviceID))
+	stats, _ := p.engine.Stats()
+	p.captureErrors, p.playbackErrors = stats.CaptureStreamErrors, stats.PlaybackStreamErrors
+	p.captureRunning, p.playbackRunning = false, false
+	p.startMissingDevicesLocked(settings, true)
 	wg.Go(func() { p.runPlayback(ctx, transport) })
 	wg.Go(func() { p.runCapture(ctx, transport) })
 	wg.Go(func() { p.runSpeakerExpiry(ctx) })
@@ -421,6 +418,9 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	p.run = nil
 	p.mu.Unlock()
 
+	if run.unsubscribe != nil {
+		run.unsubscribe()
+	}
 	run.cancel()
 	<-run.done
 
@@ -486,6 +486,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 	var lastSession uint64
 	var hasSession bool
 	var pkt tsclient.VoicePacket
+	var writeFailed bool
 
 	for {
 		if err := rx.Read(ctx, &pkt); err != nil {
@@ -496,8 +497,13 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 		}
 
 		if hasSession && pkt.Session != lastSession {
-			_ = p.engine.ResetSpeakers()
-			p.refreshSelfID(transport.ClientID())
+			p.emitError(p.engine.ResetSpeakers())
+			p.mu.Lock()
+			clear(p.speakingLastAt)
+			p.selfID = transport.ClientID()
+			cb, active, levels := p.nextSpeakingSnapshotLocked(nil)
+			p.mu.Unlock()
+			p.deliverSpeaking(cb, active, levels)
 		}
 		lastSession = pkt.Session
 		hasSession = true
@@ -508,26 +514,27 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 		}
 		trackKey := speakerTrackKey(pkt.ClientID, pkt.Whisper)
 
+		if len(pkt.Data) != 0 && pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
+			continue
+		}
+		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
+			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, pkt.Data)
+			if err != nil && !writeFailed {
+				p.emitError(fmt.Errorf("写入语音失败：%w", err))
+			}
+			writeFailed = err != nil
+		}
 		if len(pkt.Data) == 0 {
 			p.markRemoteStopped(pkt.ClientID)
-			_ = p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, nil)
-			continue
+		} else {
+			p.markRemoteSpeaking(pkt.ClientID)
 		}
-		if pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
-			continue
-		}
-
-		p.markRemoteSpeaking(pkt.ClientID)
-		if p.speakerMuted.Load() {
-			continue
-		}
-		_ = p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, pkt.Data)
 	}
 }
 
 func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 	sharedBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
-	var speaking bool
+	var speaking, sendFailed bool
 	codec := ts.CodecOpusVoice
 
 	stopSpeech := func() {
@@ -535,8 +542,11 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			return
 		}
 		speaking = false
+		err := transport.SendVoice(nil, codec, tsclient.VoiceOptions{})
 		p.setSelfSpeaking(false)
-		_ = transport.SendVoice(nil, codec, tsclient.VoiceOptions{})
+		if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
+			p.emitError(err)
+		}
 	}
 	defer stopSpeech()
 
@@ -550,7 +560,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			return
 		}
 
-		if nBytes <= 0 || p.micMuted.Load() {
+		if nBytes <= 0 {
 			stopSpeech()
 			continue
 		}
@@ -560,33 +570,86 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 		}
 
 		p.refreshSelfID(transport.ClientID())
-		if !speaking {
-			speaking = true
-			p.setSelfSpeaking(true)
-		}
-
 		frame := sharedBuf.Bytes()[:nBytes]
 		// The Opus TOC stereo bit describes this exact frame, including share transitions.
 		codec = ts.CodecOpusVoice
 		if frame[0]&0x04 != 0 {
 			codec = ts.CodecOpusMusic
 		}
-		if err := transport.SendVoice(frame, codec, tsclient.VoiceOptions{}); err != nil {
-			if errors.Is(err, ts.ErrNotConnected) {
-				stopSpeech()
+		p.sendMu.Lock()
+		if p.micMuted || ctx.Err() != nil {
+			p.sendMu.Unlock()
+			stopSpeech()
+			continue
+		}
+		err = transport.SendVoice(frame, codec, tsclient.VoiceOptions{})
+		p.sendMu.Unlock()
+		if err != nil {
+			if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
+				p.emitError(fmt.Errorf("发送语音失败：%w", err))
 			}
+			sendFailed = true
+			stopSpeech()
+			continue
+		}
+		sendFailed = false
+		if !speaking {
+			speaking = true
+			p.setSelfSpeaking(true)
 		}
 	}
+}
+
+func (p *Pipeline) startMissingDevicesLocked(s storage.AudioSettings, report bool) {
+	if !p.playbackRunning {
+		err := p.engine.StartPlayback(s.OutputDeviceID)
+		p.playbackRunning = err == nil
+		if report {
+			p.emitError(err)
+		}
+	}
+	if !p.captureRunning {
+		err := p.engine.StartCapture(s.InputDeviceID)
+		p.captureRunning = err == nil
+		if report {
+			p.emitError(err)
+		}
+	}
+}
+
+func (p *Pipeline) recoverDevices() {
+	// Detach waits for this worker while holding opMu.
+	if !p.opMu.TryLock() {
+		return
+	}
+	defer p.opMu.Unlock()
+	stats, err := p.engine.Stats()
+	if err != nil {
+		return
+	}
+	captureFailed := stats.CaptureStreamErrors != p.captureErrors
+	playbackFailed := stats.PlaybackStreamErrors != p.playbackErrors
+	p.captureErrors, p.playbackErrors = stats.CaptureStreamErrors, stats.PlaybackStreamErrors
+	p.captureRunning = p.captureRunning && !captureFailed
+	if playbackFailed {
+		p.playbackRunning = false
+		p.emitError(p.engine.StopPlayback())
+	}
+	p.startMissingDevicesLocked(p.Settings(), captureFailed || playbackFailed)
 }
 
 func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 	ticker := time.NewTicker(speakerPollInterval)
 	defer ticker.Stop()
+	retry := time.NewTicker(deviceRetryInterval)
+	defer retry.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-retry.C:
+			p.recoverDevices()
 		case now := <-ticker.C:
 			p.pruneAndRefreshSpeakers(now)
 		}
@@ -643,17 +706,22 @@ func (p *Pipeline) refreshSelfID(id ts.ClientID) {
 
 func (p *Pipeline) markRemoteSpeaking(id ts.ClientID) {
 	p.mu.Lock()
+	_, wasSpeaking := p.speakingLastAt[id]
 	p.speakingLastAt[id] = time.Now()
+	if wasSpeaking {
+		p.mu.Unlock()
+		return
+	}
 	cb, snap, levels := p.nextSpeakingSnapshotLocked(p.publishedLevels)
 	p.mu.Unlock()
 	p.deliverSpeaking(cb, snap, levels)
 }
 
 func (p *Pipeline) markRemoteStopped(id ts.ClientID) {
-	levels := p.collectSpeakerLevels()
 	p.mu.Lock()
 	delete(p.speakingLastAt, id)
-	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(levels)
+	delete(p.publishedLevels, id)
+	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(p.publishedLevels)
 	p.mu.Unlock()
 	p.deliverSpeaking(cb, snap, outLevels)
 }
@@ -679,6 +747,10 @@ func (p *Pipeline) pruneAndRefreshSpeakers(now time.Time) {
 			delete(p.speakingLastAt, id)
 		}
 	}
+	maps.DeleteFunc(levels, func(id ts.ClientID, _ audioengine.SpeakerLevel) bool {
+		_, speaking := p.speakingLastAt[id]
+		return !speaking
+	})
 	cb, snap, outLevels := p.nextSpeakingSnapshotLocked(levels)
 	p.mu.Unlock()
 	p.deliverSpeaking(cb, snap, outLevels)
@@ -686,22 +758,17 @@ func (p *Pipeline) pruneAndRefreshSpeakers(now time.Time) {
 
 func (p *Pipeline) syncAppAudioLiveness() {
 	p.mu.Lock()
-	id := p.appAudioID
-	p.mu.Unlock()
-	if id == "" {
+	if p.appAudioID == "" {
+		p.mu.Unlock()
 		return
 	}
 	active, err := p.engine.AppAudioActive()
 	if err != nil || active {
+		p.mu.Unlock()
 		return
 	}
-
-	p.mu.Lock()
-	var cb func(string)
-	if p.appAudioID == id {
-		p.appAudioID = ""
-		cb = p.onAppAudioChange
-	}
+	p.appAudioID = ""
+	cb := p.onAppAudioChange
 	p.mu.Unlock()
 	if cb != nil {
 		cb("")
@@ -745,5 +812,10 @@ func (p *Pipeline) deliverSpeaking(
 	}
 	p.speakingPubMu.Lock()
 	defer p.speakingPubMu.Unlock()
-	cb(snap, levels)
+	p.mu.Lock()
+	current := maps.Equal(snap, p.publishedActive) && speakerLevelsEqual(levels, p.publishedLevels)
+	p.mu.Unlock()
+	if current {
+		cb(snap, levels)
+	}
 }

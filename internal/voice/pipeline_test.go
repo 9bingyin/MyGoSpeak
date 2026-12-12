@@ -34,6 +34,7 @@ type fakeAudioEngine struct {
 	noiseSuppression bool
 	echoCancellation bool
 	autoLeveling     bool
+	targetLUFS       float64
 	inputMuted       bool
 	outputMuted      bool
 	inputDeviceID    string
@@ -111,6 +112,12 @@ func (f *fakeAudioEngine) SetEchoCancellation(enabled bool) error {
 func (f *fakeAudioEngine) SetAutoLeveling(enabled bool) error {
 	f.mu.Lock()
 	f.autoLeveling = enabled
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeAudioEngine) SetTargetLUFS(target float64) error {
+	f.mu.Lock()
+	f.targetLUFS = target
 	f.mu.Unlock()
 	return nil
 }
@@ -284,19 +291,22 @@ func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
 
 func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 	eng := newFakeAudioEngine()
+	eng.captureQueue = make(chan []byte)
 	tr := newFakeTransport(42)
-
 	p := NewPipeline(eng)
 	p.Attach(tr)
 	defer p.Detach()
 
-	p.SetMicrophoneMuted(true)
+	// Block ClientID between reading the captured frame and the final send.
+	tr.mu.Lock()
 	eng.captureQueue <- []byte{0x01, 0x02, 0x03}
-
+	p.SetMicrophoneMuted(true)
+	tr.mu.Unlock()
+	eng.captureQueue <- nil
 	select {
 	case got := <-tr.sentCh:
 		t.Fatalf("expected muted capture frame to be suppressed, got %x", got.Data)
-	case <-time.After(150 * time.Millisecond):
+	default:
 	}
 }
 
@@ -305,6 +315,24 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	tr := newFakeTransport(42)
 
 	p := NewPipeline(eng)
+	speaking := make(chan map[ts.ClientID]bool, 8)
+	p.SetCallbacks(func(active map[ts.ClientID]bool, _ map[ts.ClientID]audioengine.SpeakerLevel) {
+		speaking <- active
+	}, nil)
+	waitForSpeaker := func(id ts.ClientID) {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case active := <-speaking:
+				if active[id] && len(active) == 1 {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("expected only client %d to be speaking", id)
+			}
+		}
+	}
 	p.Attach(tr)
 	defer p.Detach()
 
@@ -347,10 +375,10 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 		t.Fatalf("expected ~20000us arrival delta from ReceivedAt, got %dus", delta)
 	}
 
-	// Session change (e.g. reconnect) must reset speakers in Rust.
+	waitForSpeaker(7)
 	tr.rxCh <- tsclient.VoicePacket{
 		Session:    2,
-		ClientID:   7,
+		ClientID:   8,
 		Seq:        0,
 		Codec:      ts.CodecOpusVoice,
 		ReceivedAt: t0.Add(40 * time.Millisecond),
@@ -360,6 +388,42 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	case <-eng.resetCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("expected ResetSpeakers on VoicePacket.Session change")
+	}
+	select {
+	case <-eng.opusWriteCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first packet after reconnect was not delivered")
+	}
+	waitForSpeaker(8)
+}
+
+func TestRetrySelectedDeviceAfterFailedAttach(t *testing.T) {
+	eng := newFakeAudioEngine()
+	p := NewPipeline(eng)
+	s := p.Settings()
+	s.InputDeviceID = "mic"
+	s.OutputDeviceID = "headset"
+	s.TargetLUFS = -23
+	if err := p.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	eng.startPlaybackErr = errors.New("unplugged")
+	p.Attach(newFakeTransport(42))
+	defer p.Detach()
+	eng.mu.Lock()
+	input := eng.inputDeviceID
+	eng.startPlaybackErr = nil
+	eng.mu.Unlock()
+	if input != s.InputDeviceID {
+		t.Fatal("output failure prevented microphone capture")
+	}
+	if err := p.ApplySettings(s); err != nil {
+		t.Fatal(err)
+	}
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.outputDeviceID != s.OutputDeviceID || eng.targetLUFS != s.TargetLUFS {
+		t.Fatalf("active output %q, target %v", eng.outputDeviceID, eng.targetLUFS)
 	}
 }
 

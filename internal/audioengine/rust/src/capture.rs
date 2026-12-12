@@ -35,14 +35,22 @@ struct AppAudio {
 }
 
 impl AppAudio {
-    fn read(&mut self, mic_clock: bool) -> bool {
+    fn read(&mut self, has_mic_frame: bool) -> bool {
         let queued = self.consumer.occupied_len() / FRAME_SAMPLES;
         if queued == 0 {
-            self.primed = false;
+            if has_mic_frame {
+                self.hangover = self.hangover.saturating_sub(1);
+            }
+            self.primed = self.hangover > 0;
+            if has_mic_frame && self.primed {
+                self.samples.fill([0.0; 2]);
+                return true;
+            }
             return false;
         }
         // Keep one frame in reserve when the microphone drives the independent app clock.
-        let wait = mic_clock && !self.primed && queued == 1 && self.alive.load(Ordering::Acquire);
+        let wait =
+            has_mic_frame && !self.primed && queued == 1 && self.alive.load(Ordering::Acquire);
         self.primed = true;
         if wait {
             return false;
@@ -105,10 +113,9 @@ impl CapturePipeline {
         self.last_mic_at = Some(Instant::now());
         self.aec.reset();
         self.denoiser.reset();
+        self.mic_limiter = BusLimiter::new();
         let _ = self.encoder.reset();
-        self.speaking = false;
         self.hangover = 0;
-        self.last_tx_at = None;
     }
 
     pub fn detach_consumer(&mut self) {
@@ -149,6 +156,7 @@ impl CapturePipeline {
 
     pub fn detach_app_audio(&mut self) {
         self.app_audio = None;
+        let _ = self.encoder.reset();
     }
 
     /// Drops excess whole frames if capture fell behind, keeping microphone latency real-time,
@@ -245,15 +253,16 @@ impl CapturePipeline {
         }
     }
 
-    fn process_mic_dsp(&mut self, aec_on: bool, denoise_on: bool, input_muted: bool) -> (f32, f64) {
-        if input_muted {
+    fn process_mic_dsp(&mut self, shared: &SharedState) -> bool {
+        if shared.input_muted.load(Ordering::Relaxed) {
             self.frame_scratch.fill(0.0);
             self.drain_render_ref();
-            return (0.0, -120.0);
+            return false;
         }
 
-        self.process_aec(aec_on);
+        self.process_aec(shared.echo_cancellation.load(Ordering::Relaxed));
 
+        let denoise_on = shared.noise_suppression.load(Ordering::Relaxed);
         if denoise_on && !self.last_denoise_on {
             self.denoiser.reset();
         }
@@ -264,8 +273,23 @@ impl CapturePipeline {
         } else {
             0.0
         };
+        let volume = shared.input_volume();
+        for sample in &mut self.frame_scratch {
+            *sample *= volume;
+        }
+        self.mic_limiter.process_in_place(&mut self.frame_scratch);
         let level_db = rms_dbfs(&self.frame_scratch);
-        (vad_prob, level_db)
+        let active = if denoise_on {
+            vad_prob >= NEURAL_VAD_THRESHOLD && level_db >= NEURAL_VAD_MIN_DBFS
+        } else {
+            level_db >= ENERGY_VAD_THRESHOLD_DBFS
+        };
+        self.hangover = if active {
+            VAD_HANGOVER_FRAMES
+        } else {
+            self.hangover.saturating_sub(1)
+        };
+        self.hangover > 0 && volume > 0.0
     }
 
     fn finish_talkspurt(&mut self) -> Option<Result<usize, AudioError>> {
@@ -296,8 +320,6 @@ impl CapturePipeline {
             self.detach_app_audio();
         }
 
-        let aec_on = shared.echo_cancellation.load(Ordering::Relaxed);
-        let denoise_on = shared.noise_suppression.load(Ordering::Relaxed);
         let input_muted = shared.input_muted.load(Ordering::Relaxed);
         let app_vol = shared.app_audio_volume();
 
@@ -331,20 +353,8 @@ impl CapturePipeline {
             return None;
         }
 
-        let input_vol = shared.input_volume();
         let mic_active = if has_mic {
-            let (vad_prob, level_db) = self.process_mic_dsp(aec_on, denoise_on, false);
-            let voice_active = if denoise_on {
-                vad_prob >= NEURAL_VAD_THRESHOLD && level_db >= NEURAL_VAD_MIN_DBFS
-            } else {
-                level_db >= ENERGY_VAD_THRESHOLD_DBFS
-            };
-            if voice_active {
-                self.hangover = VAD_HANGOVER_FRAMES;
-            } else if self.hangover > 0 {
-                self.hangover -= 1;
-            }
-            self.hangover > 0 && input_vol > 0.0
+            self.process_mic_dsp(shared)
         } else {
             self.hangover = 0;
             false
@@ -355,18 +365,18 @@ impl CapturePipeline {
         }
         if !mic_active {
             self.frame_scratch.fill(0.0);
-        } else if input_vol != 1.0 {
-            for sample in &mut self.frame_scratch {
-                *sample *= input_vol;
-            }
-            self.mic_limiter.process_in_place(&mut self.frame_scratch);
         }
         self.speaking = true;
         self.last_tx_at = Some(now);
-        if let Some(app) = self.app_audio.as_mut().filter(|_| app_active) {
+        // Keep one encoder history for the entire share, including pauses in the music.
+        if let Some(app) = self.app_audio.as_mut() {
             for (pair, &mic) in app.samples.iter_mut().zip(&self.frame_scratch) {
                 for sample in pair {
-                    *sample = *sample * app_vol + mic;
+                    *sample = if app_active {
+                        *sample * app_vol + mic
+                    } else {
+                        mic
+                    };
                 }
             }
             let stereo = app.samples.as_flattened_mut();
@@ -408,14 +418,10 @@ impl CapturePipeline {
         let required_bytes = FRAME_SAMPLES * 4;
         loop {
             ctx.check()?;
-            let aec_on = shared.echo_cancellation.load(Ordering::Relaxed);
-            let denoise_on = shared.noise_suppression.load(Ordering::Relaxed);
-            let input_muted = shared.input_muted.load(Ordering::Relaxed);
-
             let got_frame = {
                 let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
                 if cap.pop_latest_mic_frame(shared) {
-                    let _ = cap.process_mic_dsp(aec_on, denoise_on, input_muted);
+                    cap.process_mic_dsp(shared);
                     for (i, sample) in cap.frame_scratch.iter().enumerate() {
                         let off = i * 4;
                         out[off..off + 4].copy_from_slice(&sample.to_le_bytes());
@@ -498,6 +504,42 @@ mod tests {
         assert_eq!(tick(&mut out)?, Some(0));
         app.push_slice(&music);
         assert_eq!(tick(&mut out)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn mic_gain_opens_gate_and_share_keeps_stereo_across_pauses() -> Result<(), AudioError> {
+        let state = SharedState::new();
+        state.echo_cancellation.store(false, Ordering::Relaxed);
+        state.noise_suppression.store(false, Ordering::Relaxed);
+        state.set_input_volume(2.0);
+        let mut cap = CapturePipeline::new()?;
+        let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
+        let (mut app, music) = HeapRb::new(FRAME_SAMPLES * 2).split();
+        cap.attach_consumer(input);
+        cap.attach_app_audio(music, Arc::new(AtomicBool::new(true)))?;
+        let mut out = [0; 484];
+        let mut now = Instant::now();
+        for tick in 0..12 {
+            now += Duration::from_millis(20);
+            mic.push_slice(&sine_frame(440.0, 0.01));
+            if tick < 2 || tick == 11 {
+                app.push_slice(&[[0.1; 2]; FRAME_SAMPLES]);
+            }
+            let n = cap
+                .step_opus_at(&state, &mut out, now)
+                .transpose()?
+                .unwrap_or_default();
+            assert!(n > 0 && opus2::packet::get_nb_channels(&out[..n])? == Channels::Stereo);
+        }
+        cap.detach_app_audio();
+        let (mut replacement, input) = HeapRb::new(FRAME_SAMPLES).split();
+        cap.attach_consumer(input);
+        replacement.push_slice(&[0.0; FRAME_SAMPLES]);
+        assert_eq!(
+            cap.step_opus_at(&state, &mut out, now).transpose()?,
+            Some(0)
+        );
         Ok(())
     }
 

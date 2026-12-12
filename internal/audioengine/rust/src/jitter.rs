@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::codec::packet_sample_count;
 use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 
@@ -67,6 +69,7 @@ pub struct AdaptiveJitterBuffer {
     slots: [PacketSlot; JITTER_CAPACITY],
     queued_count: usize,
     primed: bool,
+    startup: Option<Instant>,
     next_seq: u16,
     highest_seq: Option<u16>,
     last_arrival_us: Option<i64>,
@@ -84,6 +87,7 @@ impl AdaptiveJitterBuffer {
             slots: std::array::from_fn(|_| PacketSlot::empty()),
             queued_count: 0,
             primed: false,
+            startup: None,
             next_seq: 0,
             highest_seq: None,
             last_arrival_us: None,
@@ -98,6 +102,9 @@ impl AdaptiveJitterBuffer {
 
     pub fn is_primed(&self) -> bool {
         self.primed
+            || self
+                .startup
+                .is_some_and(|at| at.elapsed() >= Duration::from_millis(self.target_buffer_ms()))
     }
 
     pub fn is_idle(&self) -> bool {
@@ -127,7 +134,14 @@ impl AdaptiveJitterBuffer {
             return PushOutcome::Invalid;
         };
 
-        self.update_jitter_estimate(arrival_us, samples);
+        if !self.primed
+            && self.queued_count > 0
+            && self.last_arrival_us.is_some_and(|last| {
+                arrival_us.saturating_sub(last) > self.target_buffer_ms() as i64 * 1000
+            })
+        {
+            self.reset_to_idle();
+        }
 
         let reordered = if let Some(high) = self.highest_seq {
             let d = seq_diff(seq, high);
@@ -164,6 +178,9 @@ impl AdaptiveJitterBuffer {
             self.next_seq = seq;
         }
 
+        if self.is_idle() {
+            self.startup = Some(Instant::now());
+        }
         let idx = usize::from(seq) % JITTER_CAPACITY;
         let slot = &mut self.slots[idx];
         if slot.occupied && slot.seq == seq {
@@ -178,6 +195,7 @@ impl AdaptiveJitterBuffer {
         slot.len = packet.len() as u16;
         slot.samples = samples as u16;
         slot.data[..packet.len()].copy_from_slice(packet);
+        self.update_jitter_estimate(arrival_us, samples);
         self.last_frame_samples = samples;
 
         if !self.primed && self.queued_count >= self.playout_depth() {
@@ -230,9 +248,11 @@ impl AdaptiveJitterBuffer {
 
     /// Consumes the next deadline slot into `out_packet` without heap allocations.
     pub fn pop_deadline(&mut self, out_packet: &mut [u8; MAX_RECV_OPUS_BYTES]) -> PopAction {
-        if !self.primed {
+        if !self.is_primed() {
             return PopAction::Idle;
         }
+        self.primed = true;
+        self.startup = None;
 
         let seq = self.next_seq;
         let idx = usize::from(seq) % JITTER_CAPACITY;
@@ -301,7 +321,20 @@ impl AdaptiveJitterBuffer {
             };
         }
 
-        self.reset_to_idle();
+        // A burst of loss can end with good packets already waiting beyond the gap.
+        if let Some(next) = self
+            .slots
+            .iter()
+            .filter(|s| s.occupied)
+            .map(|s| s.seq)
+            .min_by_key(|&candidate| candidate.wrapping_sub(seq))
+        {
+            self.next_seq = next;
+            self.consecutive_plc = 0;
+            self.expand_credits = 0;
+        } else {
+            self.reset_to_idle();
+        }
         PopAction::EndOfSpeech
     }
 
@@ -361,6 +394,7 @@ impl AdaptiveJitterBuffer {
         } else {
             self.primed = self.queued_count >= self.playout_depth()
                 || self.slots.iter().any(|slot| slot.occupied && slot.is_end);
+            self.startup = (!self.primed).then(Instant::now);
         }
     }
 
@@ -377,6 +411,7 @@ impl AdaptiveJitterBuffer {
     }
 
     fn clear_slots(&mut self) {
+        self.startup = None;
         for slot in &mut self.slots {
             slot.occupied = false;
             slot.is_end = false;
@@ -398,6 +433,32 @@ mod tests {
             .encode_frame(&pcm, &mut out)
             .unwrap_or_else(|e| panic!("{e}"));
         out[..n].to_vec()
+    }
+
+    #[test]
+    fn lone_packet_has_a_deadline_and_long_loss_preserves_recovered_audio() {
+        let mut jb = AdaptiveJitterBuffer::new();
+        let pkt = make_valid_opus_packet();
+        let mut out = [0; MAX_RECV_OPUS_BYTES];
+        jb.push(0, &pkt, 0);
+        assert!(!jb.is_primed());
+        std::thread::sleep(Duration::from_millis(jb.target_buffer_ms()));
+        assert!(matches!(
+            jb.pop_deadline(&mut out),
+            PopAction::Decode { .. }
+        ));
+        for _ in 0..MAX_CONSECUTIVE_PLC {
+            assert!(matches!(jb.pop_deadline(&mut out), PopAction::Plc { .. }));
+        }
+        jb.push(9, &pkt, 180_000);
+        jb.push(10, &pkt, 200_000);
+        assert_eq!(jb.pop_deadline(&mut out), PopAction::EndOfSpeech);
+        for _ in 0..2 {
+            assert!(matches!(
+                jb.pop_deadline(&mut out),
+                PopAction::Decode { .. }
+            ));
+        }
     }
 
     #[test]

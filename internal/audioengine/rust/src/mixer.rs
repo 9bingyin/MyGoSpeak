@@ -2,11 +2,11 @@ use std::collections::{HashMap, VecDeque};
 
 use opus2::{Channels, packet};
 
-use crate::codec::VoiceDecoder;
+use crate::codec::{VoiceDecoder, has_fec};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::jitter::{AdaptiveJitterBuffer, MAX_RECV_OPUS_BYTES, PopAction, PushOutcome};
-use crate::leveler::{FrameKind, LevelDebugSnapshot, SpeakerLeveler};
+use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, LevelDebugSnapshot, SpeakerLeveler};
 use crate::stats::AtomicStats;
 
 const MAX_PCM_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12;
@@ -34,8 +34,9 @@ impl SpeakerTrack {
     fn refill_from_jitter(
         &mut self,
         needed: usize,
-        leveler: &mut SpeakerLeveler,
-        auto_leveling: bool,
+        key: u64,
+        levelers: &mut HashMap<u64, SpeakerLeveler>,
+        target: Option<f64>,
         stats: &AtomicStats,
     ) {
         while self.pcm_queue.len() < needed {
@@ -55,7 +56,12 @@ impl SpeakerTrack {
                 PopAction::Plc { expected_samples } => (0, expected_samples, FrameKind::Plc),
             };
             let packet = &self.packet_scratch[..len];
-            if len > 0 {
+            let kind = if kind == FrameKind::Fec && !has_fec(packet) {
+                FrameKind::Plc
+            } else {
+                kind
+            };
+            if kind != FrameKind::Plc {
                 let Ok(channels) = packet::get_nb_channels(packet) else {
                     break;
                 };
@@ -78,16 +84,35 @@ impl SpeakerTrack {
                 FrameKind::Plc => stats.inc_frame_plc(),
                 FrameKind::Normal => (),
             }
+            apply_level(levelers, key, samples, channels, kind, target);
             if channels == Channels::Stereo {
                 self.pcm_queue
                     .extend(samples.as_chunks::<2>().0.iter().copied());
             } else {
-                if auto_leveling {
-                    leveler.process_in_place(samples, kind);
-                }
                 self.pcm_queue.extend(samples.iter().map(|&v| [v; 2]));
             }
         }
+    }
+}
+
+fn apply_level(
+    levelers: &mut HashMap<u64, SpeakerLeveler>,
+    key: u64,
+    samples: &mut [f32],
+    channels: Channels,
+    kind: FrameKind,
+    target: Option<f64>,
+) {
+    if let Some(lufs) = target.filter(|_| channels == Channels::Mono) {
+        levelers
+            .entry(key)
+            .or_insert_with(SpeakerLeveler::new)
+            .process_in_place(samples, kind, lufs);
+    } else if levelers
+        .get_mut(&key)
+        .is_some_and(|previous| previous.release_voice_gain(samples, channels as usize))
+    {
+        levelers.remove(&key);
     }
 }
 
@@ -98,6 +123,7 @@ impl SpeakerTrack {
 pub struct SpeakerMixer {
     tracks: HashMap<u64, SpeakerTrack>,
     levelers: HashMap<u64, SpeakerLeveler>,
+    pub target_lufs: f64,
     bus_limiter: BusLimiter,
 }
 
@@ -106,6 +132,7 @@ impl SpeakerMixer {
         Self {
             tracks: HashMap::new(),
             levelers: HashMap::new(),
+            target_lufs: DEFAULT_TARGET_LUFS,
             bus_limiter: BusLimiter::new(),
         }
     }
@@ -114,6 +141,12 @@ impl SpeakerMixer {
         self.tracks
             .values()
             .all(|t| t.pcm_queue.is_empty() && !t.jitter.is_primed())
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.tracks
+            .values()
+            .any(|t| !t.pcm_queue.is_empty() || !t.jitter.is_idle())
     }
 
     pub fn push_opus(
@@ -132,9 +165,6 @@ impl SpeakerMixer {
         }
 
         stats.inc_packet_received();
-        self.levelers
-            .entry(speaker_key)
-            .or_insert_with(SpeakerLeveler::new);
 
         let track = self
             .tracks
@@ -155,13 +185,14 @@ impl SpeakerMixer {
         if samples.is_empty() {
             return Ok(());
         }
-        let leveler = self
-            .levelers
-            .entry(speaker_key)
-            .or_insert_with(SpeakerLeveler::new);
-        if auto_leveling {
-            leveler.process_in_place(samples, FrameKind::Normal);
-        }
+        apply_level(
+            &mut self.levelers,
+            speaker_key,
+            samples,
+            Channels::Mono,
+            FrameKind::Normal,
+            auto_leveling.then_some(self.target_lufs),
+        );
         let track = self
             .tracks
             .entry(speaker_key)
@@ -175,9 +206,9 @@ impl SpeakerMixer {
         Ok(())
     }
 
-    pub fn remove_speaker(&mut self, speaker_key: u64) {
+    pub fn remove_speaker(&mut self, speaker_key: u64) -> bool {
         self.tracks.remove(&speaker_key);
-        self.levelers.remove(&speaker_key);
+        self.levelers.remove(&speaker_key).is_some()
     }
 
     pub fn clear(&mut self) {
@@ -190,6 +221,7 @@ impl SpeakerMixer {
     pub fn speaker_debug_snapshots(&self) -> Vec<(u64, LevelDebugSnapshot)> {
         self.levelers
             .iter()
+            .filter(|(_, lvl)| !lvl.bypassed)
             .map(|(&key, lvl)| (key, lvl.debug_snapshot()))
             .collect()
     }
@@ -215,8 +247,13 @@ impl SpeakerMixer {
         let levelers = &mut self.levelers;
 
         self.tracks.retain(|&key, track| {
-            let leveler = levelers.entry(key).or_insert_with(SpeakerLeveler::new);
-            track.refill_from_jitter(frames, leveler, auto_leveling, stats);
+            track.refill_from_jitter(
+                frames,
+                key,
+                levelers,
+                auto_leveling.then_some(self.target_lufs),
+                stats,
+            );
             if !track.jitter.is_idle() {
                 max_jitter_ms = max_jitter_ms.max(track.jitter.target_buffer_ms());
             }
@@ -272,7 +309,6 @@ impl SpeakerMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
 
     #[test]
     fn mix_combines_multiple_speakers() {
@@ -317,8 +353,8 @@ mod tests {
         let stats = AtomicStats::new();
         let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
 
-        // Feed quiet speech-like signal for ~1s so leveler learns positive boost.
-        for idx in 0..50 {
+        // Feed quiet speech-like signal for ~2s so leveler learns positive boost.
+        for idx in 0..100 {
             let base = idx * FRAME_SAMPLES;
             let mut pcm: Vec<f32> = (0..FRAME_SAMPLES)
                 .map(|i| {
@@ -369,47 +405,29 @@ mod tests {
     }
 
     #[test]
-    fn push_opus_reorders_and_recovers_missing_frame_with_fec() {
-        let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
-        let mut mixer = SpeakerMixer::new();
-        let stats = AtomicStats::new();
-
-        let mut pcm = [0.0f32; FRAME_SAMPLES];
-        for (i, s) in pcm.iter_mut().enumerate() {
-            *s = 0.25
-                * (2.0 * std::f32::consts::PI * 280.0 * i as f32 / TARGET_SAMPLE_RATE as f32).sin();
+    fn missing_frame_counts_only_actual_inband_fec() -> Result<(), AudioError> {
+        // libopus SILK frame carrying LBRR and a CELT silence frame without redundancy.
+        let silk = [
+            8, 195, 109, 135, 162, 240, 158, 247, 81, 2, 180, 201, 144, 107, 197, 165, 162, 159,
+            192, 17, 60, 213, 156, 151, 69, 76, 252, 125, 9, 187, 196, 108, 248, 171, 25, 81, 242,
+            89, 252, 132, 131, 248, 202, 140,
+        ];
+        let celt = [0xfc, 0xff, 0xfe];
+        for (packet, fec, plc) in [(&silk[..], 1, 0), (&celt[..], 0, 1)] {
+            let mut mixer = SpeakerMixer::new();
+            let stats = AtomicStats::new();
+            let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
+            mixer.push_opus(7, 1, 0, packet, &stats)?;
+            assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
+            mixer.push_opus(7, 3, 40_000, packet, &stats)?;
+            assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
+            assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
+            let snap = stats.snapshot();
+            assert_eq!(snap.packets_received, 2);
+            assert_eq!((snap.frames_fec, snap.frames_plc), (fec, plc));
+            assert!(out.as_flattened().iter().all(|s| s.is_finite()));
         }
-
-        let mut p1 = [0u8; MAX_OPUS_FRAME_BYTES];
-        let n1 = enc
-            .encode_frame(&pcm, &mut p1)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let mut p2 = [0u8; MAX_OPUS_FRAME_BYTES];
-        let _ = enc
-            .encode_frame(&pcm, &mut p2)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let mut p3 = [0u8; MAX_OPUS_FRAME_BYTES];
-        let n3 = enc
-            .encode_frame(&pcm, &mut p3)
-            .unwrap_or_else(|e| panic!("{e}"));
-
-        mixer
-            .push_opus(7, 1, 0, &p1[..n1], &stats)
-            .unwrap_or_else(|e| panic!("{e}"));
-        let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
-        assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
-
-        // Skip seq 2, push seq 3 -> mixer recovers seq 2 with in-band FEC.
-        mixer
-            .push_opus(7, 3, 40_000, &p3[..n3], &stats)
-            .unwrap_or_else(|e| panic!("{e}"));
-        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
-
-        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
-        let snap = stats.snapshot();
-        assert_eq!(snap.packets_received, 2);
-        assert_eq!(snap.frames_fec, 1);
-        assert!(out.as_flattened().iter().all(|s| s.is_finite()));
+        Ok(())
     }
 
     #[test]

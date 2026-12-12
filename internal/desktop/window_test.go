@@ -415,11 +415,9 @@ type fakeAudioSettingsService struct {
 	audioApps      []audioengine.AudioApp
 	audioAppsErr   error
 	appAudioID     string
-	appAudioVol    float64
 	appLoadedCh    chan struct{}
 	appStartedCh   chan string
 	appStoppedCh   chan struct{}
-	appVolCh       chan float64
 	startBlockCh   chan struct{}
 	appAudioCb     func(string)
 }
@@ -559,24 +557,10 @@ func (f *fakeAudioSettingsService) StopAppAudio() error {
 	return nil
 }
 
-func (f *fakeAudioSettingsService) SetAppAudioVolume(volume float64) error {
-	f.mu.Lock()
-	f.appAudioVol = volume
-	ch := f.appVolCh
-	f.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- volume:
-		default:
-		}
-	}
-	return nil
-}
-
 func (f *fakeAudioSettingsService) AppAudioState() (string, float64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.appAudioID, f.appAudioVol
+	return f.appAudioID, f.settings.AppAudioVolume
 }
 
 func (f *fakeAudioSettingsService) SetAppAudioCallback(fn func(string)) {
@@ -652,6 +636,21 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatalf("must not render input profile section in voice settings")
 	}
 
+	target, ok := tester.AccessByRole(ui.RoleSlider, "目标响度")
+	if !ok || target.Now != -18 || target.Step != 1 {
+		t.Fatalf("unexpected target loudness control: %+v", target)
+	}
+	tester.ClickAt(target.Bounds.Center())
+	flush()
+	select {
+	case got := <-audioSvc.appliedCh:
+		if got.TargetLUFS != -21 {
+			t.Fatalf("target after slider click: %v", got.TargetLUFS)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("target loudness was not applied")
+	}
+
 	// Expand collapsible advanced voice settings to reveal live diagnostics.
 	if err := tester.Click("显示高级语音设置"); err != nil {
 		t.Fatalf("expand advanced voice settings: %v", err)
@@ -691,7 +690,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load persisted audio settings: %v", err)
 	}
-	if saved.NoiseSuppression {
+	if saved.NoiseSuppression || saved.TargetLUFS != -21 {
 		t.Fatalf("expected persisted NoiseSuppression=false, got %+v", saved)
 	}
 
@@ -1145,11 +1144,10 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 			{ID: "app:netease", Name: "网易云音乐", Active: true},
 			{ID: "app:firefox", Name: "Firefox", Active: false},
 		},
-		appAudioVol:  0.5,
 		appLoadedCh:  make(chan struct{}, 4),
 		appStartedCh: make(chan string, 4),
 		appStoppedCh: make(chan struct{}, 4),
-		appVolCh:     make(chan float64, 4),
+		appliedCh:    make(chan storage.AudioSettings, 4),
 	}
 
 	win, tester, flush := newTestHarness(t, svc, nil)
@@ -1203,14 +1201,20 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 		t.Fatalf("expected '停止共享' button while app audio is active")
 	}
 
-	win.setAppAudioVolume(0.0)
+	slider, ok := tester.AccessByRole(ui.RoleSlider, "应用音量")
+	if !ok {
+		t.Fatal("missing app audio volume slider")
+	}
+	tester.ClickAt(ui.Point{X: slider.Bounds.X + 1, Y: slider.Bounds.Center().Y})
+	flush()
 	select {
-	case gotVol := <-audioSvc.appVolCh:
+	case applied := <-audioSvc.appliedCh:
+		gotVol := applied.AppAudioVolume
 		if gotVol != 0.0 {
-			t.Fatalf("expected SetAppAudioVolume(0.0), got %v", gotVol)
+			t.Fatalf("expected ApplySettings with zero app volume, got %v", gotVol)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SetAppAudioVolume(0.0)")
+		t.Fatalf("timed out waiting for ApplySettings with zero app volume")
 	}
 
 	if err := tester.Click("停止共享"); err != nil {
@@ -1244,7 +1248,6 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 	audioSvc := &fakeAudioSettingsService{
 		settings:     storage.DefaultAudioSettings(),
 		audioApps:    []audioengine.AudioApp{{ID: "app:netease", Name: "网易云音乐", Active: true}},
-		appAudioVol:  0.5,
 		startBlockCh: blockCh,
 		appStartedCh: make(chan string, 4),
 		appStoppedCh: make(chan struct{}, 4),

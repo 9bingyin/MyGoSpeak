@@ -122,8 +122,8 @@ func (w *Window) renderVoiceConnectedStrip() {
 				if name == "" {
 					name = id
 				}
-				if w.micMuted.Get() {
-					return "正在共享：" + name + "（闭麦已静音）"
+				if w.outgoingMuted() {
+					return "正在共享：" + name + "（已静音）"
 				}
 				return "正在共享：" + name
 			}
@@ -143,7 +143,7 @@ func (w *Window) renderVoiceConnectedStrip() {
 						if !shareActive() {
 							return s.Attr{}
 						}
-						if w.micMuted.Get() {
+						if w.outgoingMuted() {
 							return s.Background(colorWarningSurface)
 						}
 						return s.Background(colorActiveChannelFill)
@@ -156,7 +156,7 @@ func (w *Window) renderVoiceConnectedStrip() {
 							if !shareActive() {
 								return s.Palette.TextMuted
 							}
-							if w.micMuted.Get() {
+							if w.outgoingMuted() {
 								return s.Palette.Warning
 							}
 							return s.Palette.Accent

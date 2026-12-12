@@ -239,6 +239,13 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn set_target_lufs(&self, target: f64) -> Result<(), Error> {
+        if !target.is_finite() || target >= 0.0 {
+            return Err(Error::other("invalid target loudness".to_string()));
+        }
+        self.send_mixer(MixerEvent::TargetLufs(target))
+    }
+
     fn write_speaker_opus(
         &self,
         speaker_key: u64,
@@ -434,7 +441,11 @@ mod latency_tests {
                 .decode_packet(&pkt[..n])
                 .unwrap_or_else(|e| panic!("{e}"));
             let t3 = Instant::now();
-            lvl.process_in_place(decoded, FrameKind::Normal);
+            lvl.process_in_place(
+                decoded,
+                FrameKind::Normal,
+                crate::leveler::DEFAULT_TARGET_LUFS,
+            );
             let t4 = Instant::now();
 
             if i >= WARMUP {
@@ -485,9 +496,9 @@ mod latency_tests {
         summarize_us("RNNoise (nnnoiseless, 2x10ms)", ns_times);
         summarize_us("libopus Encode (VoIP 48k mono)", enc_times);
         summarize_us("libopus Decode (VoIP 48k mono)", dec_times);
-        summarize_us("AGC2/BS.1770 Leveler (1 speaker)", lvl_times);
-        summarize_us("Full Rust Chain (AEC3+NS+Opus+AGC2)", full_times);
-        summarize_us("Mixer (4 speakers + AGC2 + Limiter)", mix_lvl_times);
+        summarize_us("BS.1770 Speech Leveler (1 speaker)", lvl_times);
+        summarize_us("Full Rust Chain (AEC3+NS+Opus+Leveling)", full_times);
+        summarize_us("Mixer (4 speakers + Leveling + Limiter)", mix_lvl_times);
         summarize_us("Resampler (44.1k -> 48k, 20ms)", resamp_times);
     }
 }

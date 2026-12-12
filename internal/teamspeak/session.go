@@ -104,7 +104,7 @@ func NewSession(identities *storage.IdentityStore, voice VoiceController) *Sessi
 	return s
 }
 
-// OnChange subscribes to session snapshot updates and returns an unsubscribe function.
+// OnChange sends read-only snapshots and returns an unsubscribe function.
 func (s *Session) OnChange(fn func(ServerSnapshot)) func() {
 	s.mu.Lock()
 	s.nextListenerID++
@@ -123,7 +123,10 @@ func (s *Session) OnChange(fn func(ServerSnapshot)) func() {
 func (s *Session) Snapshot() ServerSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.snapshotLocked()
+	snap := s.snapshotLocked()
+	snap.Messages = slices.Clone(snap.Messages)
+	snap.ConnectLogs = slices.Clone(snap.ConnectLogs)
+	return snap
 }
 
 func (s *Session) snapshotLocked() ServerSnapshot {
@@ -141,9 +144,10 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		AwayMessage:     s.awayMessage,
 		Speaking:        maps.Clone(s.speaking),
 		SpeakerLevels:   maps.Clone(s.speakerLevels),
-		Messages:        slices.Clone(s.messages),
-		ConnectLogs:     slices.Clone(s.connectLogs),
-		LastError:       s.lastError,
+		// Both histories are append-only. Speaker updates can share their existing prefix.
+		Messages:    slices.Clip(s.messages),
+		ConnectLogs: slices.Clip(s.connectLogs),
+		LastError:   s.lastError,
 	}
 
 	if s.client != nil {

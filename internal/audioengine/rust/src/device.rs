@@ -159,6 +159,7 @@ pub enum MixerEvent {
         samples: Vec<f32>,
     },
     RemoveSpeaker(u64),
+    TargetLufs(f64),
     ResetAll,
     AttachSink(HeapProd<[f32; 2]>),
     DetachSink,
@@ -201,7 +202,10 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     arrival_us,
                     packet,
                 } => {
-                    let _ = mixer.push_opus(speaker_key, seq, arrival_us, &packet, &shared.stats);
+                    if sink.is_some() {
+                        let _ =
+                            mixer.push_opus(speaker_key, seq, arrival_us, &packet, &shared.stats);
+                    }
                 }
                 MixerEvent::Pcm {
                     speaker_key,
@@ -210,9 +214,11 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
                     let _ = mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
                 }
+                MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
                 MixerEvent::RemoveSpeaker(key) => {
-                    mixer.remove_speaker(key);
-                    publish_levels(mixer);
+                    if mixer.remove_speaker(key) {
+                        publish_levels(mixer);
+                    }
                 }
                 MixerEvent::ResetAll => {
                     mixer.clear();
@@ -259,7 +265,9 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     break;
                 }
             }
-            if produced_any && last_level_publish.elapsed() >= LEVEL_PUBLISH_INTERVAL {
+            if produced_any
+                && (mixer.is_idle() || last_level_publish.elapsed() >= LEVEL_PUBLISH_INTERVAL)
+            {
                 publish_levels(&mixer);
                 last_level_publish = Instant::now();
             }
@@ -268,7 +276,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 .store(!mixer.is_idle(), Ordering::Relaxed);
         }
 
-        if mixer.is_idle() || sink.is_none() {
+        if sink.is_none() || !mixer.has_pending() {
             match rx.recv() {
                 Ok(ev) => {
                     if !apply_event(ev, &mut mixer, &mut sink) {
@@ -665,11 +673,20 @@ where
                 }
             }
         },
-        move |_err| {
-            err_shared.stats.inc_playback_stream_error();
+        move |err| {
+            if stream_failed(&err) {
+                err_shared.stats.inc_playback_stream_error();
+            }
         },
         None,
     )?)
+}
+
+fn stream_failed(err: &cpal::Error) -> bool {
+    !matches!(
+        err.kind(),
+        cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied | cpal::ErrorKind::Xrun
+    )
 }
 
 fn open_capture_stream(
@@ -755,8 +772,10 @@ where
                 }
             }
         },
-        move |_err| {
-            err_shared.stats.inc_capture_stream_error();
+        move |err| {
+            if stream_failed(&err) {
+                err_shared.stats.inc_capture_stream_error();
+            }
         },
         None,
     )?)

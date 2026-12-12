@@ -103,7 +103,7 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load defaults: %v", err)
 	}
-	if !got.NoiseSuppression || !got.AutoLeveling {
+	if !got.NoiseSuppression || !got.AutoLeveling || got.TargetLUFS != -18 || got.AppAudioVolume != 0.5 {
 		t.Fatalf("unexpected defaults: %+v", got)
 	}
 
@@ -112,6 +112,7 @@ func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
 		OutputDeviceID:   "spk-1",
 		NoiseSuppression: false,
 		AutoLeveling:     true,
+		TargetLUFS:       -23,
 	}
 	if err := store.Save(want); err != nil {
 		t.Fatalf("Save: %v", err)
