@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"math"
@@ -37,7 +38,7 @@ type fakeAudioEngine struct {
 	outputMuted      bool
 	inputDeviceID    string
 	outputDeviceID   string
-	startCaptureErr  error
+	startPlaybackErr error
 	closed           bool
 	audioApps        []audioengine.AudioApp
 	appAudioID       string
@@ -68,17 +69,17 @@ func (f *fakeAudioEngine) InputDevices() ([]audioengine.Device, error)  { return
 func (f *fakeAudioEngine) OutputDevices() ([]audioengine.Device, error) { return nil, nil }
 func (f *fakeAudioEngine) StartPlayback(id string) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.startPlaybackErr != nil {
+		return f.startPlaybackErr
+	}
 	f.outputDeviceID = id
-	f.mu.Unlock()
 	return nil
 }
 func (f *fakeAudioEngine) StopPlayback() error { return nil }
 func (f *fakeAudioEngine) StartCapture(id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.startCaptureErr != nil {
-		return f.startCaptureErr
-	}
 	f.inputDeviceID = id
 	return nil
 }
@@ -226,15 +227,14 @@ func (s *fakeVoiceStream) Close() error { return nil }
 type fakeTransport struct {
 	mu     sync.Mutex
 	selfID ts.ClientID
-	sent   [][]byte
-	sentCh chan []byte
+	sentCh chan tsclient.VoicePacket
 	rxCh   chan tsclient.VoicePacket
 }
 
 func newFakeTransport(selfID ts.ClientID) *fakeTransport {
 	return &fakeTransport{
 		selfID: selfID,
-		sentCh: make(chan []byte, 16),
+		sentCh: make(chan tsclient.VoicePacket, 16),
 		rxCh:   make(chan tsclient.VoicePacket, 16),
 	}
 }
@@ -249,13 +249,9 @@ func (t *fakeTransport) OpenVoiceReceiver(tsclient.VoiceReceiverOptions) (VoiceS
 	return &fakeVoiceStream{ch: t.rxCh}, nil
 }
 
-func (t *fakeTransport) SendVoice(data []byte, _ ts.Codec, _ tsclient.VoiceOptions) error {
-	cp := append([]byte(nil), data...)
-	t.mu.Lock()
-	t.sent = append(t.sent, cp)
-	t.mu.Unlock()
+func (t *fakeTransport) SendVoice(data []byte, codec ts.Codec, _ tsclient.VoiceOptions) error {
 	select {
-	case t.sentCh <- cp:
+	case t.sentCh <- tsclient.VoicePacket{Codec: codec, Data: append([]byte(nil), data...)}:
 	default:
 	}
 	return nil
@@ -269,24 +265,20 @@ func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
 	p.Attach(tr)
 	defer p.Detach()
 
-	eng.captureQueue <- []byte{0xAA, 0xBB, 0xCC}
-	select {
-	case got := <-tr.sentCh:
-		if len(got) != 3 || got[0] != 0xAA {
-			t.Fatalf("expected voiced opus frame [AA BB CC], got %x", got)
+	for _, want := range []tsclient.VoicePacket{
+		{Data: []byte{0xAA, 0xBB, 0xCC}, Codec: ts.CodecOpusVoice},
+		{Data: []byte{0xFC, 0xFF, 0xFE}, Codec: ts.CodecOpusMusic},
+		{Codec: ts.CodecOpusMusic},
+	} {
+		eng.captureQueue <- want.Data
+		select {
+		case got := <-tr.sentCh:
+			if got.Codec != want.Codec || !bytes.Equal(got.Data, want.Data) {
+				t.Fatalf("got %v %x, want %v %x", got.Codec, got.Data, want.Codec, want.Data)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for forwarded packet")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for voiced opus packet")
-	}
-
-	eng.captureQueue <- nil
-	select {
-	case got := <-tr.sentCh:
-		if len(got) != 0 {
-			t.Fatalf("expected empty end-of-speech marker, got %x", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for end-of-speech marker")
 	}
 }
 
@@ -303,7 +295,7 @@ func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 
 	select {
 	case got := <-tr.sentCh:
-		t.Fatalf("expected muted capture frame to be suppressed, got %x", got)
+		t.Fatalf("expected muted capture frame to be suppressed, got %x", got.Data)
 	case <-time.After(150 * time.Millisecond):
 	}
 }
@@ -380,7 +372,7 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	defer p.Detach()
 
 	eng.mu.Lock()
-	eng.startCaptureErr = errors.New("device busy")
+	eng.startPlaybackErr = errors.New("device busy")
 	eng.mu.Unlock()
 
 	want := storage.AudioSettings{
@@ -390,7 +382,7 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 		AutoLeveling:     true,
 	}
 	if err := p.ApplySettings(want); err == nil {
-		t.Fatalf("expected ApplySettings to return startCaptureErr")
+		t.Fatalf("expected ApplySettings to report playback failure")
 	}
 	if got := p.Settings(); got.InputDeviceID == "usb-mic" {
 		t.Fatalf("expected failed ApplySettings not to commit InputDeviceID, got %+v", got)
@@ -398,7 +390,10 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 
 	// Retry after error clears must actually attempt StartCapture("usb-mic").
 	eng.mu.Lock()
-	eng.startCaptureErr = nil
+	if eng.inputDeviceID != "" || eng.inputVolume != 1 || !eng.noiseSuppression {
+		t.Errorf("failed update left input %q, volume %v, denoise %t", eng.inputDeviceID, eng.inputVolume, eng.noiseSuppression)
+	}
+	eng.startPlaybackErr = nil
 	eng.mu.Unlock()
 
 	if err := p.ApplySettings(want); err != nil {

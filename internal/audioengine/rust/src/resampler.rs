@@ -4,6 +4,21 @@ use crate::error::AudioError;
 
 pub const RESAMPLE_CHUNK: usize = 256;
 
+pub fn fixed_resampler(
+    from_rate: u32,
+    to_rate: u32,
+    channels: usize,
+) -> Result<FastFixedIn<f32>, AudioError> {
+    let ratio = f64::from(to_rate) / f64::from(from_rate);
+    Ok(FastFixedIn::new(
+        ratio,
+        1.0,
+        PolynomialDegree::Cubic,
+        RESAMPLE_CHUNK,
+        channels,
+    )?)
+}
+
 /// Zero-allocation mono f32 stream resampler between hardware rates and 48kHz.
 pub struct MonoResampler {
     inner: Option<FastFixedIn<f32>>,
@@ -23,9 +38,7 @@ impl MonoResampler {
             });
         }
 
-        let ratio = f64::from(to_rate) / f64::from(from_rate);
-        let resampler =
-            FastFixedIn::<f32>::new(ratio, 1.0, PolynomialDegree::Cubic, RESAMPLE_CHUNK, 1)?;
+        let resampler = fixed_resampler(from_rate, to_rate, 1)?;
         let out_max = resampler.output_frames_max();
 
         Ok(Self {

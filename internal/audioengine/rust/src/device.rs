@@ -12,13 +12,15 @@ use cpal::{
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
+use rubato::Resampler;
+
 use crate::app_capture::{AppAudioCapture, list_audio_apps};
 use crate::capture::CapturePipeline;
-use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::mixer::SpeakerMixer;
 use crate::mygo::{AudioApp, Device, SpeakerLevel};
-use crate::resampler::{MonoResampler, RESAMPLE_CHUNK};
+use crate::resampler::{MonoResampler, RESAMPLE_CHUNK, fixed_resampler};
 use crate::stats::AtomicStats;
 
 const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC capture ring
@@ -29,7 +31,6 @@ const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
 const DEFAULT_GAIN: f32 = 1.0;
 const MAX_GAIN: f32 = 2.0;
 const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
-const PLAYBACK_TARGET_RING_SAMPLES: usize = PLAYBACK_CHUNK_SAMPLES * 2; // keep <= 20ms buffered ahead
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
 const CALLBACK_CHUNK_FRAMES: usize = 480; // bounded chunk size inside CPAL callbacks
 const LEVEL_PUBLISH_INTERVAL: Duration = Duration::from_millis(60);
@@ -159,7 +160,7 @@ pub enum MixerEvent {
     },
     RemoveSpeaker(u64),
     ResetAll,
-    AttachSink(HeapProd<f32>),
+    AttachSink(HeapProd<[f32; 2]>),
     DetachSink,
     Shutdown,
 }
@@ -168,8 +169,8 @@ pub enum MixerEvent {
 /// and feeds the CPAL playback callback through a lock-free SPSC ring buffer.
 pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
     let mut mixer = SpeakerMixer::new();
-    let mut sink: Option<HeapProd<f32>> = None;
-    let mut mix_buf = [0.0f32; PLAYBACK_CHUNK_SAMPLES];
+    let mut sink: Option<HeapProd<[f32; 2]>> = None;
+    let mut mix_buf = [[0.0; 2]; PLAYBACK_CHUNK_SAMPLES];
     let mut last_level_publish = Instant::now() - LEVEL_PUBLISH_INTERVAL;
 
     let publish_levels = |mixer: &SpeakerMixer| {
@@ -192,7 +193,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
     };
 
     let apply_event =
-        |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<f32>>| -> bool {
+        |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<[f32; 2]>>| -> bool {
             match ev {
                 MixerEvent::Opus {
                     speaker_key,
@@ -314,7 +315,7 @@ pub fn run_controller(
                 let _ = reply.send(list_audio_apps());
             }
             Command::StartPlayback { device_id, reply } => {
-                let rb = HeapRb::<f32>::new(PLAYBACK_RING_SAMPLES);
+                let rb = HeapRb::new(PLAYBACK_RING_SAMPLES);
                 let (prod, cons) = rb.split();
                 let ref_rb = HeapRb::<f32>::new(RENDER_REF_RING_SAMPLES);
                 let (ref_prod, ref_cons) = ref_rb.split();
@@ -369,7 +370,7 @@ pub fn run_controller(
 
                 // Open the replacement capture stream first so switching to an unavailable target
                 // preserves any active working capture without desynchronizing state.
-                let rb = HeapRb::<f32>::new(APP_AUDIO_RING_SAMPLES);
+                let rb = HeapRb::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
                 let res = AppAudioCapture::start(&app_id, prod).and_then(|mut new_cap| {
                     let alive = new_cap.alive_flag();
@@ -508,7 +509,7 @@ where
     let preferred_channels: u16 = if prefer_mono { 1 } else { 2 };
 
     if let Ok(iter) = ranges {
-        let mut best: Option<((bool, u8, bool), SupportedStreamConfig)> = None;
+        let mut best: Option<((bool, bool, u8, bool), SupportedStreamConfig)> = None;
         for range in iter {
             let Some(fmt_rank) = format_rank(range.sample_format()) else {
                 continue;
@@ -524,6 +525,7 @@ where
                     .min(range.max_sample_rate())
             };
             let key = (
+                !prefer_mono && range.channels() == 2,
                 supports_48k,
                 fmt_rank,
                 range.channels() == preferred_channels,
@@ -557,7 +559,7 @@ fn open_playback_stream(
     host: &Host,
     device_id: &str,
     shared: Arc<SharedState>,
-    consumer: HeapCons<f32>,
+    consumer: HeapCons<[f32; 2]>,
     render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError> {
     let device = find_output_device(host, device_id)?;
@@ -592,7 +594,7 @@ fn build_playback_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
     shared: Arc<SharedState>,
-    mut consumer: HeapCons<f32>,
+    mut consumer: HeapCons<[f32; 2]>,
     mut render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError>
 where
@@ -604,74 +606,62 @@ where
             "output stream has 0 channels".into(),
         ));
     }
-    let out_rate = config.sample_rate;
-    let mut resampler = MonoResampler::new(TARGET_SAMPLE_RATE, out_rate)?;
-    let mut pull_scratch = [0.0f32; CALLBACK_CHUNK_FRAMES];
-    let max_resampled = resampler.max_output_frames(RESAMPLE_CHUNK);
-    let mut resampled = Vec::with_capacity(max_resampled);
-    let mut out_queue: VecDeque<f32> =
-        VecDeque::with_capacity(max_resampled * 2 + CALLBACK_CHUNK_FRAMES);
+    let mut resampler = (config.sample_rate != TARGET_SAMPLE_RATE)
+        .then(|| fixed_resampler(TARGET_SAMPLE_RATE, config.sample_rate, 2))
+        .transpose()?;
+    let max_resampled = resampler.as_ref().map_or(0, Resampler::output_frames_max);
+    let mut resampled = [vec![0.0; max_resampled], vec![0.0; max_resampled]];
+    let mut out_queue = VecDeque::with_capacity(max_resampled + CALLBACK_CHUNK_FRAMES);
     let err_shared = Arc::clone(&shared);
-
+    let mut pull = move |pairs: &mut [[f32; 2]]| {
+        let popped = consumer.pop_slice(pairs);
+        if popped < pairs.len() {
+            pairs[popped..].fill([0.0; 2]);
+            if shared.playback_active.load(Ordering::Relaxed) {
+                shared.stats.inc_playback_underrun();
+            }
+        }
+        // AEC uses a mono reference on the hardware playback clock.
+        render_ref.push_iter(pairs.iter().map(|[l, r]| (l + r) * 0.5));
+    };
+    let write = move |frame: &mut [T], [left, right]: [f32; 2]| {
+        if channels >= 2 {
+            frame[0] = T::from_sample(left);
+            frame[1] = T::from_sample(right);
+            frame[2..].fill(T::from_sample(0.0));
+        } else {
+            frame.fill(T::from_sample((left + right) * 0.5));
+        }
+    };
     Ok(device.build_output_stream(
         *config,
         move |data: &mut [T], _| {
-            let err_flag = &shared;
-            if out_rate == TARGET_SAMPLE_RATE {
-                // Fast path: direct bounded chunk transfer from lock-free SPSC, zero allocs.
-                for chunk in data.chunks_mut(CALLBACK_CHUNK_FRAMES * channels) {
-                    let chunk_frames = chunk.len() / channels;
-                    let popped = consumer.pop_slice(&mut pull_scratch[..chunk_frames]);
-                    if popped < chunk_frames {
-                        pull_scratch[popped..chunk_frames].fill(0.0);
-                        if err_flag.playback_active.load(Ordering::Relaxed) {
-                            err_flag.stats.inc_playback_underrun();
-                        }
-                    }
-                    // Mirror exact hardware-clocked playback samples (including silence) to AEC3.
-                    let _ = render_ref.push_slice(&pull_scratch[..chunk_frames]);
-                    for (frame, &sample) in chunk
-                        .chunks_exact_mut(channels)
-                        .zip(pull_scratch[..chunk_frames].iter())
-                    {
-                        frame.fill(T::from_sample(sample));
-                    }
-                }
-                return;
-            }
-
-            // Resampled path: bounded chunks with explicit error exit (never loops forever).
+            let mut pairs = [[0.0; 2]; CALLBACK_CHUNK_FRAMES];
             for chunk in data.chunks_mut(CALLBACK_CHUNK_FRAMES * channels) {
-                let chunk_frames = chunk.len() / channels;
-                let mut iterations = 0usize;
-                while out_queue.len() < chunk_frames && iterations < 8 {
-                    iterations += 1;
-                    let popped = consumer.pop_slice(&mut pull_scratch[..RESAMPLE_CHUNK]);
-                    if popped < RESAMPLE_CHUNK {
-                        pull_scratch[popped..RESAMPLE_CHUNK].fill(0.0);
-                        if err_flag.playback_active.load(Ordering::Relaxed) {
-                            err_flag.stats.inc_playback_underrun();
+                let frames = chunk.len() / channels;
+                if let Some(resampler) = resampler.as_mut() {
+                    while out_queue.len() < frames {
+                        pull(&mut pairs[..RESAMPLE_CHUNK]);
+                        let input: [[f32; RESAMPLE_CHUNK]; 2] =
+                            std::array::from_fn(|ch| std::array::from_fn(|i| pairs[i][ch]));
+                        let Ok((_, n)) =
+                            resampler.process_into_buffer(&input, &mut resampled, None)
+                        else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
                         }
+                        out_queue.extend((0..n).map(|i| [resampled[0][i], resampled[1][i]]));
                     }
-                    let _ = render_ref.push_slice(&pull_scratch[..RESAMPLE_CHUNK]);
-                    resampled.clear();
-                    if resampler
-                        .process(&pull_scratch[..RESAMPLE_CHUNK], &mut resampled)
-                        .is_err()
-                    {
-                        break;
+                    for frame in chunk.chunks_exact_mut(channels) {
+                        write(frame, out_queue.pop_front().unwrap_or_default());
                     }
-                    for &s in &resampled {
-                        if out_queue.len() == out_queue.capacity() {
-                            out_queue.pop_front();
-                        }
-                        out_queue.push_back(s);
+                } else {
+                    pull(&mut pairs[..frames]);
+                    for (frame, &pair) in chunk.chunks_exact_mut(channels).zip(&pairs) {
+                        write(frame, pair);
                     }
-                }
-
-                for frame in chunk.chunks_exact_mut(channels) {
-                    let sample = out_queue.pop_front().unwrap_or(0.0);
-                    frame.fill(T::from_sample(sample));
                 }
             }
         },

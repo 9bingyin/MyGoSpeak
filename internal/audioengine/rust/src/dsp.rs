@@ -1,7 +1,8 @@
 /// Internal PCM sample rate used across capture, Opus, leveling, and mixing.
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
-/// One 20ms mono frame at 48kHz.
+/// Samples per channel in one 20ms frame at 48kHz.
 pub const FRAME_SAMPLES: usize = 960;
+pub const PLAYBACK_TARGET_RING_SAMPLES: usize = FRAME_SAMPLES;
 
 /// -1.0 dBFS ceiling used by the master bus envelope limiter.
 const BUS_LIMITER_CEILING: f32 = 0.891_250_9;
@@ -46,21 +47,27 @@ impl BusLimiter {
         }
     }
 
+    fn peak_gain(&mut self, peak: f32) -> f32 {
+        let desired = if peak > BUS_LIMITER_CEILING {
+            BUS_LIMITER_CEILING / peak
+        } else {
+            1.0
+        };
+        self.gain = (1.0 - (1.0 - self.gain) * self.release_coeff).min(desired);
+        self.gain
+    }
+
     pub fn process_in_place(&mut self, samples: &mut [f32]) {
-        for sample in samples.iter_mut() {
-            let abs = sample.abs();
-            let desired = if abs > BUS_LIMITER_CEILING {
-                BUS_LIMITER_CEILING / abs
-            } else {
-                1.0
-            };
-            if desired <= self.gain {
-                // Instant attack prevents peaks from exceeding the ceiling.
-                self.gain = desired;
-            } else {
-                self.gain = (1.0 - (1.0 - self.gain) * self.release_coeff).min(desired);
-            }
-            *sample = (*sample * self.gain).clamp(-1.0, 1.0);
+        for sample in samples {
+            *sample *= self.peak_gain(sample.abs());
+        }
+    }
+
+    pub fn process_stereo(&mut self, samples: &mut [[f32; 2]]) {
+        for [left, right] in samples {
+            let gain = self.peak_gain(left.abs().max(right.abs()));
+            *left *= gain;
+            *right *= gain;
         }
     }
 }

@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use opus2::{Channels, SoftClip};
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
@@ -16,7 +17,6 @@ use crate::mygo::{Context, Error};
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
 const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
 const ENERGY_VAD_THRESHOLD_DBFS: f64 = -42.0;
-const APP_AUDIO_ACTIVE_DBFS: f64 = -65.0;
 const VAD_HANGOVER_FRAMES: usize = 15; // 15 * 20ms = 300ms tail
 const APP_HANGOVER_FRAMES: usize = 5; // 5 * 20ms = 100ms tail to absorb app-capture jitter
 const MAX_BACKLOG_FRAMES: usize = 2; // 40ms backlog ceiling before dropping stale whole frames
@@ -24,25 +24,57 @@ const APP_MAX_BACKLOG_FRAMES: usize = 4; // 80ms ceiling for smooth music playba
 const APP_MIC_STALL_FALLBACK: Duration = Duration::from_millis(30); // tick app audio solo if mic stalls > 1.5 frames
 const SILENCE_END_TIMEOUT: Duration = Duration::from_millis(60); // emit end-of-speech if both producers stop producing frames
 
+struct AppAudio {
+    consumer: HeapCons<[f32; 2]>,
+    alive: Arc<AtomicBool>,
+    encoder: VoiceEncoder,
+    clip: SoftClip,
+    samples: [[f32; 2]; FRAME_SAMPLES],
+    primed: bool,
+    hangover: usize,
+}
+
+impl AppAudio {
+    fn read(&mut self, mic_clock: bool) -> bool {
+        let queued = self.consumer.occupied_len() / FRAME_SAMPLES;
+        if queued == 0 {
+            self.primed = false;
+            return false;
+        }
+        // Keep one frame in reserve when the microphone drives the independent app clock.
+        let wait = mic_clock && !self.primed && queued == 1 && self.alive.load(Ordering::Acquire);
+        self.primed = true;
+        if wait {
+            return false;
+        }
+        self.consumer
+            .skip(queued.saturating_sub(APP_MAX_BACKLOG_FRAMES) * FRAME_SAMPLES);
+        self.consumer.pop_slice(&mut self.samples);
+        if self.samples.as_flattened().iter().any(|&v| v != 0.0) {
+            self.hangover = APP_HANGOVER_FRAMES;
+        } else {
+            self.hangover = self.hangover.saturating_sub(1);
+        }
+        self.hangover > 0
+    }
+}
+
 /// Owns the non-real-time microphone consumer, WebRTC AEC3, RNNoise denoiser, VAD gate,
 /// shared application audio bypass mixer, and libopus encoder.
 pub struct CapturePipeline {
     consumer: Option<HeapCons<f32>>,
     render_ref: Option<HeapCons<f32>>,
-    app_audio: Option<HeapCons<f32>>,
-    app_audio_alive: Option<Arc<AtomicBool>>,
+    app_audio: Option<AppAudio>,
     aec: EchoCanceller3,
     last_aec_on: bool,
     denoiser: NoiseSuppressor,
     last_denoise_on: bool,
-    tx_limiter: BusLimiter,
+    mic_limiter: BusLimiter,
     encoder: VoiceEncoder,
     frame_scratch: [f32; FRAME_SAMPLES],
-    app_scratch: [f32; FRAME_SAMPLES],
     render_scratch: [f32; AEC_FRAME_SAMPLES],
     speaking: bool,
     hangover: usize,
-    app_hangover: usize,
     last_mic_at: Option<Instant>,
     last_tx_at: Option<Instant>,
 }
@@ -53,19 +85,16 @@ impl CapturePipeline {
             consumer: None,
             render_ref: None,
             app_audio: None,
-            app_audio_alive: None,
             aec: EchoCanceller3::new(),
             last_aec_on: true,
             denoiser: NoiseSuppressor::new(),
             last_denoise_on: true,
-            tx_limiter: BusLimiter::new(),
+            mic_limiter: BusLimiter::new(),
             encoder: VoiceEncoder::new()?,
             frame_scratch: [0.0; FRAME_SAMPLES],
-            app_scratch: [0.0; FRAME_SAMPLES],
             render_scratch: [0.0; AEC_FRAME_SAMPLES],
             speaking: false,
             hangover: 0,
-            app_hangover: 0,
             last_mic_at: None,
             last_tx_at: None,
         })
@@ -103,22 +132,23 @@ impl CapturePipeline {
 
     pub fn attach_app_audio(
         &mut self,
-        app_audio: HeapCons<f32>,
+        consumer: HeapCons<[f32; 2]>,
         alive: Arc<AtomicBool>,
     ) -> Result<(), AudioError> {
-        self.encoder.set_music_mode(true)?;
-        self.app_audio = Some(app_audio);
-        self.app_audio_alive = Some(alive);
-        self.app_hangover = 0;
+        self.app_audio = Some(AppAudio {
+            consumer,
+            alive,
+            encoder: VoiceEncoder::music()?,
+            clip: SoftClip::new(Channels::Stereo),
+            samples: [[0.0; 2]; FRAME_SAMPLES],
+            primed: false,
+            hangover: 0,
+        });
         Ok(())
     }
 
     pub fn detach_app_audio(&mut self) {
         self.app_audio = None;
-        self.app_audio_alive = None;
-        self.app_scratch.fill(0.0);
-        self.app_hangover = 0;
-        let _ = self.encoder.set_music_mode(false);
     }
 
     /// Drops excess whole frames if capture fell behind, keeping microphone latency real-time,
@@ -147,30 +177,6 @@ impl CapturePipeline {
         cons.pop_slice(&mut self.frame_scratch) == FRAME_SAMPLES
     }
 
-    /// Pops one 20ms frame from the captured application audio stream into `self.app_scratch`
-    /// while keeping latency bounded to <= 80ms. Returns true if a full frame was available.
-    fn pop_latest_app_frame(&mut self) -> bool {
-        self.app_scratch.fill(0.0);
-        let Some(app_cons) = self.app_audio.as_mut() else {
-            return false;
-        };
-
-        let occupied = app_cons.occupied_len();
-        if occupied < FRAME_SAMPLES {
-            return false;
-        }
-
-        let max_samples = FRAME_SAMPLES * APP_MAX_BACKLOG_FRAMES;
-        if occupied > max_samples {
-            let excess_frames = (occupied - max_samples) / FRAME_SAMPLES;
-            if excess_frames > 0 {
-                let _ = app_cons.skip(excess_frames * FRAME_SAMPLES);
-            }
-        }
-
-        app_cons.pop_slice(&mut self.app_scratch) == FRAME_SAMPLES
-    }
-
     fn drain_backlog(&mut self) {
         if let Some(cons) = self.consumer.as_mut() {
             let n = cons.occupied_len();
@@ -179,7 +185,11 @@ impl CapturePipeline {
             }
         }
         self.drain_render_ref();
-        self.drain_app_audio();
+        if let Some(app) = self.app_audio.as_mut() {
+            app.consumer.skip(app.consumer.occupied_len());
+            app.primed = false;
+            app.hangover = 0;
+        }
     }
 
     fn drain_render_ref(&mut self) {
@@ -187,15 +197,6 @@ impl CapturePipeline {
             let n = ref_cons.occupied_len();
             if n > 0 {
                 let _ = ref_cons.skip(n);
-            }
-        }
-    }
-
-    fn drain_app_audio(&mut self) {
-        if let Some(app_cons) = self.app_audio.as_mut() {
-            let n = app_cons.occupied_len();
-            if n > 0 {
-                let _ = app_cons.skip(n);
             }
         }
     }
@@ -269,27 +270,18 @@ impl CapturePipeline {
 
     fn finish_talkspurt(&mut self) -> Option<Result<usize, AudioError>> {
         self.hangover = 0;
-        self.app_hangover = 0;
         self.last_tx_at = None;
         if self.speaking {
             self.speaking = false;
+            self.mic_limiter = BusLimiter::new();
             let _ = self.encoder.reset();
+            if let Some(app) = self.app_audio.as_mut() {
+                let _ = app.encoder.reset();
+                app.clip = SoftClip::new(Channels::Stereo);
+            }
             return Some(Ok(0));
         }
         None
-    }
-
-    fn cleanup_dead_app_audio(&mut self) {
-        let dead_and_empty = self.app_audio.as_ref().is_some_and(|cons| {
-            cons.occupied_len() < FRAME_SAMPLES
-                && self
-                    .app_audio_alive
-                    .as_ref()
-                    .is_some_and(|alive| !alive.load(Ordering::Acquire))
-        });
-        if dead_and_empty {
-            self.detach_app_audio();
-        }
     }
 
     fn step_opus_at(
@@ -298,7 +290,11 @@ impl CapturePipeline {
         out: &mut [u8],
         now: Instant,
     ) -> Option<Result<usize, AudioError>> {
-        self.cleanup_dead_app_audio();
+        if self.app_audio.as_ref().is_some_and(|app| {
+            !app.alive.load(Ordering::Acquire) && app.consumer.occupied_len() < FRAME_SAMPLES
+        }) {
+            self.detach_app_audio();
+        }
 
         let aec_on = shared.echo_cancellation.load(Ordering::Relaxed);
         let denoise_on = shared.noise_suppression.load(Ordering::Relaxed);
@@ -322,13 +318,9 @@ impl CapturePipeline {
             || self
                 .last_mic_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= APP_MIC_STALL_FALLBACK);
-        let has_app = if has_mic || mic_stalled {
-            self.pop_latest_app_frame()
-        } else {
-            false
-        };
-
-        if !has_mic && !has_app {
+        let app = self.app_audio.as_mut().filter(|_| has_mic || mic_stalled);
+        let app_active = app.is_some_and(|app| app.read(has_mic)) && app_vol > 0.0;
+        if !has_mic && !app_active {
             if self.speaking
                 && self
                     .last_tx_at
@@ -339,6 +331,7 @@ impl CapturePipeline {
             return None;
         }
 
+        let input_vol = shared.input_volume();
         let mic_active = if has_mic {
             let (vad_prob, level_db) = self.process_mic_dsp(aec_on, denoise_on, false);
             let voice_active = if denoise_on {
@@ -351,63 +344,37 @@ impl CapturePipeline {
             } else if self.hangover > 0 {
                 self.hangover -= 1;
             }
-            self.hangover > 0
+            self.hangover > 0 && input_vol > 0.0
         } else {
-            self.frame_scratch.fill(0.0);
             self.hangover = 0;
             false
         };
 
-        let app_signal =
-            has_app && app_vol > 0.001 && rms_dbfs(&self.app_scratch) >= APP_AUDIO_ACTIVE_DBFS;
-        if app_signal {
-            self.app_hangover = APP_HANGOVER_FRAMES;
-        } else if self.app_audio.is_none() || app_vol <= 0.001 {
-            self.app_hangover = 0;
-        } else if self.app_hangover > 0 {
-            self.app_hangover -= 1;
-        }
-        let app_active = self.app_hangover > 0;
-
         if !mic_active && !app_active {
             return self.finish_talkspurt();
         }
-
-        let input_vol = shared.input_volume();
-        let mut mix = [0.0f32; FRAME_SAMPLES];
-        match (mic_active, app_active) {
-            (true, true) => {
-                for ((dst, &mic_s), &app_s) in mix
-                    .iter_mut()
-                    .zip(self.frame_scratch.iter())
-                    .zip(self.app_scratch.iter())
-                {
-                    *dst = mic_s * input_vol + app_s * app_vol;
-                }
-                self.tx_limiter.process_in_place(&mut mix);
+        if !mic_active {
+            self.frame_scratch.fill(0.0);
+        } else if input_vol != 1.0 {
+            for sample in &mut self.frame_scratch {
+                *sample *= input_vol;
             }
-            (true, false) => {
-                if (input_vol - 1.0).abs() <= 1e-4 {
-                    mix = self.frame_scratch;
-                } else {
-                    for (dst, &mic_s) in mix.iter_mut().zip(self.frame_scratch.iter()) {
-                        *dst = mic_s * input_vol;
-                    }
-                    self.tx_limiter.process_in_place(&mut mix);
-                }
-            }
-            (false, true) => {
-                // Pure bypassed app audio: never leak idle mic background noise.
-                for (dst, &s) in mix.iter_mut().zip(self.app_scratch.iter()) {
-                    *dst = s * app_vol;
-                }
-                self.tx_limiter.process_in_place(&mut mix);
-            }
-            (false, false) => {}
+            self.mic_limiter.process_in_place(&mut self.frame_scratch);
         }
         self.speaking = true;
         self.last_tx_at = Some(now);
-        Some(self.encoder.encode_frame(&mix, out))
+        if let Some(app) = self.app_audio.as_mut().filter(|_| app_active) {
+            for (pair, &mic) in app.samples.iter_mut().zip(&self.frame_scratch) {
+                for sample in pair {
+                    *sample = *sample * app_vol + mic;
+                }
+            }
+            let stereo = app.samples.as_flattened_mut();
+            app.clip.apply(stereo);
+            Some(app.encoder.encode_frame(stereo, out))
+        } else {
+            Some(self.encoder.encode_frame(&self.frame_scratch, out))
+        }
     }
 
     /// Blocks until a voiced or app-audio Opus frame (> 0) or end-of-speech transition (0) is produced.
@@ -470,7 +437,8 @@ impl CapturePipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::VoiceDecoder;
+    use crate::mixer::SpeakerMixer;
+    use crate::stats::AtomicStats;
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
     use std::f32::consts::TAU;
@@ -489,55 +457,47 @@ mod tests {
         shared.set_app_audio_volume(0.8);
 
         let mut pipeline = CapturePipeline::new()?;
-        let mut decoder = VoiceDecoder::new()?;
-        let (mut mic_prod, mic_cons) = HeapRb::<f32>::new(FRAME_SAMPLES * 8).split();
-        let (mut app_prod, app_cons) = HeapRb::<f32>::new(FRAME_SAMPLES * 8).split();
-        let alive = Arc::new(AtomicBool::new(true));
+        let (mut mic, mic_cons) = HeapRb::new(FRAME_SAMPLES * 2).split();
+        let (mut app, app_cons) = HeapRb::new(FRAME_SAMPLES * 2).split();
         pipeline.attach_consumer(mic_cons);
-        pipeline.attach_app_audio(app_cons, Arc::clone(&alive))?;
-        assert!(pipeline.encoder.is_music_mode());
-
-        let mut out = [0u8; 1024];
-        let t0 = Instant::now();
-
-        // Silent mic + musical tone in app audio -> must encode real signal energy (not silence).
-        let _ = mic_prod.push_slice(&[0.0f32; FRAME_SAMPLES]);
-        let _ = app_prod.push_slice(&sine_frame(440.0, 0.3));
-        let n = match pipeline.step_opus_at(&shared, &mut out, t0) {
-            Some(Ok(n)) => {
-                assert!(n > 0, "expected encoded app audio payload, got {n}");
-                n
-            }
-            other => panic!("expected opus frame for active app audio, got {other:?}"),
+        pipeline.attach_app_audio(app_cons, Arc::new(AtomicBool::new(true)))?;
+        let mut now = Instant::now();
+        let mut tick = |out: &mut [u8]| {
+            mic.push_slice(&[0.0; FRAME_SAMPLES]);
+            now += Duration::from_millis(20);
+            pipeline.step_opus_at(&shared, out, now).transpose()
         };
-        let decoded = decoder.decode_packet(&out[..n])?;
-        assert!(
-            rms_dbfs(decoded) > -30.0,
-            "decoded app audio signal too weak: {:.1} dBFS",
-            rms_dbfs(decoded)
-        );
 
-        // Muting must cut ALL outgoing audio (including app audio) with a single 0-byte stop marker.
+        // Opposite channels would cancel if either capture or playback collapsed to mono.
+        let music = sine_frame(440.0, 0.3).map(|v| [v, -v]);
+        let mut out = [0; 1024];
+        app.push_slice(&music);
+        assert_eq!(tick(&mut out)?, None);
+        app.push_slice(&music);
+        let mut mixer = SpeakerMixer::new();
+        let stats = AtomicStats::new();
+        // The second tick must use the reserve even when the producer is a frame late.
+        for seq in 0..2 {
+            let Some(n) = tick(&mut out)? else {
+                panic!("missing music packet")
+            };
+            assert!(n > 0);
+            mixer.push_opus(1, seq, i64::from(seq) * 20_000, &out[..n], &stats)?;
+        }
+        let mut decoded = [[0.0; 2]; FRAME_SAMPLES];
+        assert!(mixer.mix_into(&mut decoded, false, true, 1.0, &stats));
+        assert!(rms_dbfs(decoded.as_flattened()) > -30.0);
+        assert!(decoded.iter().map(|[l, r]| l * r).sum::<f32>() < 0.0);
+
+        for _ in 0..=APP_HANGOVER_FRAMES {
+            app.push_slice(&[[0.0001; 2]; FRAME_SAMPLES]);
+            assert!(tick(&mut out)?.is_some_and(|n| n > 0));
+        }
         shared.input_muted.store(true, Ordering::Relaxed);
-        let _ = mic_prod.push_slice(&[0.0f32; FRAME_SAMPLES]);
-        let _ = app_prod.push_slice(&sine_frame(440.0, 0.3));
-        assert!(
-            matches!(
-                pipeline.step_opus_at(&shared, &mut out, t0 + Duration::from_millis(20)),
-                Some(Ok(0))
-            ),
-            "expected 0-byte end-of-speech transition when muting"
-        );
-
-        // Subsequent muted frames with loud app audio must produce nothing and drain rings.
-        let _ = mic_prod.push_slice(&[0.0f32; FRAME_SAMPLES]);
-        let _ = app_prod.push_slice(&sine_frame(440.0, 0.5));
-        assert!(
-            pipeline
-                .step_opus_at(&shared, &mut out, t0 + Duration::from_millis(40))
-                .is_none(),
-            "muted pipeline must not transmit app audio"
-        );
+        app.push_slice(&music);
+        assert_eq!(tick(&mut out)?, Some(0));
+        app.push_slice(&music);
+        assert_eq!(tick(&mut out)?, None);
         Ok(())
     }
 
@@ -549,7 +509,7 @@ mod tests {
 
         let mut pipeline = CapturePipeline::new()?;
         let (_mic_prod, mic_cons) = HeapRb::<f32>::new(FRAME_SAMPLES * 8).split();
-        let (mut app_prod, app_cons) = HeapRb::<f32>::new(FRAME_SAMPLES * 8).split();
+        let (mut app_prod, app_cons) = HeapRb::<[f32; 2]>::new(FRAME_SAMPLES * 8).split();
         let alive = Arc::new(AtomicBool::new(true));
         pipeline.attach_consumer(mic_cons);
         pipeline.attach_app_audio(app_cons, Arc::clone(&alive))?;
@@ -558,7 +518,7 @@ mod tests {
         let t_stalled = Instant::now() + APP_MIC_STALL_FALLBACK + Duration::from_millis(5);
 
         // Mic is attached but produces zero frames; after stall fallback, app audio must still send.
-        let _ = app_prod.push_slice(&sine_frame(523.25, 0.35));
+        app_prod.push_slice(&sine_frame(523.25, 0.35).map(|v| [v; 2]));
         match pipeline.step_opus_at(&shared, &mut out, t_stalled) {
             Some(Ok(n)) => assert!(n > 0, "expected app audio frame during mic stall"),
             other => panic!("expected app audio frame during mic stall, got {other:?}"),
@@ -572,7 +532,7 @@ mod tests {
             "expected end-of-speech marker once both streams stop producing frames"
         );
         assert!(
-            !pipeline.encoder.is_music_mode(),
+            pipeline.app_audio.is_none(),
             "dead app worker must restore Opus voice mode automatically"
         );
         Ok(())

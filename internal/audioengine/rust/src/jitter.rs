@@ -1,5 +1,5 @@
 use crate::codec::packet_sample_count;
-use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
+use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 
 /// RFC 6716 maximum single-frame Opus payload size in bytes.
 pub const MAX_RECV_OPUS_BYTES: usize = 1_276;
@@ -96,12 +96,22 @@ impl AdaptiveJitterBuffer {
         }
     }
 
+    pub fn is_primed(&self) -> bool {
+        self.primed
+    }
+
     pub fn is_idle(&self) -> bool {
         !self.primed && self.queued_count == 0
     }
 
+    // Reserve the mixer's read-ahead before deciding that a packet missed its deadline.
+    fn playout_depth(&self) -> usize {
+        self.target_frames
+            .max(1 + PLAYBACK_TARGET_RING_SAMPLES.div_ceil(self.last_frame_samples))
+    }
+
     pub fn target_buffer_ms(&self) -> u64 {
-        (self.target_frames as u64 * self.last_frame_samples as u64 * 1000)
+        (self.playout_depth() as u64 * self.last_frame_samples as u64 * 1000)
             / u64::from(TARGET_SAMPLE_RATE)
     }
 
@@ -170,7 +180,7 @@ impl AdaptiveJitterBuffer {
         slot.data[..packet.len()].copy_from_slice(packet);
         self.last_frame_samples = samples;
 
-        if !self.primed && self.queued_count >= self.target_frames {
+        if !self.primed && self.queued_count >= self.playout_depth() {
             self.primed = true;
             self.expand_credits = 0;
         }
@@ -349,7 +359,8 @@ impl AdaptiveJitterBuffer {
                 self.target_frames -= 1;
             }
         } else {
-            self.primed = self.queued_count >= self.target_frames;
+            self.primed = self.queued_count >= self.playout_depth()
+                || self.slots.iter().any(|slot| slot.occupied && slot.is_end);
         }
     }
 
@@ -400,7 +411,6 @@ mod tests {
             PushOutcome::Invalid
         );
 
-        jb.target_frames = 2;
         assert_eq!(jb.push(2, &pkt, 0), PushOutcome::Accepted);
         assert_eq!(jb.pop_deadline(&mut out), PopAction::Idle);
 
@@ -431,13 +441,14 @@ mod tests {
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
         assert_eq!(jb.push(10, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(jb.pop_deadline(&mut out), PopAction::Idle);
+        assert_eq!(jb.push(12, &pkt, 40_000), PushOutcome::Accepted);
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Decode { len: pkt.len() }
         );
 
-        // Seq 11 is lost, seq 12 arrives.
-        assert_eq!(jb.push(12, &pkt, 40_000), PushOutcome::Accepted);
+        // Seq 11 is lost, seq 12 is available for FEC.
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Fec {
@@ -494,8 +505,8 @@ mod tests {
         let pkt = make_valid_opus_packet();
         let mut out = [0u8; MAX_RECV_OPUS_BYTES];
 
-        // Start cleanly with depth 1.
         assert_eq!(jb.push(0, &pkt, 0), PushOutcome::Accepted);
+        assert_eq!(jb.push(1, &pkt, 20_000), PushOutcome::Accepted);
         assert_eq!(
             jb.pop_deadline(&mut out),
             PopAction::Decode { len: pkt.len() }
@@ -503,7 +514,7 @@ mod tests {
 
         // Inject heavy jitter so target_frames rises mid-talkspurt.
         let mut t_us = 20_000i64;
-        for seq in 1u16..15 {
+        for seq in 2u16..15 {
             let delta = if seq % 2 == 0 { 55_000 } else { 3_000 };
             t_us += delta;
             let _ = jb.push(seq, &pkt, t_us);

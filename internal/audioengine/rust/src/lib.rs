@@ -405,7 +405,7 @@ mod latency_tests {
         }
 
         let mut enc = VoiceEncoder::new().unwrap_or_else(|e| panic!("{e}"));
-        let mut dec = VoiceDecoder::new().unwrap_or_else(|e| panic!("{e}"));
+        let mut dec = VoiceDecoder::new(opus2::Channels::Mono).unwrap_or_else(|e| panic!("{e}"));
         let mut enc_times = Vec::with_capacity(ITERS);
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
@@ -448,7 +448,7 @@ mod latency_tests {
         let mut mixer_lvl = SpeakerMixer::new();
         let bench_stats = AtomicStats::new();
         let mut mix_lvl_times = Vec::with_capacity(ITERS);
-        let mut out = [0.0f32; FRAME_SAMPLES];
+        let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
         for i in 0..(WARMUP + ITERS) {
             let mut f1 = make_speech_frame(i, 0.2);
             let mut f2 = make_speech_frame(i, 0.15);

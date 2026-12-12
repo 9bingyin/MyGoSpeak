@@ -1,5 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 
+use opus2::{Channels, packet};
+
 use crate::codec::VoiceDecoder;
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
@@ -11,7 +13,7 @@ const MAX_PCM_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12;
 const IDLE_PRUNE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 2;
 
 struct SpeakerTrack {
-    pcm_queue: VecDeque<f32>,
+    pcm_queue: VecDeque<[f32; 2]>,
     jitter: AdaptiveJitterBuffer,
     decoder: Option<VoiceDecoder>,
     packet_scratch: [u8; MAX_RECV_OPUS_BYTES],
@@ -19,27 +21,14 @@ struct SpeakerTrack {
 }
 
 impl SpeakerTrack {
-    fn new(decoder: Option<VoiceDecoder>) -> Self {
+    fn new() -> Self {
         Self {
             pcm_queue: VecDeque::with_capacity(FRAME_SAMPLES * 4),
             jitter: AdaptiveJitterBuffer::new(),
-            decoder,
+            decoder: None,
             packet_scratch: [0; MAX_RECV_OPUS_BYTES],
             idle_samples: 0,
         }
-    }
-
-    fn enqueue_pcm(
-        &mut self,
-        samples: &mut [f32],
-        leveler: &mut SpeakerLeveler,
-        auto_leveling: bool,
-    ) {
-        self.idle_samples = 0;
-        if auto_leveling {
-            leveler.process_in_place(samples, FrameKind::Normal);
-        }
-        Self::push_to_ring(&mut self.pcm_queue, samples);
     }
 
     fn refill_from_jitter(
@@ -50,8 +39,7 @@ impl SpeakerTrack {
         stats: &AtomicStats,
     ) {
         while self.pcm_queue.len() < needed {
-            let action = self.jitter.pop_deadline(&mut self.packet_scratch);
-            match action {
+            let (len, expected, kind) = match self.jitter.pop_deadline(&mut self.packet_scratch) {
                 PopAction::Idle => break,
                 PopAction::EndOfSpeech => {
                     if let Some(dec) = self.decoder.as_mut() {
@@ -59,69 +47,51 @@ impl SpeakerTrack {
                     }
                     break;
                 }
-                PopAction::Decode { len } => {
-                    let Some(dec) = self.decoder.as_mut() else {
-                        break;
-                    };
-                    if let Ok(decoded) = dec.decode_packet(&self.packet_scratch[..len]) {
-                        if auto_leveling {
-                            leveler.process_in_place(decoded, FrameKind::Normal);
-                        }
-                        Self::push_to_ring(&mut self.pcm_queue, decoded);
-                    }
-                }
+                PopAction::Decode { len } => (len, 0, FrameKind::Normal),
                 PopAction::Fec {
                     len,
                     expected_samples,
-                } => {
-                    let Some(dec) = self.decoder.as_mut() else {
-                        break;
-                    };
-                    if let Ok(decoded) =
-                        dec.decode_fec(&self.packet_scratch[..len], expected_samples)
-                    {
-                        stats.inc_frame_fec();
-                        if auto_leveling {
-                            leveler.process_in_place(decoded, FrameKind::Fec);
-                        }
-                        Self::push_to_ring(&mut self.pcm_queue, decoded);
-                    }
+                } => (len, expected_samples, FrameKind::Fec),
+                PopAction::Plc { expected_samples } => (0, expected_samples, FrameKind::Plc),
+            };
+            let packet = &self.packet_scratch[..len];
+            if len > 0 {
+                let Ok(channels) = packet::get_nb_channels(packet) else {
+                    break;
+                };
+                if self.decoder.as_ref().is_none_or(|d| d.channels != channels) {
+                    self.decoder = VoiceDecoder::new(channels).ok();
                 }
-                PopAction::Plc { expected_samples } => {
-                    let Some(dec) = self.decoder.as_mut() else {
-                        break;
-                    };
-                    if let Ok(decoded) = dec.decode_plc(expected_samples) {
-                        stats.inc_frame_plc();
-                        if auto_leveling {
-                            leveler.process_in_place(decoded, FrameKind::Plc);
-                        }
-                        Self::push_to_ring(&mut self.pcm_queue, decoded);
-                    }
+            }
+            let Some(dec) = self.decoder.as_mut() else {
+                break;
+            };
+            let channels = dec.channels;
+            let result = match kind {
+                FrameKind::Normal => dec.decode_packet(packet),
+                FrameKind::Fec => dec.decode_fec(packet, expected),
+                FrameKind::Plc => dec.decode_plc(expected),
+            };
+            let Ok(samples) = result else { break };
+            match kind {
+                FrameKind::Fec => stats.inc_frame_fec(),
+                FrameKind::Plc => stats.inc_frame_plc(),
+                FrameKind::Normal => (),
+            }
+            if channels == Channels::Stereo {
+                self.pcm_queue
+                    .extend(samples.as_chunks::<2>().0.iter().copied());
+            } else {
+                if auto_leveling {
+                    leveler.process_in_place(samples, kind);
                 }
+                self.pcm_queue.extend(samples.iter().map(|&v| [v; 2]));
             }
         }
     }
-
-    fn push_to_ring(queue: &mut VecDeque<f32>, samples: &[f32]) {
-        let to_copy = if samples.len() > MAX_PCM_QUEUE_SAMPLES {
-            &samples[samples.len() - MAX_PCM_QUEUE_SAMPLES..]
-        } else {
-            samples
-        };
-        let overflow = queue
-            .len()
-            .saturating_add(to_copy.len())
-            .saturating_sub(MAX_PCM_QUEUE_SAMPLES);
-        if overflow > 0 {
-            let to_drop = overflow.min(queue.len());
-            queue.drain(..to_drop);
-        }
-        queue.extend(to_copy.iter().copied());
-    }
 }
 
-/// Mixes independent per-speaker 48kHz mono streams on the dedicated playback DSP thread.
+/// Mixes independent per-speaker 48kHz streams on the dedicated playback DSP thread.
 ///
 /// `levelers` are stored separately from transient `tracks` so a speaker's learned loudness
 /// and gain persist across speech pauses rather than resetting every 2 seconds.
@@ -143,7 +113,7 @@ impl SpeakerMixer {
     pub fn is_idle(&self) -> bool {
         self.tracks
             .values()
-            .all(|t| t.pcm_queue.is_empty() && t.jitter.is_idle())
+            .all(|t| t.pcm_queue.is_empty() && !t.jitter.is_primed())
     }
 
     pub fn push_opus(
@@ -166,20 +136,13 @@ impl SpeakerMixer {
             .entry(speaker_key)
             .or_insert_with(SpeakerLeveler::new);
 
-        if let Some(track) = self.tracks.get_mut(&speaker_key) {
-            if track.decoder.is_none() {
-                track.decoder = Some(VoiceDecoder::new()?);
-            }
-            track.idle_samples = 0;
-            let outcome = track.jitter.push(seq, packet, arrival_us);
-            Self::record_outcome(outcome, stats);
-            return Ok(outcome);
-        }
-
-        let mut track = SpeakerTrack::new(Some(VoiceDecoder::new()?));
+        let track = self
+            .tracks
+            .entry(speaker_key)
+            .or_insert_with(SpeakerTrack::new);
+        track.idle_samples = 0;
         let outcome = track.jitter.push(seq, packet, arrival_us);
         Self::record_outcome(outcome, stats);
-        self.tracks.insert(speaker_key, track);
         Ok(outcome)
     }
 
@@ -196,13 +159,19 @@ impl SpeakerMixer {
             .levelers
             .entry(speaker_key)
             .or_insert_with(SpeakerLeveler::new);
-        if let Some(track) = self.tracks.get_mut(&speaker_key) {
-            track.enqueue_pcm(samples, leveler, auto_leveling);
-            return Ok(());
+        if auto_leveling {
+            leveler.process_in_place(samples, FrameKind::Normal);
         }
-        let mut track = SpeakerTrack::new(None);
-        track.enqueue_pcm(samples, leveler, auto_leveling);
-        self.tracks.insert(speaker_key, track);
+        let track = self
+            .tracks
+            .entry(speaker_key)
+            .or_insert_with(SpeakerTrack::new);
+        track.idle_samples = 0;
+        let samples = &samples[samples.len().saturating_sub(MAX_PCM_QUEUE_SAMPLES)..];
+        let overflow =
+            (track.pcm_queue.len() + samples.len()).saturating_sub(MAX_PCM_QUEUE_SAMPLES);
+        track.pcm_queue.drain(..overflow);
+        track.pcm_queue.extend(samples.iter().map(|&v| [v; 2]));
         Ok(())
     }
 
@@ -228,13 +197,13 @@ impl SpeakerMixer {
     /// Mixes all active speakers into `out` and returns whether any speaker produced samples.
     pub fn mix_into(
         &mut self,
-        out: &mut [f32],
+        out: &mut [[f32; 2]],
         muted: bool,
         auto_leveling: bool,
         output_volume: f32,
         stats: &AtomicStats,
     ) -> bool {
-        out.fill(0.0);
+        out.fill([0.0; 2]);
         if self.tracks.is_empty() {
             stats.set_jitter_buffer_ms(0);
             return false;
@@ -263,7 +232,8 @@ impl SpeakerMixer {
                 track.pcm_queue.drain(..available);
             } else {
                 for (dst, sample) in out.iter_mut().zip(track.pcm_queue.drain(..available)) {
-                    *dst += sample;
+                    dst[0] += sample[0];
+                    dst[1] += sample[1];
                 }
             }
 
@@ -279,11 +249,11 @@ impl SpeakerMixer {
 
         if !muted && produced_any {
             if (output_volume - 1.0).abs() > 1e-4 {
-                for sample in out.iter_mut() {
+                for sample in out.as_flattened_mut() {
                     *sample *= output_volume;
                 }
             }
-            self.bus_limiter.process_in_place(out);
+            self.bus_limiter.process_stereo(out);
         }
         produced_any
     }
@@ -317,9 +287,9 @@ mod tests {
             .push_pcm(2, &mut s2, false)
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let mut out = [0.0f32; 4];
+        let mut out = [[0.0f32; 2]; 4];
         assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
-        for sample in out {
+        for &sample in out.as_flattened() {
             assert!((sample - 0.60).abs() < 1e-5, "got {sample}");
         }
     }
@@ -333,19 +303,19 @@ mod tests {
             .push_pcm(1, &mut s, false)
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let mut out = [1.0f32; 8];
+        let mut out = [[1.0f32; 2]; 8];
         assert!(mixer.mix_into(&mut out, true, false, 1.0, &stats));
-        assert!(out.iter().all(|&v| v == 0.0));
+        assert!(out.as_flattened().iter().all(|&v| v == 0.0));
 
         assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
-        assert!(out.iter().all(|&v| v == 0.0));
+        assert!(out.as_flattened().iter().all(|&v| v == 0.0));
     }
 
     #[test]
     fn leveler_state_persists_across_long_idle_pauses() {
         let mut mixer = SpeakerMixer::new();
         let stats = AtomicStats::new();
-        let mut out = [0.0f32; FRAME_SAMPLES];
+        let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
 
         // Feed quiet speech-like signal for ~1s so leveler learns positive boost.
         for idx in 0..50 {
@@ -426,8 +396,8 @@ mod tests {
         mixer
             .push_opus(7, 1, 0, &p1[..n1], &stats)
             .unwrap_or_else(|e| panic!("{e}"));
-        let mut out = [0.0f32; FRAME_SAMPLES];
-        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
+        let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
+        assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
 
         // Skip seq 2, push seq 3 -> mixer recovers seq 2 with in-band FEC.
         mixer
@@ -435,10 +405,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
 
+        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
         let snap = stats.snapshot();
         assert_eq!(snap.packets_received, 2);
         assert_eq!(snap.frames_fec, 1);
-        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out.as_flattened().iter().all(|s| s.is_finite()));
     }
 
     #[test]
@@ -450,9 +421,12 @@ mod tests {
             .push_pcm(1, &mut pcm, false)
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let mut out = [0.0f32; 128];
+        let mut out = [[0.0f32; 2]; 128];
         assert!(mixer.mix_into(&mut out, false, false, 2.0, &stats));
-        let max_abs = out.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+        let max_abs = out
+            .as_flattened()
+            .iter()
+            .fold(0.0f32, |acc, &v| acc.max(v.abs()));
         // 0.75 * 2.0 = 1.50 must be softly limited by BusLimiter (< 1.0) instead of hard-clipping at 1.0.
         assert!(
             max_abs > 0.75 && max_abs < 0.99,

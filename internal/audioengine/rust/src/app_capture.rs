@@ -80,20 +80,22 @@ pub struct AppAudioCapture {
 }
 
 impl AppAudioCapture {
-    /// Opens an application audio stream for `app_id` and streams 48kHz mono f32 PCM into `prod`.
-    pub fn start(app_id: &str, mut prod: HeapProd<f32>) -> Result<Self, AudioError> {
+    /// Opens an application audio stream for `app_id` and streams 48kHz stereo PCM into `prod`.
+    pub fn start(app_id: &str, mut prod: HeapProd<[f32; 2]>) -> Result<Self, AudioError> {
         let target = find_target(app_id)?;
-        let mono_48k = Format::new(
+        let stereo_48k = Format::new(
             SampleType::F32,
             ByteOrder::Little,
             TARGET_SAMPLE_RATE,
-            1,
-            Layout::Known(Arc::from([Channel::Mono])),
+            2,
+            Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
         )
         .map_err(|e| AudioError::InvalidBuffer(format!("format: {e:?}")))?;
 
-        let req = request(vec![target])
-            .with_output_converter(Some(OutputConverterConfig::new(mono_48k, DitherMode::None)));
+        let req = request(vec![target]).with_output_converter(Some(OutputConverterConfig::new(
+            stereo_48k,
+            DitherMode::None,
+        )));
         let mut manager =
             CaptureManager::open(req).map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
 
@@ -105,7 +107,6 @@ impl AppAudioCapture {
             .name("audioengine-appcap".to_string())
             .spawn(move || {
                 let _alive_guard = AliveGuard(worker_alive);
-                let mut sample_buf = Vec::<f32>::with_capacity(FRAME_SAMPLES * 2);
                 while !worker_cancel.is_cancelled() {
                     match manager.read_with_cancel(
                         FRAME_SAMPLES,
@@ -113,14 +114,15 @@ impl AppAudioCapture {
                         worker_cancel.clone(),
                     ) {
                         Ok(result) => {
-                            sample_buf.clear();
                             for chunk in &result.chunks {
-                                for raw in chunk.bytes().as_chunks::<4>().0 {
-                                    sample_buf.push(f32::from_le_bytes(*raw));
-                                }
-                            }
-                            if !sample_buf.is_empty() {
-                                let _ = prod.push_slice(&sample_buf);
+                                let samples = chunk.bytes().as_chunks::<4>().0;
+                                prod.push_iter(
+                                    samples
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|pair| pair.map(f32::from_le_bytes)),
+                                );
                             }
                             if matches!(
                                 result.reason,
