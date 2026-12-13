@@ -719,25 +719,9 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			channelID = cli.ChannelID()
 		}
 
-		peerID := ts.ClientID(0)
-		peerName := ""
-		if ev.TargetMode == ts.TextMessageTargetClient {
-			if ev.InvokerID == cli.ClientID() {
-				peerID = ev.TargetID
-				if peer, ok := cli.View().Client(peerID); ok {
-					peerName = peer.Nickname
-				}
-			} else {
-				peerID = ev.InvokerID
-				peerName = ev.InvokerName
-			}
-		}
-
 		s.appendMessageLocked(ChatMessage{
 			Target:     ev.TargetMode,
 			ChannelID:  channelID,
-			PeerID:     peerID,
-			PeerName:   peerName,
 			SenderID:   ev.InvokerID,
 			SenderUID:  ev.InvokerUID,
 			SenderName: ev.InvokerName,

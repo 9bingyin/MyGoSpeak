@@ -541,11 +541,13 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 	})
 }
 
+// Speaking updates reuse the same immutable message and log histories.
+func sameHistory[T any](a, b []T) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
 func (w *Window) renderMessageList() {
-	// Speaking updates reuse the same immutable history.
-	history := ui.NewMemoFunc(func() []teamspeak.ChatMessage { return w.snapshot.Get().Messages }, func(a, b []teamspeak.ChatMessage) bool {
-		return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
-	})
+	history := ui.NewMemoFunc(func() []teamspeak.ChatMessage { return w.snapshot.Get().Messages }, sameHistory[teamspeak.ChatMessage])
 	channel := ui.NewMemo(func() ts.ChannelID { return w.snapshot.Get().SelfChannelID })
 	msgItems := func() []chatListItem {
 		messages, current := history.Get(), channel.Get()

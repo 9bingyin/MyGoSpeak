@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"unsafe"
 
-	"github.com/ebitengine/purego"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"golang.org/x/sys/windows"
 )
@@ -15,36 +15,49 @@ import (
 var enumMu sync.Mutex
 var windowsFound []Source
 var user32 = windows.NewLazySystemDLL("user32.dll")
-var getTitle func(uintptr, []uint16, int32) int32
-var getPID func(uintptr, *uint32) uint32
-var isVisible = user32.NewProc("IsWindowVisible")
+var getTitle = user32.NewProc("GetWindowTextW")
 var isMinimized = user32.NewProc("IsIconic")
-var initWindowAPI = sync.OnceFunc(func() {
-	purego.RegisterFunc(&getTitle, user32.NewProc("GetWindowTextW").Addr())
-	purego.RegisterFunc(&getPID, user32.NewProc("GetWindowThreadProcessId").Addr())
-})
-var enumerateWindow = purego.NewCallback(func(hwnd, _ uintptr) uintptr {
-	visible, _, _ := isVisible.Call(hwnd)
-	if visible == 0 {
+var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
+	if !windows.IsWindowVisible(hwnd) {
+		return 1
+	}
+	var cloaked uint32
+	windows.DwmGetWindowAttribute(hwnd, windows.DWMWA_CLOAKED, unsafe.Pointer(&cloaked), uint32(unsafe.Sizeof(cloaked)))
+	if cloaked != 0 {
 		return 1
 	}
 	var pid uint32
-	getPID(hwnd, &pid)
+	windows.GetWindowThreadProcessId(hwnd, &pid)
 	if pid == 0 || pid == uint32(os.Getpid()) {
 		return 1
 	}
-	title := make([]uint16, 512)
-	if getTitle(hwnd, title, int32(len(title))) == 0 {
+	var title [512]uint16
+	n, _, _ := getTitle.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&title[0])), uintptr(len(title)))
+	if n == 0 {
 		return 1
 	}
-	minimized, _, _ := isMinimized.Call(hwnd)
-	windowsFound = append(windowsFound, Source{Kind: stream.SourceWindow, Name: windows.UTF16ToString(title), PID: pid, Minimized: minimized != 0, input: fmt.Sprintf("d3d11screencapturesrc capture-api=wgc window-handle=%d ! d3d11download", hwnd)})
+	minimized, _, _ := isMinimized.Call(uintptr(hwnd))
+	src := desktopSource(stream.SourceWindow, windows.UTF16ToString(title[:n]), fmt.Sprintf("capture-api=wgc window-handle=%d", hwnd))
+	src.PID, src.Minimized = pid, minimized != 0
+	windowsFound = append(windowsFound, src)
 	return 1
 })
-var enumerateMonitor = purego.NewCallback(func(monitor, _, _, _ uintptr) uintptr {
-	windowsFound = append(windowsFound, Source{Kind: stream.SourceScreen, Name: fmt.Sprintf("屏幕 %d", len(windowsFound)+1), input: fmt.Sprintf("d3d11screencapturesrc monitor-handle=%d ! d3d11download", monitor)})
+var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintptr {
+	name := fmt.Sprintf("屏幕 %d", len(windowsFound)+1)
+	windowsFound = append(windowsFound, desktopSource(stream.SourceScreen, name, fmt.Sprintf("monitor-handle=%d", monitor)))
 	return 1
 })
+
+// D3D12 retains the latest WGC frame while a window is idle and handles HDR desktops.
+func desktopSource(kind stream.Source, name, target string) Source {
+	src := Source{Kind: kind, Name: name, input: "d3d12screencapturesrc " + target + " ! video/x-raw"}
+	if kind == stream.SourceWindow {
+		// The 1.26 D3D11 backend only updates both dimensions in client mode.
+		target += " window-capture-mode=client"
+	}
+	src.fallback = "d3d11screencapturesrc " + target + " ! d3d11download"
+	return src
+}
 
 func Sources(kind stream.Source) ([]Source, error) {
 	if err := load(); err != nil {
@@ -57,8 +70,9 @@ func Sources(kind stream.Source) ([]Source, error) {
 	defer enumMu.Unlock()
 	windowsFound = nil
 	if kind == stream.SourceWindow {
-		initWindowAPI()
-		user32.NewProc("EnumWindows").Call(enumerateWindow, 0)
+		if err := windows.EnumWindows(enumerateWindow, nil); err != nil {
+			return nil, err
+		}
 	} else {
 		user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0)
 	}

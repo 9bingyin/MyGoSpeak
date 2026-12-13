@@ -18,6 +18,9 @@ import (
 // initialized by a voice-only session.
 var gst struct {
 	hasCaps      func(uintptr) int32
+	currentCaps  func(uintptr) uintptr
+	capsText     func(uintptr) *byte
+	capsUnref    func(uintptr)
 	newEOS       func() uintptr
 	sendEvent    func(uintptr, uintptr) int32
 	forceKeyUnit func(uint64, int32, uint32) uintptr
@@ -68,8 +71,9 @@ var load = sync.OnceValue(func() error {
 	}{
 		{"glib-2.0", map[string]any{"g_error_free": &gst.freeError, "g_free": &gst.free}},
 		{"gstreamer-1.0", map[string]any{
-			"gst_pad_has_current_caps": &gst.hasCaps,
-			"gst_event_new_eos":        &gst.newEOS, "gst_element_send_event": &gst.sendEvent,
+			"gst_pad_has_current_caps": &gst.hasCaps, "gst_pad_get_current_caps": &gst.currentCaps,
+			"gst_caps_to_string": &gst.capsText, "gst_caps_unref": &gst.capsUnref,
+			"gst_event_new_eos": &gst.newEOS, "gst_element_send_event": &gst.sendEvent,
 			"gst_pad_push_event":         &gst.pushEvent,
 			"gst_element_get_static_pad": &gst.staticPad, "gst_pad_add_probe": &gst.addProbe,
 			"gst_pad_probe_info_get_query": &gst.probeQuery, "gst_query_get_structure": &gst.queryStruct, "gst_structure_has_name": &gst.hasName,
@@ -139,7 +143,11 @@ func available(name string) bool {
 	return true
 }
 
-type pipeline struct{ root, bus, frames, gate, packets, input, raw uintptr }
+type pipeline struct {
+	root, bus, frames, gate, packets, input, raw uintptr
+	capture                                      context.Context
+	stopCapture                                  func()
+}
 
 // PipeWire publishes caps before it reports a live stream. VA encoders query
 // latency during caps negotiation and otherwise buffer four extra frames.
@@ -220,7 +228,26 @@ func startPipeline(spec string) (*pipeline, error) {
 	return p, nil
 }
 
+func (p *pipeline) logCapture(log DebugLog) {
+	if log == nil {
+		return
+	}
+	split := gst.lookup(p.root, "split")
+	defer gst.unref(split)
+	pad := gst.staticPad(split, "sink")
+	defer gst.unref(pad)
+	if caps := gst.currentCaps(pad); caps != 0 {
+		defer gst.capsUnref(caps)
+		text := gst.capsText(caps)
+		defer gst.free(text)
+		log.printf("capture negotiated %s", nativeText(text))
+	}
+}
+
 func (p *pipeline) close() {
+	if p.stopCapture != nil {
+		p.stopCapture()
+	}
 	if svt := gst.lookup(p.root, "svt"); svt != 0 {
 		// SVT needs EOS to drain, but sending it after failed initialization can crash.
 		pad := gst.staticPad(svt, "src")
@@ -240,6 +267,9 @@ func (p *pipeline) close() {
 }
 
 func (p *pipeline) failure() error {
+	if p.capture != nil && p.capture.Err() != nil {
+		return context.Cause(p.capture)
+	}
 	const messageError = 1 << 1
 	msg := gst.pop(p.bus, 0, messageError)
 	if msg == 0 {
@@ -273,10 +303,13 @@ func (p *pipeline) send(data []byte) error {
 	return nil
 }
 
-func readSample(sample uintptr, dst []byte) bool {
+func readSample(sample uintptr, dst []byte) int {
 	buf := gst.sampleBuffer(sample)
-	n := uintptr(len(dst))
-	return gst.size(buf) == n && gst.extract(buf, 0, dst, n) == n
+	n := gst.size(buf)
+	if n == 0 || n > uintptr(len(dst)) || gst.extract(buf, 0, dst, n) != n {
+		return 0
+	}
+	return int(n)
 }
 
 func (p *pipeline) frame(timeout time.Duration, spare *atomic.Pointer[image.RGBA]) (*image.RGBA, error) {
@@ -306,7 +339,7 @@ func (p *pipeline) frame(timeout time.Duration, spare *atomic.Pointer[image.RGBA
 	if img == nil || img.Rect != bounds {
 		img = image.NewRGBA(bounds)
 	}
-	if !readSample(sample, img.Pix) {
+	if readSample(sample, img.Pix) != len(img.Pix) {
 		return nil, errors.New("无效的视频帧")
 	}
 	return img, nil
@@ -338,10 +371,9 @@ func (p *pipeline) readPackets(ctx context.Context, write func([]byte) error) er
 			}
 			continue
 		}
-		n := gst.size(gst.sampleBuffer(sample))
-		ok := n > 0 && n <= uintptr(len(packet)) && readSample(sample, packet[:n])
+		n := readSample(sample, packet)
 		gst.sampleUnref(sample)
-		if !ok {
+		if n == 0 {
 			return errors.New("无效的 RTP 数据")
 		}
 		if err := write(packet[:n]); err != nil {

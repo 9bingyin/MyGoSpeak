@@ -71,7 +71,7 @@ var settingsNavItems = []settingsNavItem{
 		icon:     iconPalette,
 		keywords: "外观 主题 深色 浅色 系统 theme dark light appearance",
 	},
-	{id: settingsTabDebug, group: "应用", label: "Debug", icon: iconActivity, keywords: "调试 诊断 连接 网络 日志 音频 降噪 回声 平衡 debug logs"},
+	{id: settingsTabDebug, group: "应用", label: "调试", icon: iconActivity, keywords: "诊断 连接 网络 日志 音频 降噪 回声 平衡 debug logs"},
 	{
 		id:       settingsTabAbout,
 		group:    "应用",
@@ -268,8 +268,8 @@ func (w *Window) renderSettingsVoiceTab() {
 			s.Columns(s.Repeat(2, s.Fr(1))),
 			s.Gap(18),
 		).Children(func() {
-			w.renderAudioDevice("麦克风", w.quickInputID, w.quickInputDevices, w.activeInputDeviceName, w.settings.inputDB)
-			w.renderAudioDevice("扬声器", w.quickOutputID, w.quickOutputDevices, w.activeOutputDeviceName, w.settings.outputDB)
+			w.renderAudioDevice("麦克风", w.inputDevice, w.settings.inputDB)
+			w.renderAudioDevice("扬声器", w.outputDevice, w.settings.outputDB)
 		})
 		ui.Dynamic(w.renderMicMonitor)
 	})
@@ -409,11 +409,81 @@ func renderAboutTab() {
 	})
 }
 
-func (w *Window) renderAudioDevice(label string, selectedID *ui.Signal[string], devices *ui.Signal[[]audioengine.Device], activeName func() string, volume *ui.Signal[float64]) {
+type deviceOption struct {
+	id    string
+	label string
+}
+
+type deviceSelector struct {
+	devices               *ui.Signal[[]audioengine.Device]
+	selectedID            *ui.Signal[string]
+	popoverOpen, menuOpen *ui.Signal[bool]
+}
+
+func newDeviceSelector() deviceSelector {
+	return deviceSelector{
+		devices:     ui.NewSignalFunc([]audioengine.Device(nil), nil),
+		selectedID:  ui.NewSignal(""),
+		popoverOpen: ui.NewSignal(false),
+		menuOpen:    ui.NewSignal(false),
+	}
+}
+
+func (d deviceSelector) activeName() string {
+	id := d.selectedID.Get()
+	items := deviceMenuItems(d.devices.Get(), id)
+	for _, item := range items {
+		if item.id == id {
+			return item.label
+		}
+	}
+	return items[0].label
+}
+
+func defaultDeviceMenuLabel(devices []audioengine.Device) string {
+	for _, d := range devices {
+		if d.IsDefault && strings.TrimSpace(d.Name) != "" {
+			return "默认 - " + d.Name
+		}
+	}
+	return "系统默认"
+}
+
+func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOption {
+	defaultLabel := defaultDeviceMenuLabel(devices)
+	items := make([]deviceOption, 1, len(devices)+2)
+	items[0].label = defaultLabel
+	usedLabels := map[string]bool{defaultLabel: true}
+	foundSelected := selectedID == ""
+	for _, dev := range devices {
+		base := strings.TrimSpace(dev.Name)
+		if base == "" {
+			base = dev.ID
+		}
+		label := base
+		for suffix := 2; usedLabels[label]; suffix++ {
+			label = fmt.Sprintf("%s #%d", base, suffix)
+		}
+		usedLabels[label] = true
+		items = append(items, deviceOption{id: dev.ID, label: label})
+		if dev.ID == selectedID {
+			foundSelected = true
+		}
+	}
+	if !foundSelected {
+		items = append(items, deviceOption{
+			id:    selectedID,
+			label: selectedID + " (当前不可用)",
+		})
+	}
+	return items
+}
+
+func (w *Window) renderAudioDevice(label string, device deviceSelector, volume *ui.Signal[float64]) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
-			w.renderDeviceSelect(label, selectedID, devices, activeName)
+			w.renderDeviceSelect(label, device)
 		})
 		w.renderVolumeSlider(label+"音量", volume)
 	})
@@ -457,13 +527,8 @@ func (w *Window) renderVolumeSlider(label string, volume *ui.Signal[float64]) {
 	})
 }
 
-func (w *Window) renderDeviceSelect(
-	label string,
-	selectedID *ui.Signal[string],
-	devices *ui.Signal[[]audioengine.Device],
-	activeName func() string,
-) {
-	sel := ui.SelectBase(selectedID)
+func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
+	sel := ui.SelectBase(device.selectedID)
 	sel.Trigger.
 		Label(label).
 		OnChange(w.applyAudioSettings).
@@ -480,7 +545,7 @@ func (w *Window) renderDeviceSelect(
 			s.Gap(8),
 		).
 		Children(func() {
-			ui.Text(activeName).
+			ui.Text(device.activeName).
 				TooltipTruncated().
 				Style(
 					s.FontSize(13),
@@ -504,7 +569,7 @@ func (w *Window) renderDeviceSelect(
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(248)).Children(func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
 				ui.Dynamic(func() {
-					items := deviceMenuItems(devices.Get(), selectedID.Get())
+					items := deviceMenuItems(device.devices.Get(), device.selectedID.Get())
 					for _, opt := range items {
 						id := opt.id
 						name := opt.label

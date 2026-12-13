@@ -10,10 +10,50 @@ import (
 
 	"teamspeak-client/internal/audioengine"
 
+	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 )
+
+func TestWindowPublishesFirstFrameWhileIdle(t *testing.T) {
+	bgra := []byte{246, 249, 240, 255}
+	cfg := Config{
+		Settings: Settings{Codec: H264, Height: -1, SoftwareOnly: true}.Normalize(),
+		Source: Source{
+			Kind: stream.SourceWindow, input: "appsrc name=input is-live=true do-timestamp=true format=time",
+			feed: func(ctx context.Context, p *pipeline, fps int) error {
+				gst.set(p.input, "caps", fmt.Sprintf("video/x-raw,format=BGRA,width=321,height=181,framerate=%d/1,colorimetry=sRGB", fps))
+				if err := p.send(bytes.Repeat(bgra, 321*181)); err != nil {
+					return err
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		},
+	}
+	opts, err := Probe(cfg.Settings)
+	if err != nil || len(opts[0].Encoders) == 0 {
+		t.Skip("H.264 encoder unavailable")
+	}
+	p, err := cfg.Source.start(t.Context(), cfg.FPS, cfg.spec(opts[0].Encoders[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	img, err := p.frame(2*time.Second, nil)
+	if err != nil || img == nil {
+		t.Fatalf("no preview: %v", err)
+	}
+	if got := img.RGBAAt(100, 80); got.R != bgra[2] || got.G != bgra[1] || got.B != bgra[0] {
+		t.Fatalf("window preview changed the sRGB background: %v", got)
+	}
+	packet := gst.preroll(p.packets, uint64(2*time.Second))
+	if packet == 0 {
+		t.Fatalf("no RTP for a single window frame: %v", p.failure())
+	}
+	gst.sampleUnref(packet)
+}
 
 func TestPreviewPauseKeepsRTP(t *testing.T) {
 	if err := load(); err != nil {

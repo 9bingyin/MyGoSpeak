@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/png"
 	"math"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -24,7 +25,6 @@ import (
 
 type sentRecord struct {
 	target ts.TextMessageTarget
-	peerID ts.ClientID
 	body   string
 }
 
@@ -184,7 +184,7 @@ func (f *fakeService) MoveToChannel(_ context.Context, _ uint64, channelID ts.Ch
 	return nil
 }
 
-func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error {
+func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMessageTarget, _ ts.ClientID, message string) error {
 	f.mu.Lock()
 	if f.sendErr != nil {
 		err := f.sendErr
@@ -195,13 +195,12 @@ func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMes
 		}
 		return err
 	}
-	f.sentMessages = append(f.sentMessages, sentRecord{target: target, peerID: peerID, body: message})
+	f.sentMessages = append(f.sentMessages, sentRecord{target: target, body: message})
 	snap := f.snapshot
 	snap.Messages = append(snap.Messages, teamspeak.ChatMessage{
 		ID:         uint64(len(snap.Messages) + 1),
 		Target:     target,
 		ChannelID:  snap.SelfChannelID,
-		PeerID:     peerID,
 		SenderName: snap.Nickname,
 		Body:       message,
 		SentAt:     time.Now(),
@@ -306,6 +305,18 @@ func newTestHarness(t *testing.T, svc Service, bookmarks *storage.ProfileStore) 
 	return win, tester, flush
 }
 
+func waitForUI(t *testing.T, flush func(), description string, ready func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		flush()
+		if ready() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
 func TestWindowPreferencesSurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("save", func(t *testing.T) {
@@ -402,7 +413,6 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("expected existing channel message to render")
 	}
 
-	// Send a message into the current channel.
 	win.composerText.Set("你好 TeamSpeak")
 	flush()
 	if err := tester.Click("发送"); err != nil {
@@ -462,7 +472,6 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 	}
 	svc.mu.Unlock()
 
-	// Right-hand inspector has been completely removed.
 	if _, ok := tester.Find("显示检查器"); ok {
 		t.Fatalf("must not render removed right-hand inspector toggle")
 	}
@@ -707,18 +716,11 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if _, ok := tester.Find("停止监听"); !ok || audioSvc.diagnostics {
 		t.Fatal("mic monitor should run independently of diagnostics")
 	}
-	if err := tester.Click("Debug"); err != nil {
+	if err := tester.Click("调试"); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if _, ok := tester.Find("120"); ok {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	for _, want := range []string{"40 ms", "120", "RNNoise", "AEC3", "-21 LUFS"} {
+	waitForUI(t, flush, "debug metrics", func() bool { return tester.HasText("120") })
+	for _, want := range []string{"40 ms", "120", "2 帧", "RNNoise", "AEC3", "-21 LUFS"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Errorf("missing Debug value %q", want)
 		}
@@ -749,15 +751,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		}
 	}
 
-	// Wait for store.Save to finish after ApplySettings succeeded.
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		saved, err := audioStore.Load()
-		if err == nil && saved.NoiseSuppression == storage.NoiseOff {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	win.audioApplyWG.Wait()
 	saved, err := audioStore.Load()
 	if err != nil {
 		t.Fatalf("load persisted audio settings: %v", err)
@@ -766,7 +760,6 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatalf("expected persisted NoiseSuppression=off, got %+v", saved)
 	}
 
-	// Switch tabs inside the Discord-style two-column settings modal.
 	if _, ok := tester.Find("快捷键"); ok {
 		t.Fatalf("must not render removed shortcuts settings tab")
 	}
@@ -815,58 +808,31 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 	if err := tester.Click("音频设置"); err != nil {
 		t.Fatalf("open audio settings: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForUI(t, flush, "three input devices", func() bool { return len(win.inputDevice.devices.Peek()) == 3 })
+
+	for _, option := range []struct{ label, id string }{
+		{"Mic #2 #2", "id-3"},
+		{"Mic #2", "id-2"},
+	} {
+		if err := tester.Click("麦克风"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tester.Click(option.label); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case got := <-audioSvc.appliedCh:
+			if got.InputDeviceID != option.id {
+				t.Fatalf("%q selected %q, want %q", option.label, got.InputDeviceID, option.id)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out applying %q", option.label)
+		}
 		flush()
-		if len(win.quickInputDevices.Peek()) == 3 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Open the native SelectBase dropdown for Microphone:
-	// "Mic", "Mic", "Mic #2" must all have distinct display labels and bind their exact IDs.
-	if err := tester.Click("麦克风"); err != nil {
-		t.Fatalf("open mic SelectBase popup: %v", err)
-	}
-	if err := tester.Click("Mic #2 #2"); err != nil {
-		t.Fatalf("choose 3rd device option (Mic #2 #2 -> id-3): %v", err)
-	}
-	select {
-	case got := <-audioSvc.appliedCh:
-		if got.InputDeviceID != "id-3" {
-			t.Fatalf("expected InputDeviceID=id-3 for 3rd device, got %q", got.InputDeviceID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for ApplySettings(id-3)")
-	}
-	flush()
-
-	// Picking the 2nd duplicate "Mic" (displayed as "Mic #2") must bind id-2.
-	if err := tester.Click("麦克风"); err != nil {
-		t.Fatalf("reopen mic SelectBase popup: %v", err)
-	}
-	if err := tester.Click("Mic #2"); err != nil {
-		t.Fatalf("choose 2nd device option (Mic #2 -> id-2): %v", err)
-	}
-	select {
-	case got := <-audioSvc.appliedCh:
-		if got.InputDeviceID != "id-2" {
-			t.Fatalf("expected InputDeviceID=id-2 for 2nd device, got %q", got.InputDeviceID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for ApplySettings(id-2)")
-	}
-
-	// Saved offline device ID must remain represented in deviceMenuItems instead of resetting.
 	items := deviceMenuItems(audioSvc.inputs, "missing-mic")
-	foundOffline := false
-	for _, it := range items {
-		if it.id == "missing-mic" {
-			foundOffline = true
-		}
-	}
-	if !foundOffline {
+	if !slices.ContainsFunc(items, func(item deviceOption) bool { return item.id == "missing-mic" }) {
 		t.Fatalf("expected offline device ID missing-mic preserved in deviceMenuItems, got %+v", items)
 	}
 }
@@ -896,21 +862,10 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 	win.SetAudioControls(audioSvc, nil)
 	flush()
 
-	// 1. Open mic popover (first device refresh) and wait for its result to land in UI.
 	if err := tester.Click("选择麦克风"); err != nil {
 		t.Fatalf("open mic popover: %v", err)
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if len(win.quickInputDevices.Peek()) == 1 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if len(win.quickInputDevices.Peek()) != 1 {
-		t.Fatalf("expected first device refresh to populate 1 device")
-	}
+	waitForUI(t, flush, "initial input device", func() bool { return len(win.inputDevice.devices.Peek()) == 1 })
 
 	sliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输入音量")
 	if !ok || sliderInfo.Now != 0 || sliderInfo.Step != 1 || sliderInfo.Max != 20 {
@@ -930,31 +885,19 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 		t.Fatalf("expected blocked ApplySettings to start")
 	}
 
-	// Close and reopen mic popover -> wait until the 2nd (delayed) refresh ACTUALLY lands
-	// in quickInputDevices (length becomes 2) while svc.Settings() is still 1.0!
+	// Refresh while the volume change is still blocked.
 	if err := tester.Click("选择麦克风"); err != nil {
 		t.Fatalf("close mic popover: %v", err)
 	}
 	if err := tester.Click("选择麦克风"); err != nil {
 		t.Fatalf("reopen mic popover: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if len(win.quickInputDevices.Peek()) == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if len(win.quickInputDevices.Peek()) != 2 {
-		t.Fatalf("expected second delayed device refresh to land 2 devices in UI")
-	}
+	waitForUI(t, flush, "refreshed input devices", func() bool { return len(win.inputDevice.devices.Peek()) == 2 })
 	if got := win.settings.inputDB.Peek(); got != adjustedVol {
 		t.Fatalf("device refresh clobbered in-flight volume: want %.2f, got %.2f", adjustedVol, got)
 	}
 
-	// 2. Make the blocked ApplySettings fail once, AND queue a newer volume edit before releasing it:
-	// the stale failure must NOT overwrite the newer UI volume.
+	// A stale failure must not overwrite a newer volume edit.
 	audioSvc.mu.Lock()
 	audioSvc.applyErr = errors.New("transient device busy")
 	audioSvc.applyErrOnce = true
@@ -993,7 +936,6 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 		t.Fatalf("must not render removed server chat scope tab")
 	}
 
-	// Drive send failure strictly via UI input + Send button click.
 	if err := tester.Focus("发送消息"); err != nil {
 		t.Fatalf("focus composer: %v", err)
 	}
@@ -1003,24 +945,13 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 		t.Fatalf("click send button: %v", err)
 	}
 
-	// Must confirm SendMessage was actually invoked and returned an error.
 	select {
 	case <-svc.sendFailedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("expected SendMessage to be called and fail")
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if win.composerText.Peek() == "unsent draft" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := win.composerText.Peek(); got != "unsent draft" {
-		t.Fatalf("expected failed send to restore draft, got %q", got)
-	}
+	waitForUI(t, flush, "failed send to restore draft", func() bool { return win.composerText.Peek() == "unsent draft" })
 }
 
 func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testing.T) {
@@ -1099,7 +1030,7 @@ func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testin
 	}
 }
 
-func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
+func TestWindowBookmarkDeletionRequiresExplicitConfirmation(t *testing.T) {
 	bookmarks := storage.NewProfileStore(t.TempDir(), nil)
 	initialBM := []storage.Bookmark{
 		{ID: "bm-1", Name: "Work TS", Address: "ts.work.local:9987", Nickname: "Alice"},
@@ -1116,36 +1047,15 @@ func TestWindowSidebarToggleAndDeleteAlert(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
 	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
-	// Welcome view should surface saved bookmarks directly for one-click connection.
-	if _, ok := tester.Find("已保存的服务器"); !ok {
-		t.Fatalf("expected saved bookmarks section in welcome view")
-	}
-	if _, ok := tester.Find("Work TS"); !ok {
-		t.Fatalf("expected seeded bookmark in welcome view")
-	}
-
-	// Toggle sidebar via toolbar button.
-	if err := tester.Click("隐藏侧边栏"); err != nil {
-		t.Fatalf("hide sidebar: %v", err)
-	}
-	if win.sidebarOpen.Peek() {
-		t.Fatalf("expected sidebar closed")
-	}
-	if err := tester.Click("显示侧边栏"); err != nil {
-		t.Fatalf("reopen sidebar: %v", err)
-	}
-	if !win.sidebarOpen.Peek() {
-		t.Fatalf("expected toolbar button to reopen sidebar")
-	}
-
-	// Destructive delete alert must default to Cancel on Enter,
-	// and only delete when explicitly clicking "删除".
 	win.requestDeleteBookmark(initialBM[0])
 	flush()
 	if !win.deleteConfirm.open.Peek() {
 		t.Fatalf("expected delete confirmation alert open")
 	}
 	tester.Key(0, ui.KeyEnter)
+	if win.deleteConfirm.open.Peek() {
+		t.Fatal("Enter did not dismiss the delete confirmation")
+	}
 	if len(win.profile.Peek().Bookmarks) != 1 {
 		t.Fatalf("expected Enter on destructive alert to cancel, got %d bookmarks", len(win.profile.Peek().Bookmarks))
 	}
@@ -1256,14 +1166,7 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for async audio apps load")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if len(win.appAudio.apps.Peek()) == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForUI(t, flush, "application list", func() bool { return len(win.appAudio.apps.Peek()) == 2 })
 	if _, ok := tester.Find("网易云音乐"); !ok {
 		t.Fatalf("expected discovered app '网易云音乐' inside popover")
 	}
@@ -1279,14 +1182,7 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for StartAppAudio")
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if win.appAudio.activeID.Peek() == "app:netease" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForUI(t, flush, "application audio to start", func() bool { return win.appAudio.activeID.Peek() == "app:netease" })
 	if _, ok := tester.Find("停止共享"); !ok {
 		t.Fatalf("expected '停止共享' button while app audio is active")
 	}
@@ -1315,17 +1211,7 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for StopAppAudio")
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if win.appAudio.activeID.Peek() == "" {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if win.appAudio.activeID.Peek() != "" {
-		t.Fatalf("expected activeID cleared after stopping, got %q", win.appAudio.activeID.Peek())
-	}
+	waitForUI(t, flush, "application audio to stop", func() bool { return win.appAudio.activeID.Peek() == "" })
 }
 
 func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
@@ -1363,29 +1249,19 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 		t.Fatalf("timed out waiting for in-flight StartAppAudio")
 	}
 	// Stale StartAppAudio across session change must not re-light UI and must stop the stale stream.
-	stopped := false
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
+	waitForUI(t, flush, "stale application audio to stop", func() bool {
 		select {
 		case <-audioSvc.appStoppedCh:
-			stopped = true
+			return true
 		default:
+			return false
 		}
-		if stopped {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if !stopped {
-		t.Fatalf("expected stale StartAppAudio after session switch to trigger StopAppAudio")
-	}
+	})
 	flush()
 	if win.appAudio.activeID.Peek() != "" {
 		t.Fatalf("expected stale StartAppAudio not to re-light UI, got %q", win.appAudio.activeID.Peek())
 	}
 
-	// Natural exit callback from voice pipeline must clear activeID on UI thread.
 	win.appAudio.activeID.Set("app:netease")
 	win.appAudio.activeName.Set("网易云音乐")
 	audioSvc.mu.Lock()
@@ -1419,8 +1295,7 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
 	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
-	// Disconnected home must show TS6-style bookmarks + quick-connect with zero community clutter.
-	for _, want := range []string{"书签", "快速连接", "已保存的服务器", "Alpha Guild", "Beta Lounge", "Bingyin", "离线"} {
+	for _, want := range []string{"隐藏侧边栏", "书签", "快速连接", "已保存的服务器", "Alpha Guild", "Beta Lounge", "Bingyin", "离线"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q on redesigned home screen", want)
 		}
@@ -1431,21 +1306,22 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 		}
 	}
 
-	// Sidebar search filters bookmarks live via actual SearchField UI typing.
 	if err := tester.Focus("搜索书签或连接服务器"); err != nil {
 		t.Fatalf("focus sidebar search field: %v", err)
 	}
 	tester.Type("beta")
 	flush()
-	if got := win.sidebarSearch.Peek(); got != "beta" {
-		t.Fatalf("expected SearchField typing to update sidebarSearch, got %q", got)
+	// Both bookmarks stay on the home page. Only Beta should also appear in the sidebar.
+	buttons := make(map[string]int)
+	for _, node := range tester.Access().Nodes {
+		if node.Role == ui.RoleButton {
+			buttons[node.Label]++
+		}
 	}
-	filtered := win.filteredBookmarks()
-	if len(filtered) != 1 || filtered[0].ID != "bm-2" {
-		t.Fatalf("expected sidebar search 'beta' to match only bm-2, got %+v", filtered)
+	if buttons["连接 Alpha Guild"] != 1 || buttons["连接 Beta Lounge"] != 2 {
+		t.Fatalf("unexpected bookmark buttons after filtering: %v", buttons)
 	}
 
-	// Quick-connect bar connects directly with the entered address and nickname.
 	win.quickAddress.Set("voice.example.com:9987")
 	win.quickNickname.Set("Bingyin")
 	flush()
@@ -1459,7 +1335,6 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	}
 	flush()
 
-	// Connected state must show Discord-style voice strip & online status in bottom-left dock.
 	if _, ok := tester.Find("语音已连接"); !ok {
 		t.Fatalf("expected Discord-style voice connected strip in bottom-left dock")
 	}
@@ -1500,21 +1375,13 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	win.SetAudioControls(audioSvc, audioStore)
 	flush()
 
-	// 1. Open Discord-style Mic popover via the chevron button.
 	if err := tester.Click("选择麦克风"); err != nil {
 		t.Fatalf("open mic popover: %v", err)
 	}
-	if !win.micPopoverOpen.Peek() {
+	if !win.inputDevice.popoverOpen.Peek() {
 		t.Fatalf("expected mic popover open")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		flush()
-		if len(win.quickInputDevices.Peek()) == 2 {
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waitForUI(t, flush, "microphone menu devices", func() bool { return len(win.inputDevice.devices.Peek()) == 2 })
 
 	for _, want := range []string{"输入设备", "默认 - PD200X Podcast Mic", "输入音量", "语音设置"} {
 		if _, ok := tester.Find(want); !ok {
@@ -1525,11 +1392,10 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("must not render input profile inside mic popover")
 	}
 
-	// Open right-side input device radio submenu and pick Studio USB Mic.
 	if err := tester.Click("输入设备"); err != nil {
 		t.Fatalf("open input device submenu: %v", err)
 	}
-	if !win.micDeviceMenuOpen.Peek() {
+	if !win.inputDevice.menuOpen.Peek() {
 		t.Fatalf("expected input device submenu open")
 	}
 	if err := tester.Click("Studio USB Mic"); err != nil {
@@ -1544,11 +1410,10 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("timed out waiting for input device ApplySettings")
 	}
 	flush()
-	if win.micDeviceMenuOpen.Peek() {
+	if win.inputDevice.menuOpen.Peek() {
 		t.Fatalf("expected input device submenu to close after selection")
 	}
 
-	// Adjust input volume via actual Slider UI interaction and confirm live apply.
 	inSliderInfo, ok := tester.AccessByRole(ui.RoleSlider, "输入音量")
 	if !ok {
 		t.Fatalf("expected input volume slider in mic popover")
@@ -1565,11 +1430,10 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	}
 	flush()
 
-	// Click "语音设置" -> must close popover and jump straight to Settings Modal (Voice tab).
 	if err := tester.Click("语音设置"); err != nil {
 		t.Fatalf("click voice settings jump: %v", err)
 	}
-	if win.micPopoverOpen.Peek() {
+	if win.inputDevice.popoverOpen.Peek() {
 		t.Fatalf("expected mic popover to close when jumping to voice settings")
 	}
 	if !win.settings.open.Peek() || win.settings.activeTab.Peek() != settingsTabVoice {
@@ -1579,11 +1443,10 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("close settings modal: %v", err)
 	}
 
-	// 2. Open Speaker popover, switch output device, and adjust output volume.
 	if err := tester.Click("选择扬声器"); err != nil {
 		t.Fatalf("open speaker popover: %v", err)
 	}
-	if !win.spkPopoverOpen.Peek() {
+	if !win.outputDevice.popoverOpen.Peek() {
 		t.Fatalf("expected speaker popover open")
 	}
 	for _, want := range []string{"输出设备", "默认 - Fosi Audio SK02", "输出音量", "语音设置"} {
@@ -1630,7 +1493,6 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 	})
 	win, tester, flush := newTestHarness(t, svc, nil)
 
-	// Verify AFK control sits directly to the LEFT of the Mic control in the bottom-left dock.
 	afkRect, okAFK := tester.Find("设为离开")
 	micRect, okMic := tester.Find("闭麦")
 	if !okAFK || !okMic {
@@ -1640,7 +1502,6 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		t.Fatalf("expected AFK toggle to the left of Mic on the same row: afk=%+v mic=%+v", afkRect, micRect)
 	}
 
-	// 1. Open AFK popover -> main menu view.
 	if err := tester.Click("离开状态菜单"); err != nil {
 		t.Fatalf("open afk popover: %v", err)
 	}
@@ -1653,7 +1514,6 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		}
 	}
 
-	// 2. Navigate to away message editor view and type + submit a custom away message via UI.
 	if err := tester.Click("设置离开消息"); err != nil {
 		t.Fatalf("open away message editor: %v", err)
 	}
@@ -1690,7 +1550,6 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		t.Fatalf("expected user dock status to display away message")
 	}
 
-	// 3. Reopen popover while away -> should show active away status and "取消离开状态".
 	if err := tester.Click("离开状态菜单"); err != nil {
 		t.Fatalf("reopen afk popover: %v", err)
 	}
@@ -1713,7 +1572,6 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 		t.Fatalf("expected user dock status back to 在线 after clearing away")
 	}
 
-	// 4. Direct one-click toggle on the AFK icon button.
 	if err := tester.Click("设为离开"); err != nil {
 		t.Fatalf("direct click AFK toggle: %v", err)
 	}
@@ -1797,14 +1655,8 @@ func TestChatImageDraft(t *testing.T) {
 	tt.Focus("发送消息")
 	tt.Command("paste")
 	wait := func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for w.imageBusy.Peek() && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-			flush()
-		}
-		if w.imageBusy.Peek() {
-			t.Fatal("image operation timed out")
-		}
+		t.Helper()
+		waitForUI(t, flush, "image operation", func() bool { return !w.imageBusy.Peek() })
 	}
 	wait()
 	if w.draftImage.Peek() == nil {

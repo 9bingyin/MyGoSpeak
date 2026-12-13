@@ -38,20 +38,10 @@ type Transport interface {
 	SendVoice(data []byte, codec ts.Codec, opts tsclient.VoiceOptions) error
 }
 
-type clientTransport struct {
-	cli *tsclient.Client
-}
-
-func (c clientTransport) ClientID() ts.ClientID {
-	return c.cli.ClientID()
-}
+type clientTransport struct{ *tsclient.Client }
 
 func (c clientTransport) OpenVoiceReceiver(opts tsclient.VoiceReceiverOptions) (VoiceStream, error) {
-	return c.cli.NewVoiceReceiver(opts)
-}
-
-func (c clientTransport) SendVoice(data []byte, codec ts.Codec, opts tsclient.VoiceOptions) error {
-	return c.cli.SendVoice(data, codec, opts)
+	return c.NewVoiceReceiver(opts)
 }
 
 type activeRun struct {
@@ -436,7 +426,7 @@ func (p *Pipeline) AttachClient(cli *tsclient.Client) {
 		p.Detach()
 		return
 	}
-	p.attachWithOwner(cli, clientTransport{cli: cli})
+	p.attachWithOwner(cli, clientTransport{cli})
 }
 
 // DetachClient implements teamspeak.VoiceController. It detaches only if cli is still active (or cli == nil).

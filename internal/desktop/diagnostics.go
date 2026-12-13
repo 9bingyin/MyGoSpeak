@@ -209,14 +209,15 @@ func metricTile(label string, value func() string) {
 }
 
 func (w *Window) renderConnectionLogs() {
+	history := ui.NewMemoFunc(func() []string { return w.snapshot.Get().ConnectLogs }, sameHistory[string])
 	type entry struct {
 		index int
 		line  string
 	}
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Padding(0, 24, 24, 24)).Children(func() {
-		ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) > 0 }, func() {
+		ui.Show(func() bool { return len(history.Get()) > 0 }, func() {
 			ui.List(func() []entry {
-				logs := w.snapshot.Get().ConnectLogs
+				logs := history.Get()
 				out := make([]entry, len(logs))
 				for i, line := range logs {
 					out[i] = entry{i, line}

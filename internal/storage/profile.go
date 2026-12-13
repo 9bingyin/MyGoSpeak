@@ -173,10 +173,7 @@ func (s *ProfileStore) write(p Profile, create bool) error {
 		data = s.aead.Seal(nil, nil, data, nil)
 	}
 	data = append([]byte(header+"\n"), data...)
-	if create {
-		return writeFileExclusive(s.path, data)
-	}
-	return writeFileAtomic(s.path, data)
+	return writeFile(s.path, data, create)
 }
 
 // Pending edits belong to one account and can only be reopened with its sync key.

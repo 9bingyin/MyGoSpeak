@@ -99,33 +99,19 @@ impl VoiceDecoder {
         Ok(&mut self.scratch[..n * self.channels as usize])
     }
 
-    /// Recovers a missing frame using in-band FEC carried inside the subsequent packet.
-    /// Falls back internally in libopus to PLC if `next_packet` carries no LBRR data.
-    pub fn decode_fec(
+    /// Ask libopus for FEC when the next packet is available, otherwise use PLC.
+    pub fn recover(
         &mut self,
-        next_packet: &[u8],
+        next_packet: Option<&[u8]>,
         expected_samples: usize,
     ) -> Result<&mut [f32], AudioError> {
         if !(MIN_DECODED_SAMPLES..=MAX_DECODED_SAMPLES).contains(&expected_samples) {
             return Err(AudioError::InvalidPacket);
         }
         let n = self.inner.decode_float(
-            next_packet,
+            next_packet.unwrap_or_default(),
             &mut self.scratch[..expected_samples * self.channels as usize],
-            true,
-        )?;
-        Ok(&mut self.scratch[..n * self.channels as usize])
-    }
-
-    /// Synthesizes one concealed frame of `expected_samples` via libopus PLC.
-    pub fn decode_plc(&mut self, expected_samples: usize) -> Result<&mut [f32], AudioError> {
-        if !(MIN_DECODED_SAMPLES..=MAX_DECODED_SAMPLES).contains(&expected_samples) {
-            return Err(AudioError::InvalidPacket);
-        }
-        let n = self.inner.decode_float(
-            &[],
-            &mut self.scratch[..expected_samples * self.channels as usize],
-            false,
+            next_packet.is_some(),
         )?;
         Ok(&mut self.scratch[..n * self.channels as usize])
     }
@@ -164,11 +150,11 @@ mod tests {
         assert_eq!(decoded.len(), FRAME_SAMPLES);
         assert!(decoded.iter().all(|s| s.is_finite()));
 
-        let fec = dec.decode_fec(&pkt2[..n2], FRAME_SAMPLES)?;
+        let fec = dec.recover(Some(&pkt2[..n2]), FRAME_SAMPLES)?;
         assert_eq!(fec.len(), FRAME_SAMPLES);
         assert!(fec.iter().all(|s| s.is_finite()));
 
-        let plc = dec.decode_plc(FRAME_SAMPLES)?;
+        let plc = dec.recover(None, FRAME_SAMPLES)?;
         assert_eq!(plc.len(), FRAME_SAMPLES);
         assert!(plc.iter().all(|s| s.is_finite()));
         Ok(())

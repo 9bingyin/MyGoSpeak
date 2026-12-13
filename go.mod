@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.12
+	github.com/go-macos/screencapture v0.2.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/honeybbq/teamspeak-go v1.0.0-beta.28
 	github.com/jezek/xgb v1.3.1
@@ -20,6 +21,7 @@ require (
 
 require (
 	github.com/cloudflare/circl v1.6.2 // indirect
+	github.com/go-macos/objc v0.10.2 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/oasisprotocol/curve25519-voi v0.0.0-20261124131029-91a58be5f96f // indirect

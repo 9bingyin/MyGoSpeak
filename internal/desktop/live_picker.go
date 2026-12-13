@@ -150,7 +150,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 				previews[i] = preview
 				choose := func() {
 					p.clear()
-					if !src.Portal {
+					if src.Pick == nil {
 						p.selected.Set(src)
 						return
 					}
@@ -176,7 +176,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 						})
 					}()
 				}
-				ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Portal && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
+				ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Pick != nil && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
 					ui.Show(func() bool { return preview.Get() != nil }, func() { ui.Image(preview.Peek()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill)) }, func() {
 						if src.Minimized {
 							ui.Text("已最小化")
@@ -198,7 +198,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 				if ctx.Err() != nil {
 					return
 				}
-				if src.Minimized || src.Portal {
+				if src.Minimized || src.Pick != nil {
 					continue
 				}
 				once, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -235,17 +235,27 @@ func streamStepper(value *ui.Signal[int], minValue, maxValue, step int, unit str
 	ui.Button("+").Label("增加" + unit).Disabled(func() bool { return value.Get() >= maxValue }).OnClick(func() { value.Set(min(maxValue, value.Peek()+step)) })
 }
 
+func streamLabels(values []int) []string {
+	labels := make([]string, len(values))
+	for i, value := range values {
+		if value == -1 {
+			labels[i] = "源"
+		} else {
+			labels[i] = fmt.Sprint(value)
+		}
+	}
+	return labels
+}
+
 func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	src := *p.selected.Peek()
 	settings := p.settings
-	heights := []int{360, 480, 720, 1080, 1440, -1}
-	rates := []int{5, 30, 60}
-	bitrates := []int{64, 96, 128, 192, 256, 320}
-	height := ui.NewSignal(max(0, slices.Index(heights, settings.Height)))
-	fps := ui.NewSignal(slices.Index(rates, settings.FPS))
+	heightLabels := streamLabels(live.Heights)
+	height := ui.NewSignal(max(0, slices.Index(live.Heights, settings.Height)))
+	fps := ui.NewSignal(slices.Index(live.FrameRates, settings.FPS))
 	codec := ui.NewSignal(slices.Index(live.Codecs, settings.Codec))
 	kbps := ui.NewSignal(settings.Kbps)
-	audio := ui.NewSignal(max(0, slices.Index(bitrates, settings.AudioKbps)))
+	audio := ui.NewSignal(max(0, slices.Index(live.AudioBitrates, settings.AudioKbps)))
 	limit := ui.NewSignal(settings.Limit)
 	advanced := ui.NewSignal(false)
 	privacy := ui.NewSignal(0)
@@ -254,12 +264,12 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Grow(1)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 14, 8, 0)).Children(func() {
 			liveRow("预设", func() {
-				ui.Segmented(preset, "360", "480", "720", "1080", "1440", "源", "演示").OnChange(func() {
+				ui.Segmented(preset, append(heightLabels, "演示")...).OnChange(func() {
 					i := preset.Peek()
-					height.Set(min(i, 5))
+					height.Set(min(i, len(live.Heights)-1))
 					fps.Set(1)
 					kbps.Set([]int{800, 1500, 6000, 8500, 12000, 16000, 2500}[i])
-					if i == 6 {
+					if i == len(live.Heights) {
 						fps.Set(0)
 					}
 				})
@@ -272,10 +282,10 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				ui.Text(func() string { return ternaryString(advanced.Get(), "收起高级设置", "高级设置") }).Style(s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
 			})
 			ui.Show(advanced, func() {
-				liveRow("分辨率", func() { ui.Segmented(height, "360", "480", "720", "1080", "1440", "源") })
-				liveRow("帧率", func() { ui.Segmented(fps, "5", "30", "60") })
+				liveRow("分辨率", func() { ui.Segmented(height, heightLabels...) })
+				liveRow("帧率", func() { ui.Segmented(fps, streamLabels(live.FrameRates)...) })
 				liveRow("视频码率", func() { streamStepper(kbps, 100, 100000, 100, "Kbps") })
-				liveRow("音频码率 (Kbps)", func() { ui.Segmented(audio, "64", "96", "128", "192", "256", "320") })
+				liveRow("音频码率 (Kbps)", func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
 				liveRow("观众上限", func() { streamStepper(limit, 0, 65535, 1, "人") })
 				liveRow("连接模式", func() { ui.Text("P2P") })
 			})
@@ -292,10 +302,10 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				return
 			}
 			settings.Codec = live.Codecs[codec.Peek()]
-			settings.Height = heights[height.Peek()]
-			settings.FPS = rates[fps.Peek()]
+			settings.Height = live.Heights[height.Peek()]
+			settings.FPS = live.FrameRates[fps.Peek()]
 			settings.Kbps = kbps.Peek()
-			settings.AudioKbps = bitrates[audio.Peek()]
+			settings.AudioKbps = live.AudioBitrates[audio.Peek()]
 			settings.Limit = limit.Peek()
 			config := live.Config{Settings: settings, Source: src, Private: privacy.Peek() == 1, Audio: mix}
 			p.starting.Set(true)

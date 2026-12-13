@@ -3,6 +3,7 @@ package teamspeak
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -63,22 +64,17 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 
 	var (
 		mu            sync.Mutex
-		sawConnecting bool
-		sawDebugLog   bool
 		sawBadDisconn bool
 		logArrivedCh  = make(chan struct{}, 1)
 	)
 	unsub := sess.OnChange(func(snap ServerSnapshot) {
 		mu.Lock()
 		defer mu.Unlock()
-		if snap.Status == ts.StatusConnecting {
-			sawConnecting = true
-		}
 		if snap.Status == ts.StatusDisconnected && len(snap.ConnectLogs) > 0 && snap.LastError == "" {
 			sawBadDisconn = true
 		}
-		if len(snap.ConnectLogs) > 0 && !sawDebugLog {
-			sawDebugLog = true
+		logs := snap.ConnectLogs
+		if snap.Status == ts.StatusConnecting && len(logs) > 0 && strings.Contains(logs[len(logs)-1], "level=DEBUG") {
 			select {
 			case logArrivedCh <- struct{}{}:
 			default:
@@ -114,9 +110,6 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if !sawConnecting {
-		t.Fatalf("expected StatusConnecting snapshot during Connect")
-	}
 	if sawBadDisconn {
 		t.Fatalf("saw unexpected StatusDisconnected while connect logs were streaming")
 	}

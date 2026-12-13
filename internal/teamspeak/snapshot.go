@@ -1,12 +1,12 @@
 package teamspeak
 
 import (
-	"github.com/honeybbq/teamspeak-go/stream"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/identity"
+	"github.com/honeybbq/teamspeak-go/stream"
 )
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.
@@ -25,8 +25,6 @@ type ChatMessage struct {
 	ID         uint64
 	Target     ts.TextMessageTarget
 	ChannelID  ts.ChannelID
-	PeerID     ts.ClientID
-	PeerName   string
 	SenderID   ts.ClientID
 	SenderUID  ts.UID
 	SenderName string

@@ -276,10 +276,10 @@ pub fn run_controller(
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             Command::InputDevices(reply) => {
-                let _ = reply.send(list_input_devices(&host));
+                let _ = reply.send(Direction::Input.list(&host));
             }
             Command::OutputDevices(reply) => {
-                let _ = reply.send(list_output_devices(&host));
+                let _ = reply.send(Direction::Output.list(&host));
             }
             Command::AudioApps(reply) => {
                 let _ = reply.send(list_audio_apps());
@@ -401,52 +401,45 @@ fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Option<Device>
     })
 }
 
-fn list_input_devices(host: &Host) -> Result<Vec<Device>, AudioError> {
-    let default_id = host
-        .default_input_device()
-        .and_then(|d| d.id().ok().map(|id| id.to_string()));
-    let iter = host.input_devices()?;
-    Ok(iter
-        .filter_map(|d| device_to_dto(&d, default_id.as_deref()))
-        .collect())
+enum Direction {
+    Input,
+    Output,
 }
 
-fn list_output_devices(host: &Host) -> Result<Vec<Device>, AudioError> {
-    let default_id = host
-        .default_output_device()
-        .and_then(|d| d.id().ok().map(|id| id.to_string()));
-    let iter = host.output_devices()?;
-    Ok(iter
-        .filter_map(|d| device_to_dto(&d, default_id.as_deref()))
-        .collect())
-}
-
-fn find_input_device(host: &Host, device_id: &str) -> Result<cpal::Device, AudioError> {
-    if device_id.is_empty() {
-        return host
-            .default_input_device()
-            .ok_or(AudioError::NoDefaultDevice);
-    }
-    for dev in host.input_devices()? {
-        if dev.id().ok().is_some_and(|id| id.to_string() == device_id) {
-            return Ok(dev);
+impl Direction {
+    fn default_device(&self, host: &Host) -> Option<cpal::Device> {
+        match self {
+            Self::Input => host.default_input_device(),
+            Self::Output => host.default_output_device(),
         }
     }
-    Err(AudioError::DeviceNotFound(device_id.to_string()))
-}
 
-fn find_output_device(host: &Host, device_id: &str) -> Result<cpal::Device, AudioError> {
-    if device_id.is_empty() {
-        return host
-            .default_output_device()
-            .ok_or(AudioError::NoDefaultDevice);
-    }
-    for dev in host.output_devices()? {
-        if dev.id().ok().is_some_and(|id| id.to_string() == device_id) {
-            return Ok(dev);
+    fn devices(&self, host: &Host) -> Result<impl Iterator<Item = cpal::Device>, cpal::Error> {
+        match self {
+            Self::Input => host.input_devices(),
+            Self::Output => host.output_devices(),
         }
     }
-    Err(AudioError::DeviceNotFound(device_id.to_string()))
+
+    fn list(&self, host: &Host) -> Result<Vec<Device>, AudioError> {
+        let default_id = self
+            .default_device(host)
+            .and_then(|d| d.id().ok())
+            .map(|id| id.to_string());
+        Ok(self
+            .devices(host)?
+            .filter_map(|d| device_to_dto(&d, default_id.as_deref()))
+            .collect())
+    }
+
+    fn find(&self, host: &Host, device_id: &str) -> Result<cpal::Device, AudioError> {
+        if device_id.is_empty() {
+            return self.default_device(host).ok_or(AudioError::NoDefaultDevice);
+        }
+        self.devices(host)?
+            .find(|dev| dev.id().is_ok_and(|id| id.to_string() == device_id))
+            .ok_or_else(|| AudioError::DeviceNotFound(device_id.to_string()))
+    }
 }
 
 fn format_rank(fmt: SampleFormat) -> Option<u8> {
@@ -523,7 +516,7 @@ fn open_playback_stream(
     consumer: HeapCons<[f32; 2]>,
     render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError> {
-    let device = find_output_device(host, device_id)?;
+    let device = Direction::Output.find(host, device_id)?;
     let supported = choose_preferred_config(
         device.supported_output_configs(),
         || device.default_output_config(),
@@ -648,7 +641,7 @@ fn open_capture_stream(
     shared: Arc<SharedState>,
     producer: HeapProd<f32>,
 ) -> Result<Stream, AudioError> {
-    let device = find_input_device(host, device_id)?;
+    let device = Direction::Input.find(host, device_id)?;
     let supported = choose_preferred_config(
         device.supported_input_configs(),
         || device.default_input_config(),

@@ -15,7 +15,7 @@ dfn3_rs = "0.1.2"
 nnnoiseless = { version = "0.5", default-features = false }
 opus2 = { version = "0.4", default-features = false, features = ["backend-libopus"] }
 ringbuf = "0.4"
-rubato = "0.16"
+rubato = { version = "0.16", default-features = false }
 sonora = "0.3"
 thiserror = "2"
 

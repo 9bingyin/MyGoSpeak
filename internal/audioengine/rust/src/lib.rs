@@ -447,17 +447,16 @@ mod latency_tests {
         let mut aec = WebRtcProcessor::new(true, false);
         let mut aec_times = Vec::with_capacity(ITERS);
         let far_zero = [0.0f32; AEC_FRAME_SAMPLES];
+        let mut process_aec = |frame: &mut [f32; FRAME_SAMPLES]| {
+            for chunk in frame.as_chunks_mut::<AEC_FRAME_SAMPLES>().0 {
+                aec.analyze_render(&far_zero);
+                aec.process_capture_in_place(chunk);
+            }
+        };
         for i in 0..(WARMUP + ITERS) {
             let mut frame = make_speech_frame(i, 0.25);
             let t0 = Instant::now();
-            for chunk_idx in 0..2 {
-                let start = chunk_idx * AEC_FRAME_SAMPLES;
-                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
-                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
-                aec.analyze_render(&far_zero);
-                aec.process_capture_in_place(&mut cap);
-                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
-            }
+            process_aec(&mut frame);
             if i >= WARMUP {
                 aec_times.push(t0.elapsed().as_secs_f64() * 1e6);
             }
@@ -491,14 +490,7 @@ mod latency_tests {
         for i in 0..(WARMUP + ITERS) {
             let mut frame = make_speech_frame(i, 0.25);
             let t0 = Instant::now();
-            for chunk_idx in 0..2 {
-                let start = chunk_idx * AEC_FRAME_SAMPLES;
-                let mut cap = [0.0f32; AEC_FRAME_SAMPLES];
-                cap.copy_from_slice(&frame[start..start + AEC_FRAME_SAMPLES]);
-                aec.analyze_render(&far_zero);
-                aec.process_capture_in_place(&mut cap);
-                frame[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap);
-            }
+            process_aec(&mut frame);
             ns.process_in_place(&mut frame);
             let t1 = Instant::now();
             let n = enc.encode_frame(&frame, &mut pkt)?;

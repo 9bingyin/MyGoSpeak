@@ -3,7 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -32,7 +31,6 @@ const (
 	TopBarHeight                  = 52
 )
 
-// Theme-adaptive semantic colors (TS6 slate-navy + Discord floating dock in dark mode, clean equivalents in light).
 var (
 	colorSidebarBg         = s.LightDark(s.Hex("#f2f4f8"), s.Hex("#141923"))
 	colorContentBg         = s.LightDark(s.Hex("#ffffff"), s.Hex("#111622"))
@@ -132,11 +130,6 @@ type deleteBookmarkState struct {
 	bookmarkName *ui.Signal[string]
 }
 
-type deviceOption struct {
-	id    string
-	label string
-}
-
 type appAudioPopoverState struct {
 	open       *ui.Signal[bool]
 	loading    *ui.Signal[bool]
@@ -190,16 +183,9 @@ type Window struct {
 	quickAddress      *ui.Signal[string]
 	quickNickname     *ui.Signal[string]
 
-	micPopoverOpen     *ui.Signal[bool]
-	micDeviceMenuOpen  *ui.Signal[bool]
-	spkPopoverOpen     *ui.Signal[bool]
-	spkDeviceMenuOpen  *ui.Signal[bool]
-	quickInputDevices  *ui.Signal[[]audioengine.Device]
-	quickOutputDevices *ui.Signal[[]audioengine.Device]
-	quickInputID       *ui.Signal[string]
-	quickOutputID      *ui.Signal[string]
-	themeMode          *ui.Signal[int]
-	flushPreferences   func()
+	inputDevice, outputDevice deviceSelector
+	themeMode                 *ui.Signal[int]
+	flushPreferences          func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
 	selectedTreeKey *ui.Signal[treeNodeKey]
@@ -247,49 +233,43 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 
 	defaults := storage.DefaultAudioSettings()
 	w := &Window{
-		service:            service,
-		store:              store,
-		profile:            ui.NewSignalFunc(storage.Profile{}, nil),
-		account:            newAccountState(),
-		serverIcons:        make(map[string]ui.ImageSource),
-		artwork:            make(map[teamspeak.Artwork]*artworkLoad),
-		downloadSlots:      make(chan struct{}, 3),
-		rawDispatch:        dispatch,
-		ctx:                ctx,
-		cancel:             cancel,
-		snapshot:           ui.NewSignalFunc(teamspeak.ServerSnapshot{}, nil),
-		serverView:         ui.NewSignalFunc(tsclient.ServerView{}, nil),
-		sidebarOpen:        ui.NewSignal(true),
-		sidebarWidth:       ui.NewSignal(defaultSidebarWidth),
-		sidebarSearch:      ui.NewSignal(""),
-		bookmarksExpanded:  ui.NewSignal(true),
-		quickAddress:       ui.NewSignal(""),
-		quickNickname:      ui.NewSignal("TeamSpeakUser"),
-		micPopoverOpen:     ui.NewSignal(false),
-		micDeviceMenuOpen:  ui.NewSignal(false),
-		spkPopoverOpen:     ui.NewSignal(false),
-		spkDeviceMenuOpen:  ui.NewSignal(false),
-		quickInputDevices:  ui.NewSignalFunc([]audioengine.Device(nil), nil),
-		quickOutputDevices: ui.NewSignalFunc([]audioengine.Device(nil), nil),
-		quickInputID:       ui.NewSignal(""),
-		quickOutputID:      ui.NewSignal(""),
-		themeMode:          ui.NewSignal(0),
-		treeExpanded:       ui.NewSet[treeNodeKey](),
-		selectedTreeKey:    ui.NewSignal(treeNodeKey{}),
-		seenChannels:       make(map[ts.ChannelID]bool),
-		composerText:       ui.NewSignal(""),
-		draftImage:         ui.NewSignal[*draftImage](nil),
-		zoomImage:          ui.NewSignal[*chatImage](nil),
-		imageBusy:          ui.NewSignal(false),
-		memberVolumes:      ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
-		memberPrompt:       ui.NewSignal[*memberPrompt](nil),
-		micMuted:           ui.NewSignal(false),
-		speakerMuted:       ui.NewSignal(false),
-		away:               ui.NewSignal(false),
-		awayMessage:        ui.NewSignal(""),
-		afkPopoverOpen:     ui.NewSignal(false),
-		afkEditingMsg:      ui.NewSignal(false),
-		afkDraftMsg:        ui.NewSignal(""),
+		service:           service,
+		store:             store,
+		profile:           ui.NewSignalFunc(storage.Profile{}, nil),
+		account:           newAccountState(),
+		serverIcons:       make(map[string]ui.ImageSource),
+		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
+		downloadSlots:     make(chan struct{}, 3),
+		rawDispatch:       dispatch,
+		ctx:               ctx,
+		cancel:            cancel,
+		snapshot:          ui.NewSignalFunc(teamspeak.ServerSnapshot{}, nil),
+		serverView:        ui.NewSignalFunc(tsclient.ServerView{}, nil),
+		sidebarOpen:       ui.NewSignal(true),
+		sidebarWidth:      ui.NewSignal(defaultSidebarWidth),
+		sidebarSearch:     ui.NewSignal(""),
+		bookmarksExpanded: ui.NewSignal(true),
+		quickAddress:      ui.NewSignal(""),
+		quickNickname:     ui.NewSignal("TeamSpeakUser"),
+		inputDevice:       newDeviceSelector(),
+		outputDevice:      newDeviceSelector(),
+		themeMode:         ui.NewSignal(0),
+		treeExpanded:      ui.NewSet[treeNodeKey](),
+		selectedTreeKey:   ui.NewSignal(treeNodeKey{}),
+		seenChannels:      make(map[ts.ChannelID]bool),
+		composerText:      ui.NewSignal(""),
+		draftImage:        ui.NewSignal[*draftImage](nil),
+		zoomImage:         ui.NewSignal[*chatImage](nil),
+		imageBusy:         ui.NewSignal(false),
+		memberVolumes:     ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
+		memberPrompt:      ui.NewSignal[*memberPrompt](nil),
+		micMuted:          ui.NewSignal(false),
+		speakerMuted:      ui.NewSignal(false),
+		away:              ui.NewSignal(false),
+		awayMessage:       ui.NewSignal(""),
+		afkPopoverOpen:    ui.NewSignal(false),
+		afkEditingMsg:     ui.NewSignal(false),
+		afkDraftMsg:       ui.NewSignal(""),
 		connectForm: connectFormState{
 			identityID:     ui.NewSignal(""),
 			open:           ui.NewSignal(false),
@@ -903,36 +883,10 @@ func (w *Window) deleteBookmark(id string) {
 }
 
 func (w *Window) closeQuickAudioPopovers() {
-	w.micPopoverOpen.Set(false)
-	w.micDeviceMenuOpen.Set(false)
-	w.spkPopoverOpen.Set(false)
-	w.spkDeviceMenuOpen.Set(false)
-}
-
-func (w *Window) toggleMicPopover() {
-	if w.micPopoverOpen.Peek() {
-		w.micPopoverOpen.Set(false)
-		w.micDeviceMenuOpen.Set(false)
-		return
-	}
-	w.spkPopoverOpen.Set(false)
-	w.spkDeviceMenuOpen.Set(false)
-	w.micDeviceMenuOpen.Set(false)
-	w.micPopoverOpen.Set(true)
-	w.refreshQuickAudioDevices()
-}
-
-func (w *Window) toggleSpkPopover() {
-	if w.spkPopoverOpen.Peek() {
-		w.spkPopoverOpen.Set(false)
-		w.spkDeviceMenuOpen.Set(false)
-		return
-	}
-	w.micPopoverOpen.Set(false)
-	w.micDeviceMenuOpen.Set(false)
-	w.spkDeviceMenuOpen.Set(false)
-	w.spkPopoverOpen.Set(true)
-	w.refreshQuickAudioDevices()
+	w.inputDevice.popoverOpen.Set(false)
+	w.inputDevice.menuOpen.Set(false)
+	w.outputDevice.popoverOpen.Set(false)
+	w.outputDevice.menuOpen.Set(false)
 }
 
 func (w *Window) openSettings() {
@@ -1026,8 +980,8 @@ func (w *Window) applyThemeMode(mode int) {
 }
 
 func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
-	w.quickInputID.Set(cur.InputDeviceID)
-	w.quickOutputID.Set(cur.OutputDeviceID)
+	w.inputDevice.selectedID.Set(cur.InputDeviceID)
+	w.outputDevice.selectedID.Set(cur.OutputDeviceID)
 	w.settings.inputDB.Set(gainDB(cur.InputVolume))
 	w.settings.outputDB.Set(gainDB(cur.OutputVolume))
 	w.settings.noiseSuppression.Set(noiseLabel(cur.NoiseSuppression))
@@ -1044,8 +998,8 @@ func (w *Window) applyAudioSettings() {
 		noise = storage.NoiseOff
 	}
 	next := storage.AudioSettings{
-		InputDeviceID:    w.quickInputID.Peek(),
-		OutputDeviceID:   w.quickOutputID.Peek(),
+		InputDeviceID:    w.inputDevice.selectedID.Peek(),
+		OutputDeviceID:   w.outputDevice.selectedID.Peek(),
 		InputVolume:      linearGain(w.settings.inputDB.Peek()),
 		OutputVolume:     linearGain(w.settings.outputDB.Peek()),
 		NoiseSuppression: noise,
@@ -1057,18 +1011,6 @@ func (w *Window) applyAudioSettings() {
 	}.Normalized()
 	w.syncQuickAudioSignals(next)
 	w.enqueueAudioSettingsApply(next)
-}
-
-func (w *Window) selectQuickInputDevice(id string) {
-	w.quickInputID.Set(id)
-	w.micDeviceMenuOpen.Set(false)
-	w.applyAudioSettings()
-}
-
-func (w *Window) selectQuickOutputDevice(id string) {
-	w.quickOutputID.Set(id)
-	w.spkDeviceMenuOpen.Set(false)
-	w.applyAudioSettings()
 }
 
 func (w *Window) refreshQuickAudioDevices() {
@@ -1086,12 +1028,12 @@ func (w *Window) refreshQuickAudioDevices() {
 				return
 			}
 			if inErr == nil {
-				w.quickInputDevices.Set(inputs)
+				w.inputDevice.devices.Set(inputs)
 			} else {
 				w.notifyError("枚举输入设备失败", inErr)
 			}
 			if outErr == nil {
-				w.quickOutputDevices.Set(outputs)
+				w.outputDevice.devices.Set(outputs)
 			} else {
 				w.notifyError("枚举输出设备失败", outErr)
 			}
@@ -1156,32 +1098,6 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 			}
 		}
 	})
-}
-
-func defaultDeviceMenuLabel(devices []audioengine.Device) string {
-	for _, d := range devices {
-		if d.IsDefault && strings.TrimSpace(d.Name) != "" {
-			return "默认 - " + d.Name
-		}
-	}
-	return defaultDeviceOptionLabel
-}
-
-func activeDeviceDisplayName(devices []audioengine.Device, selectedID string) string {
-	for _, opt := range deviceMenuItems(devices, selectedID) {
-		if opt.id == selectedID {
-			return opt.label
-		}
-	}
-	return defaultDeviceMenuLabel(devices)
-}
-
-func (w *Window) activeInputDeviceName() string {
-	return activeDeviceDisplayName(w.quickInputDevices.Get(), w.quickInputID.Get())
-}
-
-func (w *Window) activeOutputDeviceName() string {
-	return activeDeviceDisplayName(w.quickOutputDevices.Get(), w.quickOutputID.Get())
 }
 
 func (w *Window) filteredBookmarks() []storage.Bookmark {
@@ -1389,41 +1305,6 @@ func appDisplayName(apps []audioengine.AudioApp, id, fallback string) string {
 		return fallback
 	}
 	return id
-}
-
-const defaultDeviceOptionLabel = "系统默认"
-
-func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOption {
-	defaultLabel := defaultDeviceMenuLabel(devices)
-	items := make([]deviceOption, 0, len(devices)+2)
-	items = append(items, deviceOption{
-		id:    "",
-		label: defaultLabel,
-	})
-	usedLabels := map[string]bool{defaultLabel: true}
-	foundSelected := selectedID == ""
-	for _, dev := range devices {
-		base := strings.TrimSpace(dev.Name)
-		if base == "" {
-			base = dev.ID
-		}
-		label := base
-		for suffix := 2; usedLabels[label]; suffix++ {
-			label = fmt.Sprintf("%s #%d", base, suffix)
-		}
-		usedLabels[label] = true
-		items = append(items, deviceOption{id: dev.ID, label: label})
-		if selectedID != "" && dev.ID == selectedID {
-			foundSelected = true
-		}
-	}
-	if !foundSelected {
-		items = append(items, deviceOption{
-			id:    selectedID,
-			label: selectedID + " (当前不可用)",
-		})
-	}
-	return items
 }
 
 func (w *Window) saveBookmarks(next []storage.Bookmark) bool {

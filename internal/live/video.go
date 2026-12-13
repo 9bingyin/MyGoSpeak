@@ -19,7 +19,12 @@ const (
 	AV1  = "AV1"
 )
 
-var Codecs = []string{H264, HEVC, AV1}
+var (
+	Codecs        = []string{H264, HEVC, AV1}
+	Heights       = []int{360, 480, 720, 1080, 1440, -1}
+	FrameRates    = []int{5, 30, 60}
+	AudioBitrates = []int{64, 96, 128, 192, 256, 320}
+)
 
 type CodecOptions struct{ Encoder, Decoder string }
 type Settings struct {
@@ -34,16 +39,16 @@ func (s Settings) Normalize() Settings {
 	if !slices.Contains(Codecs, s.Codec) {
 		s.Codec = H264
 	}
-	if !slices.Contains([]int{-1, 360, 480, 720, 1080, 1440}, s.Height) {
+	if !slices.Contains(Heights, s.Height) {
 		s.Height = 720
 	}
-	if !slices.Contains([]int{5, 30, 60}, s.FPS) {
+	if !slices.Contains(FrameRates, s.FPS) {
 		s.FPS = 30
 	}
 	if s.Kbps < 100 || s.Kbps > 100000 {
 		s.Kbps = 6000
 	}
-	if !slices.Contains([]int{64, 96, 128, 192, 256, 320}, s.AudioKbps) {
+	if !slices.Contains(AudioBitrates, s.AudioKbps) {
 		s.AudioKbps = 128
 	}
 	s.Limit = max(0, min(65535, s.Limit))
@@ -105,16 +110,17 @@ func prefer(names []string, name string) []string {
 	return names
 }
 
-// Input contains only capture descriptions constructed by platform code.
+// Source holds a platform capture description or a system picker.
 type Source struct {
 	Kind      stream.Source
 	Name      string
 	PID       uint32
 	input     string
+	fallback  string
 	Minimized bool
-	Portal    bool
 	Pick      func(context.Context, Source) (Source, func(), error)
 	open      func(context.Context) (string, func(), error)
+	feed      func(context.Context, *pipeline, int) error
 }
 
 type Config struct {
@@ -122,6 +128,25 @@ type Config struct {
 	Source  Source
 	Audio   AudioMix
 	Private bool
+}
+
+func (s Source) start(ctx context.Context, fps int, spec string) (*pipeline, error) {
+	p, err := startPipeline(spec)
+	if err != nil || s.feed == nil {
+		return p, err
+	}
+	capture, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	p.capture = capture
+	p.stopCapture = func() {
+		cancel(nil)
+		<-done
+	}
+	go func() {
+		defer close(done)
+		cancel(s.feed(capture, p, fps))
+	}()
+	return p, nil
 }
 
 func (s Source) Preview(ctx context.Context, one bool, show func(*image.RGBA)) error {
@@ -136,21 +161,39 @@ func (s Source) Preview(ctx context.Context, one bool, show func(*image.RGBA)) e
 	if s.Minimized || s.input == "" {
 		return errors.New("无法预览该来源")
 	}
+	err := s.preview(ctx, one, show)
+	if err != nil && ctx.Err() == nil && s.fallback != "" {
+		s.input, s.fallback = s.fallback, ""
+		return s.preview(ctx, one, show)
+	}
+	return err
+}
+
+func (s Source) preview(ctx context.Context, one bool, show func(*image.RGBA)) error {
 	width := 640
 	if one {
 		width = 304
 	}
-	p, err := startPipeline(fmt.Sprintf("%s ! videorate drop-only=true ! videoscale ! video/x-raw,width=%d,height=[1,1080],framerate=10/1,pixel-aspect-ratio=1/1", s.input, width) + frameSink)
+	spec := fmt.Sprintf("%s ! videorate drop-only=true ! videoscale ! video/x-raw,width=%d,height=[1,1080],framerate=[1/1,10/1],pixel-aspect-ratio=1/1", s.input, width)
+	p, err := s.start(ctx, 10, spec+frameSink)
 	if err != nil {
 		return err
 	}
 	defer p.close()
+	deadline := time.Now().Add(5 * time.Second)
+	if one && s.fallback != "" {
+		deadline = time.Now().Add(750 * time.Millisecond)
+	}
 	for ctx.Err() == nil {
 		img, err := p.frame(100*time.Millisecond, nil)
 		if err != nil {
 			return err
 		}
+		if img == nil && !deadline.IsZero() && time.Now().After(deadline) {
+			return errors.New("等待预览首帧超时")
+		}
 		if img != nil {
+			deadline = time.Time{}
 			show(img)
 			if one {
 				return nil
@@ -197,13 +240,16 @@ func (c Config) spec(name string) string {
 		scale = fmt.Sprintf(",height=%d", c.Height)
 	}
 	rate := fmt.Sprintf("video/x-raw,framerate=%d/1", c.FPS)
-	dropOnly := strings.HasPrefix(c.Source.input, "pipewiresrc ")
+	// Without drop-only, videorate holds a static window’s first frame until the next update.
+	dropOnly := c.Source.Kind == stream.SourceWindow || strings.HasPrefix(c.Source.input, "pipewiresrc ")
 	if dropOnly {
-		// PipeWire repeats idle frames. Accept slower sources without waiting to duplicate frames.
 		rate += fmt.Sprintf(";video/x-raw,framerate=[1/1,%d/1]", c.FPS)
 	}
 	input := fmt.Sprintf("%s ! videorate drop-only=%t ! %s ! tee name=split", c.Source.input, dropOnly, rate)
 	preview := fmt.Sprintf(" split. ! queue max-size-buffers=1 leaky=downstream ! valve name=preview ! videorate drop-only=true ! video/x-raw,framerate=[1/1,%d/1] ! videoscale ! video/x-raw,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1", min(15, c.FPS))
+	if c.Source.Kind == stream.SourceWindow || c.Source.Kind == stream.SourceScreen {
+		scale += ",colorimetry=bt709"
+	}
 	output := " split. ! queue max-size-buffers=3 leaky=downstream ! videoconvertscale ! video/x-raw,format=I420" + scale + ",pixel-aspect-ratio=1/1" + alignVideo
 	if c.Codec != H264 {
 		// Keep at most one raw buffer available for peers negotiating H.264.

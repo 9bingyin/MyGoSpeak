@@ -296,8 +296,8 @@ impl CapturePipeline {
         // Process the 20ms frame as two 10ms AEC3 frames before neural denoising.
         // Use only the hardware-clocked CPAL playback reference so unaligned app capture never
         // corrupts remote-voice echo cancellation.
-        for chunk_idx in 0..2 {
-            let start = chunk_idx * AEC_FRAME_SAMPLES;
+        const { assert!(FRAME_SAMPLES.is_multiple_of(AEC_FRAME_SAMPLES)) };
+        for frame in self.frame_scratch.as_chunks_mut::<AEC_FRAME_SAMPLES>().0 {
             self.render_scratch.fill(0.0);
             if let Some(ref_cons) = self.render_ref.as_mut() {
                 if ref_cons.occupied_len() >= AEC_FRAME_SAMPLES {
@@ -308,10 +308,7 @@ impl CapturePipeline {
                 processor.analyze_render(&self.render_scratch);
             }
 
-            let mut cap_10ms = [0.0f32; AEC_FRAME_SAMPLES];
-            cap_10ms.copy_from_slice(&self.frame_scratch[start..start + AEC_FRAME_SAMPLES]);
-            processor.process_capture_in_place(&mut cap_10ms);
-            self.frame_scratch[start..start + AEC_FRAME_SAMPLES].copy_from_slice(&cap_10ms);
+            processor.process_capture_in_place(frame);
         }
     }
 

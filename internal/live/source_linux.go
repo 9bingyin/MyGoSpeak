@@ -26,7 +26,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 		return out, nil
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		return []Source{{Kind: kind, Name: "使用系统选择器", Portal: true, Pick: pickPortal}}, nil
+		return []Source{{Kind: kind, Name: "使用系统选择器", Pick: pickPortal}}, nil
 	}
 	conn, err := xgb.NewConn()
 	if err != nil {
@@ -59,21 +59,34 @@ func Sources(kind stream.Source) ([]Source, error) {
 		}
 		return v.Value
 	}
+	var windows []xproto.Window
 	for entries := property(root, "_NET_CLIENT_LIST"); len(entries) >= 4; entries = entries[4:] {
-		id := xproto.Window(xgb.Get32(entries))
-		pid := property(id, "_NET_WM_PID")
+		windows = append(windows, xproto.Window(xgb.Get32(entries)))
+	}
+	if len(windows) == 0 {
+		tree, err := xproto.QueryTree(conn, root).Reply()
+		if err != nil {
+			return nil, err
+		}
+		windows = tree.Children
+	}
+	for _, id := range windows {
+		var pid uint32
+		if data := property(id, "_NET_WM_PID"); len(data) >= 4 {
+			pid = xgb.Get32(data)
+		}
 		name := property(id, "_NET_WM_NAME")
 		if len(name) == 0 {
 			name = property(id, "WM_NAME")
 		}
-		if len(pid) < 4 || xgb.Get32(pid) == uint32(os.Getpid()) || len(name) == 0 {
+		if pid == uint32(os.Getpid()) || len(name) == 0 {
 			continue
 		}
 		attr, err := xproto.GetWindowAttributes(conn, id).Reply()
-		if err != nil {
+		if err != nil || attr.OverrideRedirect || attr.Class == xproto.WindowClassInputOnly {
 			continue
 		}
-		out = append(out, Source{Kind: kind, Name: strings.ToValidUTF8(strings.TrimRight(string(name), "\x00"), ""), PID: xgb.Get32(pid), Minimized: attr.MapState != xproto.MapStateViewable, input: fmt.Sprintf("ximagesrc use-damage=false xid=%d", id)})
+		out = append(out, Source{Kind: kind, Name: strings.ToValidUTF8(strings.TrimRight(string(name), "\x00"), ""), PID: pid, Minimized: attr.MapState != xproto.MapStateViewable, input: fmt.Sprintf("ximagesrc use-damage=false xid=%d", id)})
 	}
 	return out, nil
 }

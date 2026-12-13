@@ -11,13 +11,13 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 )
 
-func pickPortal(ctx context.Context, src Source) (Source, func(), error) {
+func pickPortal(ctx context.Context, src Source) (selected Source, release func(), err error) {
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return src, nil, err
 	}
 	defer func() {
-		if src.Portal {
+		if release == nil {
 			conn.Close()
 		}
 	}()
@@ -70,7 +70,13 @@ func pickPortal(ctx context.Context, src Source) (Source, func(), error) {
 	if src.Kind == stream.SourceWindow {
 		kind = 2
 	}
-	if _, err = request("SelectSources", path, map[string]dbus.Variant{"types": dbus.MakeVariant(kind), "cursor_mode": dbus.MakeVariant(uint32(2))}); err != nil {
+	options := map[string]dbus.Variant{"types": dbus.MakeVariant(kind)}
+	var modes uint32
+	const embeddedCursor uint32 = 2
+	if obj.StoreProperty(iface+"AvailableCursorModes", &modes) == nil && modes&embeddedCursor != 0 {
+		options["cursor_mode"] = dbus.MakeVariant(embeddedCursor)
+	}
+	if _, err = request("SelectSources", path, options); err != nil {
 		return src, nil, err
 	}
 	result, err := request("Start", path, "", map[string]dbus.Variant{})
@@ -103,6 +109,6 @@ func pickPortal(ctx context.Context, src Source) (Source, func(), error) {
 	if src.Kind == stream.SourceWindow {
 		src.Name = "窗口共享"
 	}
-	src.Portal = false
+	src.Pick = nil
 	return src, func() { conn.Close() }, nil
 }

@@ -7,13 +7,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
-
-	"teamspeak-client/internal/audioengine"
 )
 
-// renderUserDock renders the Discord-inspired floating bottom-left dock containing
-// an optional voice-connected status strip (with app-audio share & disconnect)
-// stacked directly above the user avatar/status and split AFK/mic/headphone/settings controls.
 func (w *Window) renderUserDock() {
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -284,19 +279,11 @@ func (w *Window) renderUserDockRow() {
 				iconMuted:     iconMicOff,
 				arrowLabel:    "选择麦克风",
 				arrowTooltip:  "输入设备与输入音量",
-				popoverOpen:   w.micPopoverOpen,
 				onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
-				onTogglePop:   w.toggleMicPopover,
-				popoverConfig: quickAudioPopoverConfig{
-					deviceTitle:    "输入设备",
-					volumeTitle:    "输入音量",
-					activeName:     w.activeInputDeviceName,
-					devices:        w.quickInputDevices,
-					selectedIDSig:  w.quickInputID,
-					deviceMenuOpen: w.micDeviceMenuOpen,
-					volumeSig:      w.settings.inputDB,
-					onSelectDevice: w.selectQuickInputDevice,
-				},
+				device:        w.inputDevice,
+				deviceTitle:   "输入设备",
+				volumeTitle:   "输入音量",
+				volumeSig:     w.settings.inputDB,
 			})
 
 			w.renderDockAudioControl(dockAudioControlConfig{
@@ -307,19 +294,11 @@ func (w *Window) renderUserDockRow() {
 				iconMuted:     iconHeadphonesOff,
 				arrowLabel:    "选择扬声器",
 				arrowTooltip:  "输出设备与输出音量",
-				popoverOpen:   w.spkPopoverOpen,
 				onToggleMuted: func() { w.setSpeakerMuted(w.speakerMuted.Peek()) },
-				onTogglePop:   w.toggleSpkPopover,
-				popoverConfig: quickAudioPopoverConfig{
-					deviceTitle:    "输出设备",
-					volumeTitle:    "输出音量",
-					activeName:     w.activeOutputDeviceName,
-					devices:        w.quickOutputDevices,
-					selectedIDSig:  w.quickOutputID,
-					deviceMenuOpen: w.spkDeviceMenuOpen,
-					volumeSig:      w.settings.outputDB,
-					onSelectDevice: w.selectQuickOutputDevice,
-				},
+				device:        w.outputDevice,
+				deviceTitle:   "输出设备",
+				volumeTitle:   "输出音量",
+				volumeSig:     w.settings.outputDB,
 			})
 
 			ui.ButtonBase().
@@ -654,17 +633,17 @@ func (w *Window) renderAFKMessageEditorView() {
 }
 
 type dockAudioControlConfig struct {
-	muted         *ui.Signal[bool]
-	mutedLabel    string
-	unmutedLabel  string
-	iconNormal    *ui.SVG
-	iconMuted     *ui.SVG
-	arrowLabel    string
-	arrowTooltip  string
-	popoverOpen   *ui.Signal[bool]
-	onToggleMuted func()
-	onTogglePop   func()
-	popoverConfig quickAudioPopoverConfig
+	muted                    *ui.Signal[bool]
+	mutedLabel               string
+	unmutedLabel             string
+	iconNormal               *ui.SVG
+	iconMuted                *ui.SVG
+	arrowLabel               string
+	arrowTooltip             string
+	onToggleMuted            func()
+	device                   deviceSelector
+	deviceTitle, volumeTitle string
+	volumeSig                *ui.Signal[float64]
 }
 
 func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
@@ -713,7 +692,14 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 		arrow := ui.ButtonBase().
 			Label(cfg.arrowLabel).
 			Tooltip(cfg.arrowTooltip).
-			OnClick(cfg.onTogglePop).
+			OnClick(func() {
+				open := cfg.device.popoverOpen.Peek()
+				w.closeQuickAudioPopovers()
+				if !open {
+					cfg.device.popoverOpen.Set(true)
+					w.refreshQuickAudioDevices()
+				}
+			}).
 			Style(
 				s.Width(16),
 				s.Height(30),
@@ -721,13 +707,13 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.Hover(s.Background(colorRowSelectFill)),
-				s.When(cfg.popoverOpen, s.Background(colorRowSelectFill)),
+				s.When(cfg.device.popoverOpen, s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
 					s.Rotate(func() float32 {
-						if cfg.popoverOpen.Get() {
+						if cfg.device.popoverOpen.Get() {
 							return 180
 						}
 						return 0
@@ -741,24 +727,13 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				)
 			})
 
-		ui.PopoverBase(arrow, cfg.popoverOpen, func(panel ui.Element) {
-			w.renderQuickAudioPopover(panel, cfg.popoverConfig)
+		ui.PopoverBase(arrow, cfg.device.popoverOpen, func(panel ui.Element) {
+			w.renderQuickAudioPopover(panel, cfg)
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 	})
 }
 
-type quickAudioPopoverConfig struct {
-	deviceTitle    string
-	volumeTitle    string
-	activeName     func() string
-	devices        *ui.Signal[[]audioengine.Device]
-	selectedIDSig  *ui.Signal[string]
-	deviceMenuOpen *ui.Signal[bool]
-	volumeSig      *ui.Signal[float64]
-	onSelectDevice func(id string)
-}
-
-func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopoverConfig) {
+func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlConfig) {
 	panel.Style(
 		s.Width(242),
 		s.Padding(6),
@@ -773,7 +748,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 		trigger := ui.ButtonBase().
 			Label(cfg.deviceTitle).
 			OnClick(func() {
-				cfg.deviceMenuOpen.Set(!cfg.deviceMenuOpen.Peek())
+				cfg.device.menuOpen.Set(!cfg.device.menuOpen.Peek())
 			}).
 			Style(
 				s.Width(s.Fill),
@@ -782,7 +757,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 				s.Align(s.Center),
 				s.Gap(8),
 				s.Hover(s.Background(colorElevatedHover)),
-				s.When(cfg.deviceMenuOpen, s.Background(colorElevatedHover)),
+				s.When(cfg.device.menuOpen, s.Background(colorElevatedHover)),
 			).
 			Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
@@ -790,7 +765,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 						s.FontSize(13.5),
 						s.FontWeight(s.Medium),
 					)
-					ui.Text(cfg.activeName).Style(
+					ui.Text(cfg.device.activeName).Style(
 						s.FontSize(11.5),
 						s.LineHeight(1.35),
 						s.TextColor(s.Palette.TextMuted),
@@ -803,8 +778,8 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 				)
 			})
 
-		ui.PopoverBase(trigger, cfg.deviceMenuOpen, func(sub ui.Element) {
-			renderQuickDeviceSubmenu(sub, cfg)
+		ui.PopoverBase(trigger, cfg.device.menuOpen, func(sub ui.Element) {
+			w.renderQuickDeviceSubmenu(sub, cfg)
 		}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 10})
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
@@ -832,7 +807,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg quickAudioPopover
 	})
 }
 
-func renderQuickDeviceSubmenu(panel ui.Element, cfg quickAudioPopoverConfig) {
+func (w *Window) renderQuickDeviceSubmenu(panel ui.Element, cfg dockAudioControlConfig) {
 	panel.Style(
 		s.Width(306),
 		s.MaxHeight(320),
@@ -847,15 +822,18 @@ func renderQuickDeviceSubmenu(panel ui.Element, cfg quickAudioPopoverConfig) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(306)).Children(func() {
 		ui.RadioGroup(func() {
 			ui.Dynamic(func() {
-				items := deviceMenuItems(cfg.devices.Get(), cfg.selectedIDSig.Get())
+				items := deviceMenuItems(cfg.device.devices.Get(), cfg.device.selectedID.Get())
 				for _, opt := range items {
 					id := opt.id
 					label := opt.label
-					selected := func() bool { return cfg.selectedIDSig.Get() == id }
+					selected := func() bool { return cfg.device.selectedID.Get() == id }
 
-					ui.RadioBase(cfg.selectedIDSig, id).
+					ui.RadioBase(cfg.device.selectedID, id).
 						Label(label).
-						OnChange(func() { cfg.onSelectDevice(id) }).
+						OnChange(func() {
+							cfg.device.menuOpen.Set(false)
+							w.applyAudioSettings()
+						}).
 						Style(
 							s.Width(s.Fill),
 							s.Padding(9, 10),

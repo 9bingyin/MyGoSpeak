@@ -19,28 +19,11 @@ import (
 	"teamspeak-client/internal/storage"
 )
 
-func float32SliceToLEBytes(samples []float32, dst []byte) []byte {
-	need := len(samples) * 4
-	if cap(dst) < need {
-		dst = make([]byte, need)
+func writeTestFrame(t testing.TB, buf *native.Buffer, samples []float32) {
+	t.Helper()
+	if _, err := binary.Encode(buf.Bytes(), binary.LittleEndian, samples); err != nil {
+		t.Fatal(err)
 	}
-	dst = dst[:need]
-	for i, s := range samples {
-		binary.LittleEndian.PutUint32(dst[i*4:], math.Float32bits(s))
-	}
-	return dst
-}
-
-func leBytesToFloat32Slice(src []byte, dst []float32) []float32 {
-	n := len(src) / 4
-	if cap(dst) < n {
-		dst = make([]float32, n)
-	}
-	dst = dst[:n]
-	for i := range n {
-		dst[i] = math.Float32frombits(binary.LittleEndian.Uint32(src[i*4:]))
-	}
-	return dst
 }
 
 func makeTestSpeechFrame(frameIdx int, amp float32) []float32 {
@@ -92,7 +75,7 @@ func BenchmarkWriteSpeakerPCMEnqueue(b *testing.B) {
 	}
 	defer func() { _ = engine.Close() }()
 	shared := native.NewBuffer(audioengine.FrameBytes)
-	float32SliceToLEBytes(makeTestSpeechFrame(0, 0.25), shared.Bytes())
+	writeTestFrame(b, shared, makeTestSpeechFrame(0, 0.25))
 
 	for _, tc := range []struct {
 		name     string
@@ -160,7 +143,7 @@ func TestSoftwarePipelineLatencyReport(t *testing.T) {
 		durs := make([]time.Duration, 0, frames)
 
 		for i := range warmup + frames {
-			float32SliceToLEBytes(makeTestSpeechFrame(i, 0.25), shared.Bytes())
+			writeTestFrame(t, shared, makeTestSpeechFrame(i, 0.25))
 			t0 := time.Now()
 			if err := engine.WriteSpeakerPCM(1, shared, audioengine.FrameBytes); err != nil {
 				t.Fatalf("WriteSpeakerPCM: %v", err)
@@ -248,28 +231,25 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
 		capBuf := native.NewBuffer(audioengine.FrameBytes)
 		pcm := make([]float32, audioengine.FrameSamples)
-		float32SliceToLEBytes(makePulseFrame(0.25), playBuf.Bytes())
+		writeTestFrame(t, playBuf, makePulseFrame(0.25))
 
-		drainCtx, drainCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		for {
-			if _, err := readCapture(drainCtx, engine.PollCapturePCM, capBuf); err != nil {
-				break
+		drain := func(timeout time.Duration) {
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			for {
+				if _, err := readCapture(ctx, engine.PollCapturePCM, capBuf); err != nil {
+					return
+				}
 			}
 		}
-		drainCancel()
+		drain(200 * time.Millisecond)
 
 		const trials = 5
 		results := make([]time.Duration, 0, trials)
 
 		for trial := range trials {
 			time.Sleep(180 * time.Millisecond)
-			flushCtx, flushCancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
-			for {
-				if _, err := readCapture(flushCtx, engine.PollCapturePCM, capBuf); err != nil {
-					break
-				}
-			}
-			flushCancel()
+			drain(60 * time.Millisecond)
 
 			tStart := time.Now()
 			if err := engine.WriteSpeakerPCM(99, playBuf, audioengine.FrameBytes); err != nil {
@@ -286,7 +266,9 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 				if nBytes < audioengine.FrameBytes {
 					continue
 				}
-				pcm = leBytesToFloat32Slice(capBuf.Bytes()[:audioengine.FrameBytes], pcm)
+				if _, err := binary.Decode(capBuf.Bytes(), binary.LittleEndian, pcm); err != nil {
+					t.Fatal(err)
+				}
 				var peak float32
 				for _, s := range pcm {
 					if a := float32(math.Abs(float64(s))); a > peak {
@@ -318,7 +300,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
 		opusBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
-		float32SliceToLEBytes(makeTestSpeechFrame(0, 0.3), playBuf.Bytes())
+		writeTestFrame(t, playBuf, makeTestSpeechFrame(0, 0.3))
 
 		const trials = 5
 		results := make([]time.Duration, 0, trials)

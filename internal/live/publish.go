@@ -21,9 +21,20 @@ func (c Config) video(ctx context.Context, log DebugLog) (*pipeline, error) {
 	if i < 0 {
 		return nil, errors.New("未知视频格式")
 	}
-	for _, name := range prefer(opts[i].Encoders, c.Backends[i].Encoder) {
+	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
+	p, err := c.startVideo(ctx, encoders, log)
+	if err != nil && ctx.Err() == nil && c.Source.fallback != "" {
+		c.Source.input, c.Source.fallback = c.Source.fallback, ""
+		return c.startVideo(ctx, encoders, log)
+	}
+	return p, err
+}
+
+func (c Config) startVideo(ctx context.Context, encoders []string, log DebugLog) (*pipeline, error) {
+	log.printf("capture source=%v input=%s", c.Source.Kind, c.Source.input)
+	for _, name := range encoders {
 		log.printf("encoder=%s codec=%s height=%d fps=%d kbps=%d", name, c.Codec, c.Height, c.FPS, c.Kbps)
-		p, err := startPipeline(c.spec(name))
+		p, err := c.Source.start(ctx, c.FPS, c.spec(name))
 		if err != nil {
 			log.failure(name, err)
 			continue
@@ -33,6 +44,7 @@ func (c Config) video(ctx context.Context, log DebugLog) (*pipeline, error) {
 			sample := gst.preroll(p.packets, uint64(100*time.Millisecond))
 			if sample != 0 {
 				gst.sampleUnref(sample)
+				p.logCapture(log)
 				return p, nil
 			}
 			if err = p.failure(); err != nil {
@@ -40,9 +52,23 @@ func (c Config) video(ctx context.Context, log DebugLog) (*pipeline, error) {
 			}
 		}
 		if err == nil && ctx.Err() == nil {
-			err = errors.New("no encoded packet after 5s")
+			// The preview branch is independent of the encoder. A silent capture
+			// source won't start working by cycling through more encoders.
+			p.logCapture(log)
+			frame := gst.preroll(p.frames, 0)
+			if frame == 0 {
+				p.close()
+				log.printf("capture timeout: no preview frame or encoded packet after 5s")
+				return nil, errors.New("未收到采集画面，请确认共享来源可见且已授权")
+			}
+			gst.sampleUnref(frame)
+			err = errors.New("no encoded packet after 5s despite receiving preview frames")
 		}
 		log.failure(name, err)
+		if p.capture != nil && p.capture.Err() != nil {
+			p.close()
+			return nil, context.Cause(p.capture)
+		}
 		p.close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

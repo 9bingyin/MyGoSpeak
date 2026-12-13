@@ -79,8 +79,8 @@ impl SpeakerTrack {
             let channels = dec.channels;
             let result = match kind {
                 FrameKind::Normal => dec.decode_packet(packet),
-                FrameKind::Fec => dec.decode_fec(packet, expected),
-                FrameKind::Plc => dec.decode_plc(expected),
+                FrameKind::Fec => dec.recover(Some(packet), expected),
+                FrameKind::Plc => dec.recover(None, expected),
             };
             let Ok(samples) = result else { break };
             match kind {
