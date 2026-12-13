@@ -467,12 +467,16 @@ func (s *Session) SendMessage(ctx context.Context, sessionGen uint64, target ts.
 	}
 }
 
+func (s *Session) inputMutedLocked() bool {
+	return s.microphoneMuted || s.speakerMuted
+}
+
 func (s *Session) syncVoiceMuteState() {
 	s.voiceSyncMu.Lock()
 	defer s.voiceSyncMu.Unlock()
 
 	s.mu.RLock()
-	effectiveMicMuted := s.microphoneMuted || s.away || s.detaching
+	effectiveMicMuted := s.inputMutedLocked() || s.away || s.detaching
 	speakerMuted := s.speakerMuted
 	s.mu.RUnlock()
 
@@ -516,7 +520,7 @@ func (s *Session) syncClientState(ctx context.Context, version clientSyncVersion
 	s.mu.RLock()
 	initial := requestSeq == 0
 	alreadySynced := !initial && s.syncedStateSeq >= requestSeq
-	defaultState := !s.microphoneMuted && !s.speakerMuted && !s.away
+	defaultState := !s.inputMutedLocked() && !s.away
 	if alreadySynced || (initial && defaultState) || !s.canSyncLocked(version) {
 		s.mu.RUnlock()
 		s.clientSyncMu.Unlock()
@@ -527,7 +531,7 @@ func (s *Session) syncClientState(ctx context.Context, version clientSyncVersion
 		update = s.client.UpdateClient
 	}
 	seq := s.stateSeq
-	mic, speaker := s.microphoneMuted, s.speakerMuted
+	mic, speaker := s.inputMutedLocked(), s.speakerMuted
 	away, message := s.away, s.awayMessage
 	s.mu.RUnlock()
 
@@ -577,6 +581,9 @@ func (s *Session) updateClientState(ctx context.Context, change func()) error {
 func (s *Session) SetMicrophoneMuted(ctx context.Context, muted bool) error {
 	return s.updateClientState(ctx, func() {
 		s.microphoneMuted = muted
+		if !muted {
+			s.speakerMuted = false
+		}
 	})
 }
 

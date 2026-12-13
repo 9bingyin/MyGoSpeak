@@ -49,6 +49,18 @@ var (
 	colorWarningSurface    = s.LightDark(s.Palette.Warning.Alpha(0.12), s.Palette.Warning.Alpha(0.16))
 )
 
+var (
+	quickMotion   = ui.Animation{Duration: 140 * time.Millisecond}
+	chevronMotion = ui.Animate(&ui.Transition{Animation: quickMotion, Pose: true})
+	controlMotion = ui.Animate(&ui.Transition{Animation: quickMotion, Colors: true, Pose: true})
+
+	// Popover roots lose their children on close, so only dialogs fade out.
+	overlayTransition = ui.Animate(&ui.Transition{Animation: quickMotion, Opacity: true, Pose: true, Flip: true})
+	panelMotion       = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(4)))
+	submenuMotion     = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.X(-4)))
+	dialogMotion      = s.Of(panelMotion, s.Exit(s.Opacity(0), s.Y(4)))
+)
+
 // Service defines the TeamSpeak session operations consumed by the desktop UI.
 type Service interface {
 	DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
@@ -194,10 +206,11 @@ type Window struct {
 	imageBusy                     *ui.Signal[bool]
 	cancelImage                   context.CancelFunc
 
-	micMuted     *ui.Signal[bool]
-	speakerMuted *ui.Signal[bool]
-	away         *ui.Signal[bool]
-	awayMessage  *ui.Signal[string]
+	manualMicMuted *ui.Signal[bool]
+	micMuted       *ui.Signal[bool]
+	speakerMuted   *ui.Signal[bool]
+	away           *ui.Signal[bool]
+	awayMessage    *ui.Signal[string]
 
 	afkPopoverOpen *ui.Signal[bool]
 	afkEditingMsg  *ui.Signal[bool]
@@ -260,6 +273,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		imageBusy:         ui.NewSignal(false),
 		memberVolumes:     ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
 		memberPrompt:      ui.NewSignal[*memberPrompt](nil),
+		manualMicMuted:    ui.NewSignal(false),
 		micMuted:          ui.NewSignal(false),
 		speakerMuted:      ui.NewSignal(false),
 		away:              ui.NewSignal(false),
@@ -412,6 +426,7 @@ func (w *Window) View() {
 	w.mounted = true
 	ui.OnCleanup(func() { w.mounted = false })
 	c.SetMenuPresentation(ui.PopoverMenus)
+	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	applyThemeMode(w.themeMode.Peek())
 	if w.store != nil {
 		w.watchPreferences()
@@ -521,8 +536,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		}
 	}
 	w.snapshot.Set(snap)
-	w.micMuted.Set(snap.MicrophoneMuted)
-	w.speakerMuted.Set(snap.SpeakerMuted)
+	w.applyMuteState(snap.MicrophoneMuted, snap.SpeakerMuted)
 	w.away.Set(snap.Away)
 	w.awayMessage.Set(snap.AwayMessage)
 	if nick := strings.TrimSpace(snap.SelfNickname()); nick != "" {
@@ -645,7 +659,14 @@ func (w *Window) joinChannel(sessionGen uint64, channelID ts.ChannelID, password
 	}()
 }
 
+func (w *Window) applyMuteState(mic, speaker bool) {
+	w.manualMicMuted.Set(mic)
+	w.speakerMuted.Set(speaker)
+	w.micMuted.Set(mic || speaker)
+}
+
 func (w *Window) setMicrophoneMuted(muted bool) {
+	w.applyMuteState(muted, muted && w.speakerMuted.Peek())
 	ctx := w.ctx
 	go func() {
 		if err := w.service.SetMicrophoneMuted(ctx, muted); err != nil {
@@ -655,6 +676,7 @@ func (w *Window) setMicrophoneMuted(muted bool) {
 }
 
 func (w *Window) setSpeakerMuted(muted bool) {
+	w.applyMuteState(w.manualMicMuted.Peek(), muted)
 	ctx := w.ctx
 	go func() {
 		if err := w.service.SetSpeakerMuted(ctx, muted); err != nil {
@@ -838,7 +860,7 @@ func (w *Window) watchPreferences() {
 			SidebarWidth:       w.sidebarWidth.Get(),
 			SidebarHidden:      !w.sidebarOpen.Get(),
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
-			MicrophoneMuted:    w.micMuted.Get(),
+			MicrophoneMuted:    w.manualMicMuted.Get(),
 			SpeakerMuted:       w.speakerMuted.Get(),
 			DisabledSounds:     w.sounds.disabled.Keys(),
 		}

@@ -694,7 +694,7 @@ func (w *Window) renderVoiceToggles() {
 	micLabel := func() string {
 		return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
 	}
-	ui.Toggle(w.micMuted, "").
+	ui.Toggle(w.micMuted, "").Group().
 		Label(micLabel).
 		Tooltip(micLabel).
 		OnChange(func() { w.setMicrophoneMuted(w.micMuted.Peek()) }).
@@ -704,24 +704,15 @@ func (w *Window) renderVoiceToggles() {
 			s.Padding(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
+			controlMotion,
 			s.When(w.micMuted, s.Background(colorMutedPillBg)),
 		).
-		Children(func() {
-			ui.Icon(func() *ui.SVG {
-				if w.micMuted.Get() {
-					return iconMicOff
-				}
-				return iconMic
-			}).Style(
-				s.FontSize(15),
-				s.When(w.micMuted, s.TextColor(colorMutedIcon)),
-			)
-		})
+		Children(func() { renderVoiceIcon(w.micMuted, iconMic, iconMicOff) })
 
 	speakerLabel := func() string {
 		return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
 	}
-	ui.Toggle(w.speakerMuted, "").
+	ui.Toggle(w.speakerMuted, "").Group().
 		Label(speakerLabel).
 		Tooltip(speakerLabel).
 		OnChange(func() { w.setSpeakerMuted(w.speakerMuted.Peek()) }).
@@ -731,17 +722,8 @@ func (w *Window) renderVoiceToggles() {
 			s.Padding(0),
 			s.Align(s.Center),
 			s.Justify(s.Center),
+			controlMotion,
 			s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
 		).
-		Children(func() {
-			ui.Icon(func() *ui.SVG {
-				if w.speakerMuted.Get() {
-					return iconHeadphonesOff
-				}
-				return iconHeadphones
-			}).Style(
-				s.FontSize(15),
-				s.When(w.speakerMuted, s.TextColor(colorMutedIcon)),
-			)
-		})
+		Children(func() { renderVoiceIcon(w.speakerMuted, iconHeadphones, iconHeadphonesOff) })
 }

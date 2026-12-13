@@ -265,7 +265,7 @@ func (t *fakeTransport) OpenVoiceReceiver(tsclient.VoiceReceiverOptions) (VoiceS
 	return &fakeVoiceStream{ch: t.rxCh}, nil
 }
 
-func (t *fakeTransport) SendVoice(data []byte, codec ts.Codec, _ tsclient.VoiceOptions) error {
+func (t *fakeTransport) SendVoiceEncrypted(data []byte, codec ts.Codec) error {
 	select {
 	case t.sentCh <- tsclient.VoicePacket{Codec: codec, Data: append([]byte(nil), data...)}:
 	default:

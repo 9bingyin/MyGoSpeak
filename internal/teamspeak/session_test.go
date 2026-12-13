@@ -547,8 +547,11 @@ func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
 	if err := sess.SetAway(t.Context(), true, "lunch"); err != nil {
 		t.Fatal(err)
 	}
+	if err := sess.SetSpeakerMuted(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
 	vc.onDetach = func() {
-		if err := sess.SetSpeakerMuted(t.Context(), true); err != nil {
+		if err := sess.SetSpeakerMuted(t.Context(), false); err != nil {
 			t.Fatal(err)
 		}
 		if !vc.micMuted {
@@ -558,9 +561,40 @@ func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
 	if err := sess.Disconnect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if vc.micMuted || !vc.spkMuted {
+	if vc.micMuted || vc.spkMuted {
 		t.Fatalf("after detach: micMuted=%v speakerMuted=%v", vc.micMuted, vc.spkMuted)
 	}
+}
+
+func TestSessionSpeakerMuteFollowsManualMicIntent(t *testing.T) {
+	vc := &fakeVoiceController{}
+	sess := NewSession(vc)
+	var sent ts.ClientUpdateOptions
+	sess.updateClientFn = func(_ context.Context, opts ts.ClientUpdateOptions) error {
+		sent = opts
+		return nil
+	}
+	check := func(err error, mic, speaker bool) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sent.IsInputMuted == nil || sent.IsOutputMuted == nil {
+			t.Fatal("missing server mute update")
+		}
+		if vc.micMuted != mic || vc.spkMuted != speaker || *sent.IsInputMuted != mic || *sent.IsOutputMuted != speaker {
+			t.Fatalf("local mute (%v, %v), server mute (%v, %v), want (%v, %v)", vc.micMuted, vc.spkMuted, *sent.IsInputMuted, *sent.IsOutputMuted, mic, speaker)
+		}
+		sent = ts.ClientUpdateOptions{}
+	}
+	ctx := t.Context()
+	check(sess.SetSpeakerMuted(ctx, true), true, true)
+	check(sess.SetSpeakerMuted(ctx, false), false, false)
+	check(sess.SetMicrophoneMuted(ctx, true), true, false)
+	check(sess.SetSpeakerMuted(ctx, true), true, true)
+	check(sess.SetSpeakerMuted(ctx, false), true, false)
+	check(sess.SetSpeakerMuted(ctx, true), true, true)
+	check(sess.SetMicrophoneMuted(ctx, false), false, false)
 }
 
 func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {

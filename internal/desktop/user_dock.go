@@ -1,8 +1,8 @@
 package desktop
 
 import (
-	"fmt"
 	"strings"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -36,149 +36,109 @@ func (w *Window) renderVoiceConnectedStrip() {
 	}
 
 	ui.Show(showStrip, func() {
-		ui.Row().Style(
-			s.Width(s.Fill),
-			s.Padding(8, 10, 6, 10),
-			s.Align(s.Center),
-			s.Gap(6),
-		).Children(func() {
-			ui.Column().Style(
-				s.Grow(1),
-				s.MinWidth(0),
-				s.Padding(2, 4),
-				s.Gap(2),
-			).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Box().Style(
-						s.Width(7),
-						s.Height(7),
-						s.Radius(4),
-						s.NoShrink(true),
-						s.Background(func() s.Color {
-							if w.snapshot.Get().Reconnecting {
-								return s.Palette.Warning
-							}
-							return colorOnlineGreen
-						}),
-					)
-					ui.Text(func() string {
-						if w.snapshot.Get().Reconnecting {
-							return "正在重连…"
-						}
-						return "语音已连接"
-					}).Style(
-						s.FontSize(12),
-						s.FontWeight(s.Semibold),
-						s.TextColor(func() s.Color {
-							if w.snapshot.Get().Reconnecting {
-								return s.Palette.Warning
-							}
-							return colorOnlineGreen
-						}),
-					)
-					ui.Show(func() bool { return w.snapshot.Get().HasRoundTrip }, func() {
-						ui.Text(func() string {
-							return fmt.Sprintf("%d ms", w.snapshot.Get().RoundTrip.Milliseconds())
-						}).Style(
-							s.FontSize(10.5),
-							s.FontFeatures("tnum"),
-							s.TextColor(s.Palette.TextMuted),
-						)
-					})
-				})
+		ui.Column().Style(
+			s.Width(s.Fill), s.NoShrink(true),
+			ui.Animate(&ui.Transition{Animation: quickMotion}),
+			s.Enter(s.Collapse(true)), s.Exit(s.Collapse(true)),
+		).Children(w.renderVoiceControls)
+	})
+}
 
-				ui.Text(func() string {
-					snap := w.snapshot.Get()
-					if ch, ok := snap.View.Channel(snap.SelfChannelID); ok && ch.Name != "" {
-						return "# " + ch.Name
+func (w *Window) renderVoiceControls() {
+	ui.Row().Style(
+		s.Width(s.Fill), s.Padding(8, 10, 6, 10), s.Align(s.Center), s.Gap(6),
+	).Children(func() {
+		ui.Show(func() bool { return w.snapshot.Get().Reconnecting }, func() {
+			ui.Text("正在重连…").Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Warning))
+		}, w.renderVoiceConnection)
+
+		shareActive := func() bool { return w.appAudio.activeID.Get() != "" }
+		shareTip := func() string {
+			id := w.appAudio.activeID.Get()
+			if id == "" {
+				return "共享应用音频"
+			}
+			name := w.appAudio.activeName.Get()
+			if name == "" {
+				name = id
+			}
+			if w.outgoingMuted() {
+				return "正在共享：" + name + "（已静音）"
+			}
+			return "正在共享：" + name
+		}
+		shareBtn := ui.ButtonBase().
+			Label("共享应用音频").
+			Tooltip(shareTip).
+			OnClick(w.toggleAppAudioPopover).
+			Style(
+				s.Width(28),
+				s.Height(28),
+				s.Radius(7), controlMotion,
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+				s.Hover(s.Background(colorRowSelectFill)),
+				s.Dynamic(func() s.Attr {
+					if !shareActive() {
+						return s.Attr{}
 					}
-					if title := snap.ServerTitle(); title != "" {
-						return title
+					if w.outgoingMuted() {
+						return s.Background(colorWarningSurface)
 					}
-					return "已连接频道"
-				}).Style(
-					s.FontSize(11),
-					s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
-					s.Width(s.Fill),
+					return s.Background(colorActiveChannelFill)
+				}),
+			).
+			Children(func() {
+				ui.Icon(iconMusic).Style(
+					s.FontSize(14),
+					s.TextColor(func() s.Color {
+						if !shareActive() {
+							return s.Palette.TextMuted
+						}
+						if w.outgoingMuted() {
+							return s.Palette.Warning
+						}
+						return s.Palette.Accent
+					}),
 				)
 			})
 
-			shareActive := func() bool { return w.appAudio.activeID.Get() != "" }
-			shareTip := func() string {
-				id := w.appAudio.activeID.Get()
-				if id == "" {
-					return "共享应用音频"
-				}
-				name := w.appAudio.activeName.Get()
-				if name == "" {
-					name = id
-				}
-				if w.outgoingMuted() {
-					return "正在共享：" + name + "（已静音）"
-				}
-				return "正在共享：" + name
-			}
-			shareBtn := ui.ButtonBase().
-				Label("共享应用音频").
-				Tooltip(shareTip).
-				OnClick(w.toggleAppAudioPopover).
-				Style(
-					s.Width(28),
-					s.Height(28),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.NoShrink(true),
-					s.Hover(s.Background(colorRowSelectFill)),
-					s.Dynamic(func() s.Attr {
-						if !shareActive() {
-							return s.Attr{}
-						}
-						if w.outgoingMuted() {
-							return s.Background(colorWarningSurface)
-						}
-						return s.Background(colorActiveChannelFill)
-					}),
-				).
-				Children(func() {
-					ui.Icon(iconMusic).Style(
-						s.FontSize(14),
-						s.TextColor(func() s.Color {
-							if !shareActive() {
-								return s.Palette.TextMuted
-							}
-							if w.outgoingMuted() {
-								return s.Palette.Warning
-							}
-							return s.Palette.Accent
-						}),
-					)
-				})
+		ui.Popover(shareBtn, w.appAudio.open, func(panel ui.Element) {
+			panel.Style(panelMotion)
+			w.renderAppAudioPopover()
+		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 
-			ui.Popover(shareBtn, w.appAudio.open, func(_ ui.Element) {
-				w.renderAppAudioPopover()
-			}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
-
-			ui.ButtonBase().
-				Label("断开连接").
-				Tooltip("断开服务器连接").
-				OnClick(w.disconnect).
-				Style(
-					s.Width(28),
-					s.Height(28),
-					s.Radius(7),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.NoShrink(true),
-					s.Hover(s.Background(colorMutedPillBg)),
-				).
-				Children(func() {
-					ui.Icon(iconPhoneOff).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
-				})
-		})
-		w.renderStreamButtons()
+		ui.ButtonBase().
+			Group().Label("断开连接").
+			Tooltip("断开连接").
+			OnClick(w.disconnect).
+			Style(
+				s.Width(28),
+				s.Height(28),
+				s.Radius(7), controlMotion,
+				s.Align(s.Center),
+				s.Justify(s.Center),
+				s.NoShrink(true),
+				s.Hover(s.Background(colorMutedPillBg)),
+			).
+			Children(func() {
+				ui.Icon(iconPhoneOff).Style(
+					s.FontSize(16), s.TextColor(s.Palette.TextMuted), controlMotion,
+					s.GroupHover(s.TextColor(colorMutedIcon), s.Rotate(-12)), s.GroupPressed(s.Scale(0.9)),
+				)
+			})
 	})
+	w.renderStreamButtons()
+}
+
+var (
+	dockStatusMotion = dockTextMotion(-12)
+	dockNameMotion   = dockTextMotion(12)
+)
+
+func dockTextMotion(y float32) s.Attr {
+	return s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(y)), s.Exit(s.Opacity(0), s.Y(y)))
 }
 
 func (w *Window) renderUserDockRow() {
@@ -209,7 +169,8 @@ func (w *Window) renderUserDockRow() {
 		}
 	}
 
-	ui.Row().Style(
+	hovered := ui.NewSignal(false)
+	ui.Row().OnHover(hovered.Set).Style(
 		s.Width(s.Fill),
 		s.Padding(7, 8),
 		s.Align(s.Center),
@@ -258,13 +219,19 @@ func (w *Window) renderUserDockRow() {
 						s.FontWeight(s.Semibold),
 						s.SingleLine(true),
 					)
-				ui.Text(statusText).
-					TooltipTruncated().
-					Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.TextMuted),
-						s.SingleLine(true),
-					)
+				ui.Box().Style(s.Width(s.Fill), s.Overflow(s.Clip), s.FontSize(11), s.TextColor(s.Palette.TextMuted)).Children(func() {
+					accountName := func() string {
+						if user := w.account.user.Get(); user != nil {
+							return user.Name
+						}
+						return ""
+					}
+					ui.Show(func() bool { return hovered.Get() && accountName() != "" }, func() {
+						ui.Text(accountName).TooltipTruncated().Style(s.SingleLine(true), dockNameMotion)
+					}, func() {
+						ui.Text(statusText).TooltipTruncated().Style(s.SingleLine(true), dockStatusMotion)
+					})
+				})
 			})
 		})
 
@@ -389,6 +356,7 @@ func (w *Window) renderDockAFKControl() {
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
+					chevronMotion,
 					s.Rotate(func() float32 {
 						if w.afkPopoverOpen.Get() {
 							return 180
@@ -415,6 +383,7 @@ func (w *Window) renderDockAFKControl() {
 
 func (w *Window) renderAFKPopover(panel ui.Element) {
 	panel.Style(
+		panelMotion,
 		s.Width(272),
 		s.Padding(8),
 		s.Radius(10),
@@ -646,6 +615,50 @@ type dockAudioControlConfig struct {
 	volumeSig                *ui.Signal[float64]
 }
 
+func renderVoiceIcon(muted *ui.Signal[bool], normal, off *ui.SVG) {
+	sweep := ui.NewAnimated(100, quickMotion)
+	turn := ui.NewAnimated(0, quickMotion)
+	last := muted.Peek()
+	ui.Watch(muted.Get, func(on, _ bool) {
+		if last == on {
+			return
+		}
+		last = on
+		sweep.Jump(0)
+		sweep.Set(100)
+		turn.Play([]ui.Keyframe{
+			{},
+			{At: 90 * time.Millisecond, Value: 12, Ease: ui.EaseOut},
+			{At: 200 * time.Millisecond, Value: -8, Ease: ui.EaseInOut},
+			{At: 340 * time.Millisecond, Value: 0, Ease: ui.EaseOut},
+		})
+	})
+
+	ui.Box().Style(
+		s.Width(16), s.Height(16), s.FontSize(16),
+		s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(s.Palette.Text)),
+		s.When(muted, s.TextColor(colorMutedIcon), s.GroupHover(s.TextColor(colorMutedIcon))),
+		controlMotion, s.GroupPressed(s.Scale(0.9)),
+		ui.LivePose(ui.AnimatedPose{Rotate: turn}),
+	).Children(func() {
+		// The muted glyph is mirrored so the slash sweeps from bottom left to top right.
+		wipe := func(slashed bool) s.Attr {
+			return s.ClipInset(func() s.Inset {
+				on, inset := muted.Get(), sweep.Get()
+				if on == slashed {
+					inset = 100 - inset
+				}
+				if on {
+					return s.Inset{Left: inset, Percent: true}
+				}
+				return s.Inset{Right: inset, Percent: true}
+			})
+		}
+		ui.Icon(normal).Style(wipe(false))
+		ui.Icon(off).Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.ScaleX(-1), wipe(true))
+	})
+}
+
 func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 	label := func() string {
 		return ternaryString(cfg.muted.Get(), cfg.mutedLabel, cfg.unmutedLabel)
@@ -656,9 +669,11 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 		s.Radius(8),
 		s.Align(s.Center),
 		s.NoShrink(true),
-		s.When(cfg.muted, s.Background(colorMutedPillBg)),
+		controlMotion,
+		s.Hover(s.Background(colorRowHoverSoft)),
+		s.When(cfg.muted, s.Background(colorMutedPillBg), s.Hover(s.Background(colorMutedPillBg))),
 	).Children(func() {
-		ui.ToggleBase(cfg.muted).
+		ui.ToggleBase(cfg.muted).Group().
 			Label(label).
 			Tooltip(label).
 			OnChange(cfg.onToggleMuted).
@@ -668,26 +683,13 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				s.Radius(8, 0, 0, 8),
 				s.Align(s.Center),
 				s.Justify(s.Center),
+				controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
+				s.When(cfg.muted, s.Hover(s.Background(colorMutedPillBg))),
 			).
-			Children(func() {
-				ui.Icon(func() *ui.SVG {
-					if cfg.muted.Get() {
-						return cfg.iconMuted
-					}
-					return cfg.iconNormal
-				}).Style(
-					s.FontSize(15),
-					s.TextColor(func() s.Color {
-						if cfg.muted.Get() {
-							return colorMutedIcon
-						}
-						return s.Palette.TextMuted
-					}),
-				)
-			})
+			Children(func() { renderVoiceIcon(cfg.muted, cfg.iconNormal, cfg.iconMuted) })
 
-		ui.Box().Style(s.Width(1), s.Height(16), s.When(cfg.muted, s.Background(colorMutedIcon.Alpha(0.25))))
+		ui.Box().Style(s.Width(1), s.Height(16), controlMotion, s.When(cfg.muted, s.Background(colorMutedIcon.Alpha(0.25))))
 
 		arrow := ui.ButtonBase().
 			Label(cfg.arrowLabel).
@@ -706,12 +708,15 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				s.Radius(0, 8, 8, 0),
 				s.Align(s.Center),
 				s.Justify(s.Center),
+				controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
+				s.When(cfg.muted, s.Hover(s.Background(colorMutedPillBg))),
 				s.When(cfg.device.popoverOpen, s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
+					controlMotion,
 					s.Rotate(func() float32 {
 						if cfg.device.popoverOpen.Get() {
 							return 180
@@ -735,6 +740,7 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 
 func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlConfig) {
 	panel.Style(
+		panelMotion,
 		s.Width(242),
 		s.Padding(6),
 		s.Radius(10),
@@ -809,6 +815,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 
 func (w *Window) renderQuickDeviceSubmenu(panel ui.Element, cfg dockAudioControlConfig) {
 	panel.Style(
+		submenuMotion,
 		s.Width(306),
 		s.MaxHeight(320),
 		s.Padding(6),

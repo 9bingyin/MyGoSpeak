@@ -137,6 +137,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 							s.FontSize(12),
 							s.TextColor(s.Palette.TextMuted),
 							s.NoShrink(true),
+							chevronMotion,
 							s.Rotate(func() float32 {
 								if w.bookmarksExpanded.Get() {
 									return 0
@@ -457,7 +458,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 		})
 		if r.HasChildren() {
 			r.Arrow().Style(s.Width(24), s.Height(30), s.NoShrink(true), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-				ui.Icon(iconChevronRight).Style(s.FontSize(15), s.Rotate(func() float32 {
+				ui.Icon(iconChevronRight).Style(s.FontSize(15), chevronMotion, s.Rotate(func() float32 {
 					if r.Expanded() {
 						return 90
 					}

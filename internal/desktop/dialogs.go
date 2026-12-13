@@ -13,7 +13,7 @@ import (
 
 func (w *Window) renderConnectModal() {
 	ui.Dialog(w.connectForm.open, func(panel ui.Element) {
-		panel.Label("连接服务器")
+		panel.Label("连接服务器").Style(dialogMotion)
 		canSubmit := func() bool {
 			return strings.TrimSpace(w.connectForm.address.Get()) != ""
 		}
@@ -167,10 +167,10 @@ func (w *Window) submitConnectForm() {
 
 func (w *Window) renderChannelPasswordModal() {
 	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
-		panel.Label("加入加密频道")
+		panel.Label("加入受密码保护的频道").Style(dialogMotion)
 		ui.Column().Style(s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("加入加密频道").Style(s.FontSize(17), s.FontWeight(s.Bold))
+				ui.Text("加入受密码保护的频道").Style(s.FontSize(17), s.FontWeight(s.Bold))
 				ui.Text(func() string {
 					return "请输入“" + w.passwordPrompt.channelName.Get() + "”的频道密码。"
 				}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))

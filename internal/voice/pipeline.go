@@ -38,7 +38,7 @@ type VoiceStream interface {
 type Transport interface {
 	ClientID() ts.ClientID
 	OpenVoiceReceiver(opts tsclient.VoiceReceiverOptions) (VoiceStream, error)
-	SendVoice(data []byte, codec ts.Codec, opts tsclient.VoiceOptions) error
+	SendVoiceEncrypted(data []byte, codec ts.Codec) error
 }
 
 type clientTransport struct{ *tsclient.Client }
@@ -705,7 +705,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			return
 		}
 		speaking = false
-		err := transport.SendVoice(nil, codec, tsclient.VoiceOptions{})
+		err := transport.SendVoiceEncrypted(nil, codec)
 		p.setSelfSpeaking(false)
 		if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
 			p.emitError(err)
@@ -745,7 +745,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			stopSpeech()
 			continue
 		}
-		err = transport.SendVoice(frame, codec, tsclient.VoiceOptions{})
+		err = transport.SendVoiceEncrypted(frame, codec)
 		p.sendMu.Unlock()
 		if err != nil {
 			if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {

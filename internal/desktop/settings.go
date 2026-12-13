@@ -99,6 +99,7 @@ func (w *Window) renderSettingsDialog() {
 			s.Background(s.RGBA(0, 0, 0, 0.55)),
 		)
 		panel.Label("设置").Style(
+			dialogMotion,
 			s.Padding(0),
 			s.Width(s.Fill),
 			s.Height(s.Fill),
@@ -333,7 +334,7 @@ func (w *Window) micTestDisabledReason() string {
 	if w.away.Get() {
 		states = append(states, "离开状态")
 	}
-	if w.micMuted.Get() {
+	if w.manualMicMuted.Get() {
 		states = append(states, "闭麦")
 	}
 	if w.speakerMuted.Get() {

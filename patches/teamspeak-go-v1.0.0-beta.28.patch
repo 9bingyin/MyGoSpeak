@@ -1,0 +1,126 @@
+diff --git a/api/client.txt b/api/client.txt
+index 700ef61..1c412d8 100644
+--- a/api/client.txt
++++ b/api/client.txt
+@@ -265,6 +265,7 @@ method (Client) SendPluginCommand(ctx context.Context, name string, data string,
+ method (Client) SendPrivateMessage(ctx context.Context, clid teamspeak.ClientID, message string) error
+ method (Client) SendServerMessage(ctx context.Context, message string) error
+ method (*Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) error
++method (*Client) SendVoiceEncrypted(data []byte, codec teamspeak.Codec) error
+ method (*Client) SendWhisper(data []byte, targets WhisperTargets, codec teamspeak.Codec, _ VoiceOptions) error
+ method (*Client) ServerCapabilities() ServerCapabilities
+ method (*Client) Session() uint64
+diff --git a/client/api.go b/client/api.go
+index 0171de3..90004e0 100644
+--- a/client/api.go
++++ b/client/api.go
+@@ -45,6 +45,18 @@ func (c *Client) SendVoice(data []byte, codec teamspeak.Codec, _ VoiceOptions) e
+ 	return notConnected(h.SendVoicePacket(data, byte(codec)))
+ }
+ 
++// SendVoiceEncrypted is SendVoice with session encryption from the client
++// to the server. It also encrypts the empty frame ending speech. The server
++// decides how it relays voice to listeners; this is not end-to-end encryption.
++func (c *Client) SendVoiceEncrypted(data []byte, codec teamspeak.Codec) error {
++	h := c.connectedHandler()
++	if h == nil {
++		return teamspeak.ErrNotConnected
++	}
++
++	return notConnected(h.SendVoicePacketEncrypted(data, byte(codec)))
++}
++
+ // notConnected reports a send the transport refused for having no open
+ // connection as teamspeak.ErrNotConnected.
+ func notConnected(err error) error {
+diff --git a/client/export_test.go b/client/export_test.go
+index 378e86b..6f9e130 100644
+--- a/client/export_test.go
++++ b/client/export_test.go
+@@ -58,12 +58,7 @@ func (c *Client) KnownClientForTest(id teamspeak.ClientID) (teamspeak.ClientEntr
+ // SendVoiceEncryptedForTest sends a voice frame encrypted instead of in the
+ // clear, to measure how the server treats it.
+ func (c *Client) SendVoiceEncryptedForTest(data []byte, codec teamspeak.Codec) error {
+-	h := c.connectedHandler()
+-	if h == nil {
+-		return teamspeak.ErrNotConnected
+-	}
+-
+-	return h.SendVoicePacketEncrypted(data, byte(codec))
++	return c.SendVoiceEncrypted(data, codec)
+ }
+ 
+ // SeedVoiceCounterForTest sets the next outer id of the Voice or VoiceWhisper
+diff --git a/client/voice_test.go b/client/voice_test.go
+index 6edb4ac..a33ab0b 100644
+--- a/client/voice_test.go
++++ b/client/voice_test.go
+@@ -1,6 +1,7 @@
+ package client
+ 
+ import (
++	"bytes"
+ 	"encoding/binary"
+ 	"errors"
+ 	"strings"
+@@ -8,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	teamspeak "github.com/honeybbq/teamspeak-go"
++	"github.com/honeybbq/teamspeak-go/internal/crypto"
+ 	"github.com/honeybbq/teamspeak-go/internal/transport"
+ )
+ 
+@@ -93,6 +95,52 @@ func newVoiceTestClientWithPipe(t *testing.T) (*Client, *pipePair) {
+ 	return c, server
+ }
+ 
++func TestSendVoiceEncrypted(t *testing.T) {
++	c, peer := newVoiceTestClientWithPipe(t)
++	c.SeedVoiceCounterForTest(false, 65534, 0)
++	oversize := make([]byte, MaxVoiceFrameSize+1)
++	if err := c.SendVoiceEncrypted(oversize, teamspeak.CodecOpusVoice); !errors.Is(err, ErrVoiceFrameTooLarge) {
++		t.Fatalf("oversized frame: %v", err)
++	}
++
++	for i, frame := range []struct {
++		codec teamspeak.Codec
++		data  []byte
++	}{
++		{teamspeak.CodecOpusVoice, []byte{0xf8, 0xff, 0xfe}},
++		{teamspeak.CodecOpusVoice, bytes.Repeat([]byte{0x63}, MaxVoiceFrameSize)},
++		{teamspeak.CodecOpusVoice, nil},
++		{teamspeak.CodecOpusMusic, []byte{0xfc, 0xff, 0xfe}},
++	} {
++		if err := c.SendVoiceEncrypted(frame.data, frame.codec); err != nil {
++			t.Fatal(err)
++		}
++		pkt := readFromPipe(t, peer)
++		id, gen := uint16(65534+i), uint32((65534+i)>>16)
++		if len(pkt) != len(frame.data)+16 || pkt[12] != byte(transport.PacketTypeVoice) || binary.BigEndian.Uint16(pkt[8:10]) != id {
++			t.Fatalf("frame %d: unexpected header or size: %x", i, pkt)
++		}
++
++		key, nonce := c.handler.TsCrypt.GetKeyNonce(false, id, gen, byte(transport.PacketTypeVoice), false)
++		eax, err := crypto.NewEAX(key)
++		crypto.ReleaseKeyBuffer(key)
++		if err != nil {
++			t.Fatal(err)
++		}
++		data, err := eax.Decrypt(nonce, pkt[8:13], pkt[13:], pkt[:8])
++		if err != nil {
++			t.Fatal(err)
++		}
++		if binary.BigEndian.Uint16(data) != id || data[2] != byte(frame.codec) || !bytes.Equal(data[3:], frame.data) {
++			t.Fatalf("frame %d: unexpected decrypted payload: %x", i, data)
++		}
++		pkt[13] ^= 1
++		if _, err := eax.Decrypt(nonce, pkt[8:13], pkt[13:], pkt[:8]); err == nil {
++			t.Fatal("accepted a modified voice packet")
++		}
++	}
++}
++
+ func TestSendVoice_MaxFrameSizeAndEmptyFrame(t *testing.T) {
+ 	if MaxVoiceFrameSize != 484 {
+ 		t.Fatalf("MaxVoiceFrameSize = %d, want 484", MaxVoiceFrameSize)

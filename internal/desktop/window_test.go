@@ -229,6 +229,9 @@ func (f *fakeService) SetMicrophoneMuted(_ context.Context, muted bool) error {
 	f.micChanges = append(f.micChanges, muted)
 	snap := f.snapshot
 	snap.MicrophoneMuted = muted
+	if !muted {
+		snap.SpeakerMuted = false
+	}
 	f.mu.Unlock()
 
 	f.publish(snap)
@@ -330,6 +333,33 @@ func TestWindowPreferencesSurviveRestart(t *testing.T) {
 	}
 	if snap := svc.Snapshot(); !snap.MicrophoneMuted || !snap.SpeakerMuted || snap.Away {
 		t.Fatal("expected only manual mute settings to survive restart")
+	}
+}
+
+func TestWindowSpeakerMuteDoesNotPersistAsManualMute(t *testing.T) {
+	store := storage.NewProfileStore(t.TempDir(), nil)
+	w, tt, flush := newTestHarness(t, teamspeak.NewSession(nil), store)
+	if err := tt.Click("静音"); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "speaker muted", func() bool { return w.snapshot.Peek().SpeakerMuted })
+	if _, ok := tt.Find("取消闭麦"); !ok || !w.outgoingMuted() {
+		t.Fatal("speaker mute did not mute the microphone")
+	}
+	prefs, err := store.LoadPreferences()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prefs.SpeakerMuted || prefs.MicrophoneMuted {
+		t.Fatalf("saved speaker=%v, manual mic=%v", prefs.SpeakerMuted, prefs.MicrophoneMuted)
+	}
+	if err := tt.Click("取消闭麦"); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "speaker restored", func() bool { return !w.snapshot.Peek().SpeakerMuted })
+	tt.Advance(time.Second)
+	if w.outgoingMuted() || w.speakerMuted.Peek() || tt.Animating() {
+		t.Fatal("unmuting did not settle with both controls on")
 	}
 }
 
@@ -1435,6 +1465,75 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	flush()
 	if _, ok := tester.Find("已闭麦"); !ok {
 		t.Fatalf("expected dock status subtitle to reflect muted state")
+	}
+}
+
+func TestVoiceLatencyGrades(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int
+		want string
+	}{
+		{99, "极佳"}, {100, "良好"}, {149, "良好"}, {150, "一般"},
+		{299, "一般"}, {300, "较差"}, {400, "较差"}, {401, "极差"},
+	} {
+		if got := latencyQuality(time.Duration(tc.ms) * time.Millisecond); got.label != tc.want {
+			t.Errorf("%d ms: got %s, want %s", tc.ms, got.label, tc.want)
+		}
+	}
+}
+
+func TestVoiceEncryptionPolicy(t *testing.T) {
+	perChannel := ts.CodecEncryptionModePerChannel
+	for _, tc := range []struct {
+		mode  *ts.CodecEncryptionMode
+		plain *bool
+		want  voiceEncryption
+	}{
+		{nil, new(false), voiceEncryption{"未知", false}},
+		{&perChannel, nil, voiceEncryption{"未知", false}},
+		{&perChannel, new(true), voiceEncryption{"关闭", false}},
+		{&perChannel, new(false), voiceEncryption{"开启", true}},
+		{new(ts.CodecEncryptionModeForcedOn), new(true), voiceEncryption{"服务器强制开启", true}},
+		{new(ts.CodecEncryptionModeForcedOff), new(false), voiceEncryption{"服务器强制关闭", false}},
+	} {
+		if got := voiceEncryptionPolicy(tc.mode, tc.plain); got != tc.want {
+			t.Errorf("policy: got %+v, want %+v", got, tc.want)
+		}
+	}
+}
+
+func TestWindowVoiceDetails(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, HasRoundTrip: true, RoundTrip: 320 * time.Millisecond}
+	snap.View.Server.CodecEncryptionMode = new(ts.CodecEncryptionModeForcedOn)
+	svc := newFakeService(snap)
+	_, tt, flush := newTestHarness(t, svc, nil)
+	if err := tt.Hover("语音已连接"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if _, ok := tt.Find("语音已连接"); ok {
+		t.Fatal("connected label did not roll away")
+	}
+	if err := tt.Click("语音详情"); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"一般", "160.0 ms", "320.0 ms", "频道加密策略：服务器强制开启", "语音上行已加密（客户端至服务器）"} {
+		if _, ok := tt.Find(label); !ok {
+			t.Errorf("missing %q in voice details", label)
+		}
+	}
+	snap.HasRoundTrip = false
+	svc.publish(snap)
+	tt.Advance(6 * time.Second)
+	if _, ok := tt.Find("等待采样"); !ok {
+		t.Fatal("stale latency after measurements stopped")
+	}
+	snap.Status = ts.StatusDisconnected
+	svc.publish(snap)
+	flush()
+	tt.Advance(time.Second)
+	if _, ok := tt.Find("语音详情"); ok || tt.Animating() {
+		t.Fatal("voice details did not close on disconnect")
 	}
 }
 

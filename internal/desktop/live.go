@@ -220,7 +220,7 @@ func (w *Window) renderStreamButtons() {
 					return
 				}
 				w.video.picker.Set(newSourcePicker(camera, w.video.settings.Peek()))
-			}).Style(s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)), s.When(disabled, s.Opacity(0.45)), s.When(active, s.Background(colorOnlineGreen.Alpha(0.16)))).Children(func() {
+			}).Style(controlMotion, s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)), s.When(disabled, s.Opacity(0.45)), s.When(active, s.Background(colorOnlineGreen.Alpha(0.16)))).Children(func() {
 				ui.Icon(icon).Style(s.FontSize(18), s.TextColor(s.Palette.Text), s.When(active, s.TextColor(colorOnlineGreen)))
 			})
 		}
