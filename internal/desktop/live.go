@@ -59,6 +59,9 @@ type watchRequest struct {
 
 func (w *Window) stopLive() {
 	if active := w.video.current.Peek(); active != nil {
+		if active.publishing && active.ready.Peek() && !w.closed.Load() {
+			w.sounds.notify(ternaryString(active.camera, "camera_off", "stream_ended"))
+		}
 		active.cancel()
 		w.video.current.Set(nil)
 		w.video.pending.Set(nil)
@@ -107,13 +110,24 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 		defer cancel()
 		var err error
 		if config != nil {
-			err = session.display.Publish(ctx, streams, *config, live.Events{Started: func() {
-				w.dispatch(func() {
-					if w.video.current.Peek() == session {
-						session.ready.Set(true)
-					}
-				})
-			}, Approve: w.approveViewer})
+			err = session.display.Publish(ctx, streams, *config, live.Events{
+				Approve: w.approveViewer,
+				Started: func() {
+					w.dispatch(func() {
+						if w.video.current.Peek() == session {
+							session.ready.Set(true)
+							w.sounds.notify(ternaryString(session.camera, "camera_on", "stream_started"))
+						}
+					})
+				},
+				ViewerChanged: func(joined bool) {
+					w.dispatch(func() {
+						if w.video.current.Peek() == session {
+							w.sounds.notify(ternaryString(joined, "stream_user_joined", "stream_user_left"))
+						}
+					})
+				},
+			})
 		} else {
 			err = session.display.Watch(ctx, streams, info, settings, player)
 		}

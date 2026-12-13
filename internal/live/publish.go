@@ -15,8 +15,9 @@ import (
 )
 
 type Events struct {
-	Started func()
-	Approve func(context.Context, stream.Viewer) bool
+	Started       func()
+	Approve       func(context.Context, stream.Viewer) bool
+	ViewerChanged func(joined bool)
 }
 
 func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
@@ -191,6 +192,18 @@ published:
 		d.Debug.printf("stream=%s ended: %+v", pub.ID(), ev)
 		stop(context.Canceled)
 	})
+	if events.ViewerChanged != nil {
+		defer s.OnViewerJoined(func(ev stream.ViewerEvent) {
+			if ev.Info.ID == pub.ID() {
+				events.ViewerChanged(true)
+			}
+		})()
+		defer s.OnViewerLeft(func(ev stream.ViewerEvent) {
+			if ev.Info.ID == pub.ID() {
+				events.ViewerChanged(false)
+			}
+		})()
+	}
 	slots := make(chan struct{}, max(1, c.Limit))
 	offRequest := pub.OnRequest(func(r *stream.JoinRequest) {
 		go func() {

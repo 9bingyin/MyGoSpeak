@@ -19,6 +19,7 @@ const (
 	settingsTabIdentity   = "identity"
 	settingsTabVoice      = "voice"
 	settingsTabVideo      = "video"
+	settingsTabSounds     = "sounds"
 	settingsTabAppearance = "appearance"
 	settingsTabDebug      = "debug"
 	settingsTabAbout      = "about"
@@ -64,6 +65,7 @@ var settingsNavItems = []settingsNavItem{
 		keywords: "语音 音频 麦克风 扬声器 输入 输出 音量 调试 监听 增益 dB RNNoise DeepFilterNet 3 DFN3 WebRTC 降噪 噪音 抑制 回声 消除 抵消 平衡 响度 voice audio mic speaker LUFS",
 	},
 	{id: settingsTabVideo, group: "音频与体验", label: "视频", icon: iconCamera, keywords: "直播 屏幕共享 硬件加速 编码 解码 H264 HEVC AV1"},
+	{id: settingsTabSounds, group: "音频与体验", label: "提示音", icon: iconMusic, keywords: "音效 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"},
 	{
 		id:       settingsTabAppearance,
 		group:    "音频与体验",
@@ -244,6 +246,8 @@ func (w *Window) renderSettingsContent() {
 							w.renderIdentityTab()
 						case settingsTabVideo:
 							w.renderVideoSettings()
+						case settingsTabSounds:
+							w.sounds.renderSettings()
 						case settingsTabAppearance:
 							w.renderSettingsAppearanceTab()
 						case settingsTabAbout:

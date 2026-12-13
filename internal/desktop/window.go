@@ -208,6 +208,7 @@ type Window struct {
 	passwordPrompt       passwordPromptState
 	deleteConfirm        deleteBookmarkState
 	settings             settingsState
+	sounds               soundEffects
 	appAudio             appAudioPopoverState
 	deviceListGen        uint64
 	audioApplyMu         sync.Mutex
@@ -313,6 +314,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 	}
 
 	w.video = newVideoState()
+	w.sounds = soundEffects{disabled: ui.NewSet[string](), play: w.playSound}
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
 	if store != nil {
 		w.loadPreferences()
@@ -359,8 +361,12 @@ func (w *Window) Close() {
 	if w.flushPreferences != nil {
 		w.flushPreferences()
 	}
-	w.stopLive()
 	w.closed.Store(true)
+	if w.sounds.player != nil {
+		w.sounds.player.Stop()
+		w.sounds.player = nil
+	}
+	w.stopLive()
 	w.cancel()
 	w.audioApplyWG.Wait()
 	if w.audioService != nil {
@@ -579,6 +585,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	previous := w.snapshot.Peek()
 	newSession := snap.SessionGen != previous.SessionGen
 	newConnection := newSession || snap.ConnectionID != previous.ConnectionID
+	if w.mounted {
+		w.sounds.onSnapshot(previous, snap, newConnection)
+	}
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
 		w.stopLive()
 		w.video.picker.Set(nil)
@@ -610,10 +619,19 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		for start > 0 && snap.Messages[start-1].ID > lastID {
 			start--
 		}
+		var incoming, poke bool
 		for _, msg := range snap.Messages[start:] {
 			if msg.Poke {
 				ui.Current().AddToast(ui.Toast{Title: msg.Body})
+				poke = true
+			} else if !msg.System && msg.SenderID != snap.SelfID {
+				incoming = true
 			}
+		}
+		if poke {
+			w.sounds.notify("mention1")
+		} else if incoming {
+			w.sounds.notify("message1")
 		}
 	}
 	w.snapshot.Set(snap)
@@ -911,6 +929,7 @@ func (w *Window) loadPreferences() {
 		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
 	}
 	w.memberVolumes.Set(prefs.MemberVolumes)
+	w.sounds.disabled.Replace(prefs.DisabledSounds...)
 	w.sidebarOpen.Set(!prefs.SidebarHidden)
 	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
 	// Apply manual mute before the first connection can start capturing audio.
@@ -935,6 +954,7 @@ func (w *Window) watchPreferences() {
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
 			MicrophoneMuted:    w.micMuted.Get(),
 			SpeakerMuted:       w.speakerMuted.Get(),
+			DisabledSounds:     w.sounds.disabled.Keys(),
 		}
 	}, func(next, prev storage.Preferences) {
 		if first {

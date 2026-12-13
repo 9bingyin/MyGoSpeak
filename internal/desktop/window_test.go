@@ -275,6 +275,7 @@ func newTestHarness(t *testing.T, svc Service, bookmarks *storage.ProfileStore) 
 	t.Helper()
 	var post func(func())
 	win := NewWindow(svc, bookmarks, func(fn func()) { post(fn) })
+	win.sounds.play = func(string) {}
 	tester := ui.NewTester(func() {
 		post = ui.Current().Post
 		win.View()
@@ -640,6 +641,48 @@ func (f *fakeAudioSettingsService) SetAppAudioCallback(fn func(string)) {
 	f.mu.Lock()
 	f.appAudioCb = fn
 	f.mu.Unlock()
+}
+
+func TestNotificationSounds(t *testing.T) {
+	for _, effect := range soundList {
+		sound, err := decodeSound(effect.id)
+		if err != nil || sound.Duration() <= 0 {
+			t.Fatalf("decode %s: %v", effect.id, err)
+		}
+	}
+	store := storage.NewProfileStore(t.TempDir(), nil)
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfID: 1}
+	svc := newFakeService(snap)
+	w, tester, flush := newTestHarness(t, svc, store)
+	var played []string
+	w.sounds.play = func(id string) { played = append(played, id) }
+	w.showSettings(settingsTabSounds)
+	flush()
+	for _, label := range []string{"启用麦克风静音提示音", "预览麦克风静音", "更多音效"} {
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := tester.Find("预览语音连接成功"); !ok {
+		t.Fatal("missing expanded sound controls")
+	}
+	snap.MicrophoneMuted = true
+	snap.Messages = []teamspeak.ChatMessage{{ID: 1, SenderID: 1}, {ID: 2, System: true}}
+	svc.publish(snap)
+	flush()
+	snap.Messages = append(snap.Messages, teamspeak.ChatMessage{ID: 3, SenderID: 2, Body: "hello"})
+	svc.publish(snap)
+	flush()
+	snap.MicrophoneMuted = false
+	svc.publish(snap)
+	flush()
+	if !slices.Equal(played, []string{"mute", "message1", "unmute"}) {
+		t.Fatalf("unexpected sounds: %v", played)
+	}
+	prefs, err := store.LoadPreferences()
+	if err != nil || !slices.Equal(prefs.DisabledSounds, []string{"mute"}) {
+		t.Fatalf("disabled sounds: %v, %v", prefs.DisabledSounds, err)
+	}
 }
 
 func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {

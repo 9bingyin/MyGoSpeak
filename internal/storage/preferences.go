@@ -24,6 +24,7 @@ type Preferences struct {
 	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
 	MicrophoneMuted    bool                    `json:"microphone_muted"`
 	SpeakerMuted       bool                    `json:"speaker_muted"`
+	DisabledSounds     []string                `json:"disabled_sounds,omitempty"`
 }
 
 func (s *ProfileStore) LoadPreferences() (Preferences, error) {
