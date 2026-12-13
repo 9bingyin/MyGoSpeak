@@ -43,6 +43,8 @@ type publishEncoder struct {
 	headers                  parameterSets
 	ready                    bool
 	lastOutput, keyRequested time.Time
+	lastReport               time.Time
+	frames                   int
 }
 
 func (e *publishEncoder) close() {
@@ -50,6 +52,7 @@ func (e *publishEncoder) close() {
 		_ = e.enc.Close()
 		e.enc = nil
 		e.input.pixels = nil
+		e.headers = parameterSets{}
 	}
 }
 
@@ -63,7 +66,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 				}
 				return nil, fmt.Errorf("无法编码 %s：%w", e.settings.Codec, err)
 			}
-			e.name, e.candidates = e.candidates[0], e.candidates[1:]
+			e.name = e.candidates[0]
 			e.log("opening encoder=%s %dx%d@%d", e.name, f.Width, f.Height, e.settings.FPS)
 			e.enc, err = e.engine.OpenVideoEncoder(liveengine.VideoEncoderConfig{
 				Codec: e.settings.Codec, Backend: e.name, Width: f.Width, Height: f.Height,
@@ -71,6 +74,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 			})
 			if err != nil {
 				e.enc = nil
+				e.candidates = e.candidates[1:]
 				e.log("encoder=%s open: %v", e.name, err)
 				continue
 			}
@@ -82,6 +86,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 			e.headers = parameterSets{}
 			e.ready = false
 			e.lastOutput, e.keyRequested = now, now
+			e.lastReport, e.frames = now, 0
 			force = true
 		}
 		if force && e.keyRequested.IsZero() {
@@ -103,11 +108,17 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 				}
 			}
 			if now.Sub(e.lastOutput) < 2*time.Second && (e.keyRequested.IsZero() || now.Sub(e.keyRequested) < 3*time.Second) {
+				e.frames += len(out)
+				if elapsed := now.Sub(e.lastReport); elapsed >= 5*time.Second {
+					e.log("encoder=%s output=%.1ffps size=%dx%d", e.name, float64(e.frames)/elapsed.Seconds(), f.Width, f.Height)
+					e.lastReport, e.frames = now, 0
+				}
 				return out, nil
 			}
 			err = errors.New("编码器未及时输出可解码的关键帧")
 		}
 		e.log("encoder=%s failed: %v", e.name, err)
+		e.candidates = e.candidates[1:]
 		e.close()
 	}
 }

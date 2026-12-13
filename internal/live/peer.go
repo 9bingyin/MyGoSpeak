@@ -135,7 +135,7 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 			deadline.Stop()
 			for _, sender := range pc.GetSenders() {
 				if video, ok := sender.Track().(*peerVideo); ok {
-					video.requestKeyframe(video.keyframeTrackIndex())
+					video.requestKeyframe(video.trackIndex())
 				}
 			}
 		case webrtc.PeerConnectionStateFailed:
@@ -216,7 +216,7 @@ func (log DebugLog) closePeer(p *stream.Peer) {
 
 func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 	var lastReport time.Time
-	var lastFrames, lastH264 uint64
+	var lastFrames uint64
 	track := sender.Track()
 	video, _ := track.(*peerVideo)
 	for {
@@ -233,15 +233,13 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 				now := time.Now()
 				detail := ""
 				if video != nil {
-					frames, h264 := video.frames.Load(), video.h264Frames.Load()
+					idx := video.trackIndex()
+					frames := video.frames[idx].Load()
 					if !lastReport.IsZero() {
 						seconds := now.Sub(lastReport).Seconds()
-						detail = fmt.Sprintf(" %s=%.1ffps", video.codecs[0], float64(frames-lastFrames)/seconds)
-						if video.viewers.Load() > 0 {
-							detail += fmt.Sprintf(" H264=%.1ffps", float64(h264-lastH264)/seconds)
-						}
+						detail = fmt.Sprintf(" %s=%.1ffps", video.codecs[idx], float64(frames-lastFrames)/seconds)
 					}
-					lastFrames, lastH264 = frames, h264
+					lastFrames = frames
 					ice := sender.Transport().ICETransport()
 					if stats, ok := ice.GetSelectedCandidatePairStats(); ok && stats.CurrentRoundTripTime > 0 {
 						detail += fmt.Sprintf(" iceRTT=%.2fms", stats.CurrentRoundTripTime*1000)
@@ -252,7 +250,7 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 				lastReport = now
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				if video != nil {
-					video.requestKeyframe(video.keyframeTrackIndex())
+					video.requestKeyframe(video.trackIndex())
 				}
 			}
 		}

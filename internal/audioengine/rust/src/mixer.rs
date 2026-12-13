@@ -1,12 +1,13 @@
-use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use std::time::{Duration, SystemTime};
 
 use opus2::{Channels, packet};
 
 use crate::codec::{VoiceDecoder, has_fec};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::jitter::{AdaptiveJitterBuffer, MAX_RECV_OPUS_BYTES, PopAction, PushOutcome};
-use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, SpeakerLeveler};
+use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, MAX_GAIN_DB, MIN_GAIN_DB, SpeakerLeveler};
+use crate::mygo::{SpeakerGain, SpeakerLevel};
 use crate::stats::AtomicStats;
 
 const MAX_PCM_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12;
@@ -14,13 +15,20 @@ pub const TRACK_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_PRUNE_SAMPLES: usize =
     TARGET_SAMPLE_RATE as usize * TRACK_IDLE_TIMEOUT.as_secs() as usize;
 
+impl SpeakerGain {
+    pub const UNITY: Self = Self {
+        volume: 1.0,
+        level_key: 0,
+    };
+}
+
 struct SpeakerTrack {
     pcm_queue: VecDeque<[f32; 2]>,
     jitter: AdaptiveJitterBuffer,
     decoder: Option<VoiceDecoder>,
     packet_scratch: [u8; MAX_RECV_OPUS_BYTES],
     idle_samples: usize,
-    gain: f32,
+    gain: SpeakerGain,
 }
 
 impl SpeakerTrack {
@@ -31,7 +39,7 @@ impl SpeakerTrack {
             decoder: None,
             packet_scratch: [0; MAX_RECV_OPUS_BYTES],
             idle_samples: 0,
-            gain: 1.0,
+            gain: SpeakerGain::UNITY,
         }
     }
 
@@ -39,7 +47,7 @@ impl SpeakerTrack {
         &mut self,
         needed: usize,
         key: u64,
-        levelers: &mut HashMap<u64, SpeakerLeveler>,
+        levelers: &mut SpeakerLevels,
         target: Option<f64>,
         stats: &AtomicStats,
     ) {
@@ -49,6 +57,9 @@ impl SpeakerTrack {
                 PopAction::EndOfSpeech => {
                     if let Some(dec) = self.decoder.as_mut() {
                         let _ = dec.reset();
+                    }
+                    if let Some((_, leveler)) = levelers.active.get_mut(&key) {
+                        leveler.end_talkspurt();
                     }
                     break;
                 }
@@ -88,7 +99,7 @@ impl SpeakerTrack {
                 FrameKind::Plc => stats.inc_frame_plc(),
                 FrameKind::Normal => (),
             }
-            apply_level(levelers, key, samples, channels, kind, target);
+            levelers.apply(key, self.gain.level_key, samples, channels, kind, target);
             if channels == Channels::Stereo {
                 self.pcm_queue
                     .extend(samples.as_chunks::<2>().0.iter().copied());
@@ -99,24 +110,81 @@ impl SpeakerTrack {
     }
 }
 
-fn apply_level(
-    levelers: &mut HashMap<u64, SpeakerLeveler>,
-    key: u64,
-    samples: &mut [f32],
-    channels: Channels,
-    kind: FrameKind,
-    target: Option<f64>,
-) {
-    if let Some(lufs) = target.filter(|_| channels == Channels::Mono) {
-        levelers
-            .entry(key)
-            .or_insert_with(SpeakerLeveler::new)
-            .process_in_place(samples, kind, lufs);
-    } else if levelers
-        .get_mut(&key)
-        .is_some_and(|previous| previous.release_voice_gain(samples, channels as usize))
-    {
-        levelers.remove(&key);
+const GAIN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const MAX_REMEMBERED_GAINS: usize = 256;
+
+impl SpeakerLevel {
+    fn valid_at(&self, now: SystemTime) -> bool {
+        self.level_key != 0
+            && (MIN_GAIN_DB..=MAX_GAIN_DB).contains(&self.gain_db)
+            && now
+                .duration_since(self.learned_at)
+                .is_ok_and(|age| age < GAIN_TTL)
+    }
+}
+
+#[derive(Default)]
+struct SpeakerLevels {
+    active: HashMap<u64, (u64, SpeakerLeveler)>,
+    remembered: HashMap<u64, SpeakerLevel>,
+}
+
+impl SpeakerLevels {
+    fn apply(
+        &mut self,
+        key: u64,
+        level_key: u64,
+        samples: &mut [f32],
+        channels: Channels,
+        kind: FrameKind,
+        target: Option<f64>,
+    ) {
+        let entry = self.active.entry(key);
+        let Some(lufs) = target.filter(|_| channels == Channels::Mono) else {
+            if let Entry::Occupied(mut active) = entry {
+                let (id, leveler) = active.get_mut();
+                if *id != level_key || leveler.release_voice_gain(samples, channels as usize) {
+                    active.remove();
+                }
+            }
+            return;
+        };
+        let (_, leveler) = match entry {
+            Entry::Occupied(active) if active.get().0 == level_key => active.into_mut(),
+            slot => {
+                let previous = self
+                    .remembered
+                    .get(&level_key)
+                    .filter(|level| level.valid_at(SystemTime::now()))
+                    .map(|level| level.gain_db);
+                slot.insert_entry((level_key, SpeakerLeveler::new(previous)))
+                    .into_mut()
+            }
+        };
+        leveler.process_in_place(samples, kind, lufs);
+        if level_key == 0 || kind != FrameKind::Normal {
+            return;
+        }
+        let Some(gain) = leveler.learned_gain_db() else {
+            return;
+        };
+        self.remembered.insert(
+            level_key,
+            SpeakerLevel {
+                level_key,
+                gain_db: gain,
+                learned_at: SystemTime::now(),
+            },
+        );
+        if self.remembered.len() > MAX_REMEMBERED_GAINS {
+            if let Some((&oldest, _)) = self
+                .remembered
+                .iter()
+                .min_by_key(|(_, level)| level.learned_at)
+            {
+                self.remembered.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -126,7 +194,7 @@ fn apply_level(
 /// and gain persist across speech pauses rather than resetting every 2 seconds.
 pub struct SpeakerMixer {
     tracks: HashMap<u64, Box<SpeakerTrack>>,
-    levelers: HashMap<u64, SpeakerLeveler>,
+    levelers: SpeakerLevels,
     pub target_lufs: f64,
     bus_limiter: BusLimiter,
 }
@@ -135,10 +203,28 @@ impl SpeakerMixer {
     pub fn new() -> Self {
         Self {
             tracks: HashMap::new(),
-            levelers: HashMap::new(),
+            levelers: SpeakerLevels::default(),
             target_lufs: DEFAULT_TARGET_LUFS,
             bus_limiter: BusLimiter::new(),
         }
+    }
+
+    pub fn restore_speaker_levels(&mut self, levels: Vec<SpeakerLevel>) {
+        let now = SystemTime::now();
+        self.levelers.remembered = levels
+            .into_iter()
+            .filter(|level| level.valid_at(now))
+            .take(MAX_REMEMBERED_GAINS)
+            .map(|level| (level.level_key, level))
+            .collect();
+    }
+
+    pub fn speaker_levels(&mut self) -> Vec<SpeakerLevel> {
+        let now = SystemTime::now();
+        self.levelers
+            .remembered
+            .retain(|_, level| level.valid_at(now));
+        self.levelers.remembered.values().cloned().collect()
     }
 
     pub fn is_idle(&self) -> bool {
@@ -158,7 +244,7 @@ impl SpeakerMixer {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
-        gain: f32,
+        gain: SpeakerGain,
         packet: &[u8],
         stats: &AtomicStats,
     ) {
@@ -175,6 +261,9 @@ impl SpeakerMixer {
             .tracks
             .entry(speaker_key)
             .or_insert_with(|| Box::new(SpeakerTrack::new()));
+        if track.gain.level_key != 0 && track.gain.level_key != gain.level_key {
+            **track = SpeakerTrack::new();
+        }
         track.idle_samples = 0;
         track.gain = gain;
         let outcome = track.jitter.push(seq, packet, arrival_us);
@@ -185,9 +274,9 @@ impl SpeakerMixer {
         if samples.is_empty() {
             return;
         }
-        apply_level(
-            &mut self.levelers,
+        self.levelers.apply(
             speaker_key,
+            0,
             samples,
             Channels::Mono,
             FrameKind::Normal,
@@ -207,7 +296,7 @@ impl SpeakerMixer {
 
     pub fn remove_speaker(&mut self, speaker_key: u64) {
         self.tracks.remove(&speaker_key);
-        self.levelers.remove(&speaker_key);
+        self.levelers.active.remove(&speaker_key);
     }
 
     pub fn has_tracks(&self) -> bool {
@@ -216,11 +305,14 @@ impl SpeakerMixer {
 
     pub fn clear_tracks(&mut self) {
         self.tracks.clear();
+        for (_, leveler) in self.levelers.active.values_mut() {
+            leveler.end_talkspurt();
+        }
     }
 
     pub fn clear(&mut self) {
-        self.clear_tracks();
-        self.levelers = HashMap::new();
+        self.tracks.clear();
+        self.levelers.active.clear();
         self.bus_limiter = BusLimiter::new();
     }
 
@@ -275,8 +367,8 @@ impl SpeakerMixer {
                     .as_ref()
                     .is_none_or(|d| d.channels == Channels::Mono)
             {
-                if let Some(leveler) = levelers.get(&key) {
-                    gain_sum += leveler.gain_db;
+                if let Some((_, leveler)) = levelers.active.get(&key) {
+                    gain_sum += leveler.playback_gain_db();
                     voices += 1;
                 }
             }
@@ -284,9 +376,10 @@ impl SpeakerMixer {
             if muted {
                 track.pcm_queue.drain(..available);
             } else {
+                let volume = track.gain.volume as f32;
                 for (dst, sample) in out.iter_mut().zip(track.pcm_queue.drain(..available)) {
-                    dst[0] += sample[0] * track.gain;
-                    dst[1] += sample[1] * track.gain;
+                    dst[0] += sample[0] * volume;
+                    dst[1] += sample[1] * volume;
                 }
             }
 
@@ -330,6 +423,8 @@ impl SpeakerMixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
+    use std::f32::consts::TAU;
 
     #[test]
     fn mix_combines_multiple_speakers() {
@@ -356,7 +451,7 @@ mod tests {
             for _ in 0..50 {
                 mixer.push_pcm(1, &mut [0.025; 960], true);
                 for track in mixer.tracks.values_mut() {
-                    track.gain = gain;
+                    track.gain.volume = gain;
                 }
                 mixer.mix_into(&mut out, false, true, 1.0, &stats);
             }
@@ -383,6 +478,111 @@ mod tests {
         assert!(out.as_flattened().iter().all(|&v| v == 0.0));
     }
 
+    fn quiet_speech(idx: usize) -> Vec<f32> {
+        let base = idx * FRAME_SAMPLES;
+        (0..FRAME_SAMPLES)
+            .map(|i| {
+                let t = (base + i) as f32 / TARGET_SAMPLE_RATE as f32;
+                let f0 = 160.0 + 15.0 * (TAU * 3.0 * t).sin();
+                0.015
+                    * (0.6 * (TAU * f0 * t).sin()
+                        + 0.3 * (TAU * 2.0 * f0 * t).sin()
+                        + 0.15 * (TAU * 3.0 * f0 * t).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loud_onset_is_controlled_before_mixing_after_quiet_speech() {
+        let mut mixer = SpeakerMixer::new();
+        let stats = AtomicStats::new();
+        let mut out = [[0.0; 2]; FRAME_SAMPLES];
+        for idx in 0..200 {
+            mixer.push_pcm(1, &mut quiet_speech(idx), true);
+            mixer.mix_into(&mut out, false, true, 1.0, &stats);
+        }
+        assert!(mixer.levelers.active[&1].1.gain_db > 18.0);
+        mixer.clear_tracks();
+
+        for idx in 0..10 {
+            let mut loud = quiet_speech(idx);
+            for sample in &mut loud {
+                *sample *= 48.0;
+            }
+            mixer.push_pcm(1, &mut loud, true);
+            mixer.push_pcm(2, &mut [0.05; FRAME_SAMPLES], false);
+            mixer.mix_into(&mut out, false, true, 1.0, &stats);
+            let rms = crate::dsp::rms_dbfs(&loud);
+            assert!(rms <= -11.9, "frame {idx}: {rms:.1} dBFS");
+            for (frame, sample) in out.iter().zip(loud) {
+                assert!((frame[0] - sample - 0.05).abs() < 1e-6);
+            }
+        }
+        mixer.clear_tracks();
+        assert!(mixer.levelers.active[&1].1.playback_gain_db() > 16.0);
+    }
+
+    #[test]
+    fn learned_gain_follows_member_across_track_changes_and_expires()
+    -> Result<(), crate::error::AudioError> {
+        let mut encoder = VoiceEncoder::new()?;
+        let mut packet = [0; MAX_OPUS_FRAME_BYTES];
+        let mut packets = Vec::new();
+        for idx in 0..100 {
+            let len = encoder.encode_frame(&quiet_speech(idx), &mut packet)?;
+            packets.push(packet[..len].to_vec());
+        }
+        let mut mixer = SpeakerMixer::new();
+        let feed = |mixer: &mut SpeakerMixer, track, level_key, frames| {
+            let stats = AtomicStats::new();
+            stats.set_enabled(true);
+            let gain = SpeakerGain {
+                level_key,
+                ..SpeakerGain::UNITY
+            };
+            let mut out = [[0.0; 2]; FRAME_SAMPLES];
+            for (idx, packet) in packets[..frames].iter().enumerate() {
+                mixer.push_opus(
+                    track,
+                    idx as u16,
+                    idx as i64 * 20_000,
+                    gain.clone(),
+                    packet,
+                    &stats,
+                );
+                mixer.mix_into(&mut out, false, true, 1.0, &stats);
+            }
+            assert!(out.as_flattened().iter().any(|&s| s != 0.0));
+            let Some(gain) = stats.snapshot().mean_gain_db else {
+                panic!("missing playback gain for member {level_key}");
+            };
+            gain
+        };
+        let learned = feed(&mut mixer, 1, 42, 100);
+        mixer.remove_speaker(1);
+        let resumed = feed(&mut mixer, 2, 42, 15);
+        assert!(
+            resumed > 8.0 && resumed <= learned + 2.0,
+            "{learned} -> {resumed}"
+        );
+        assert!(feed(&mut mixer, 2, 43, 15) < 2.0);
+        mixer.clear();
+        assert!(feed(&mut mixer, 3, 42, 15) > 8.0);
+        let mut saved = mixer.speaker_levels();
+        assert_eq!(saved.len(), 1);
+        saved[0].learned_at -= Duration::from_secs(6 * 24 * 60 * 60);
+        let mut restarted = SpeakerMixer::new();
+        restarted.restore_speaker_levels(saved.clone());
+        assert!(feed(&mut restarted, 4, 42, 15) > 8.0);
+        assert_eq!(restarted.speaker_levels(), saved);
+        saved[0].learned_at -= Duration::from_secs(24 * 60 * 60);
+        restarted.clear();
+        restarted.restore_speaker_levels(saved);
+        assert!(restarted.speaker_levels().is_empty());
+        assert!(feed(&mut restarted, 5, 42, 15) < 2.0);
+        Ok(())
+    }
+
     #[test]
     fn leveler_state_persists_across_long_idle_pauses() {
         let mut mixer = SpeakerMixer::new();
@@ -390,31 +590,19 @@ mod tests {
         let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
 
         stats.set_enabled(true);
-        // Feed quiet speech-like signal for ~2s so leveler learns positive boost.
         for idx in 0..100 {
-            let base = idx * FRAME_SAMPLES;
-            let mut pcm: Vec<f32> = (0..FRAME_SAMPLES)
-                .map(|i| {
-                    let t = (base + i) as f32 / TARGET_SAMPLE_RATE as f32;
-                    let f0 = 160.0 + 15.0 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
-                    0.015
-                        * (0.6 * (2.0 * std::f32::consts::PI * f0 * t).sin()
-                            + 0.3 * (2.0 * std::f32::consts::PI * 2.0 * f0 * t).sin()
-                            + 0.15 * (2.0 * std::f32::consts::PI * 3.0 * f0 * t).sin())
-                })
-                .collect();
+            let mut pcm = quiet_speech(idx);
             mixer.push_pcm(42, &mut pcm, true);
             mixer.mix_into(&mut out, false, true, 1.0, &stats);
         }
 
-        let gain_before = mixer.levelers[&42].gain_db;
+        let gain_before = mixer.levelers.active[&42].1.gain_db;
         assert_eq!(stats.snapshot().mean_gain_db, Some(gain_before));
         assert!(
             gain_before > 8.0,
             "expected learned boost > 8 dB before pause, got {gain_before:.2}"
         );
 
-        // Simulate > 3s of silence so the transient SpeakerTrack is pruned.
         for _ in 0..160 {
             mixer.mix_into(&mut out, false, true, 1.0, &stats);
         }
@@ -423,7 +611,7 @@ mod tests {
             "expected idle SpeakerTrack to be pruned"
         );
 
-        let gain_after = mixer.levelers[&42].gain_db;
+        let gain_after = mixer.levelers.active[&42].1.gain_db;
         assert_eq!(stats.snapshot().mean_gain_db, None);
         assert!(
             (gain_after - gain_before).abs() < 1e-6,
@@ -445,9 +633,9 @@ mod tests {
             let stats = AtomicStats::new();
             stats.set_enabled(true);
             let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
-            mixer.push_opus(7, 1, 0, 1.0, packet, &stats);
+            mixer.push_opus(7, 1, 0, SpeakerGain::UNITY, packet, &stats);
             assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
-            mixer.push_opus(7, 3, 40_000, 1.0, packet, &stats);
+            mixer.push_opus(7, 3, 40_000, SpeakerGain::UNITY, packet, &stats);
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             let snap = stats.snapshot();

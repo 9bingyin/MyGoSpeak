@@ -2,6 +2,8 @@ package desktop
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"maps"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
+	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 )
@@ -22,33 +25,52 @@ type memberPrompt struct {
 	action teamspeak.MemberAction
 }
 
+func memberLevelKey(serverUID, uid string) uint64 {
+	if serverUID == "" || uid == "" {
+		return 0
+	}
+	digest := sha256.Sum256([]byte(serverUID + "\x00" + uid))
+	return binary.BigEndian.Uint64(digest[:8])
+}
+
 func (w *Window) watchMemberGains() {
+	server := ui.NewMemo(func() string { return w.snapshot.Get().ServerUID })
 	session := ui.NewMemo(func() uint64 { return w.snapshot.Get().ConnectionID })
 	members := ui.NewMemoFunc(func() map[ts.ClientID]string {
 		byID := make(map[ts.ClientID]string)
 		for _, member := range w.serverView.Get().Clients() {
-			if member.UID != nil {
+			if member.UID != nil && *member.UID != "" {
 				byID[member.ID] = string(*member.UID)
 			}
 		}
 		return byID
+	}, maps.Equal)
+	type speaker struct {
+		uid      string
+		levelKey uint64
+	}
+	speakers := ui.NewMemoFunc(func() map[ts.ClientID]speaker {
+		byID, serverUID := members.Get(), server.Get()
+		result := make(map[ts.ClientID]speaker, len(byID))
+		for id, uid := range byID {
+			result[id] = speaker{uid, memberLevelKey(serverUID, uid)}
+		}
+		return result
 	}, maps.Equal)
 	ui.Effect(func() {
 		volumes, conn := w.memberVolumes.Get(), session.Get()
 		if w.audioService == nil {
 			return
 		}
-		gains := make(map[ts.ClientID]float64)
-		if len(volumes) > 0 {
-			for id, uid := range members.Get() {
-				if v, ok := volumes[uid]; ok {
-					if v.Muted {
-						gains[id] = 0
-					} else {
-						gains[id] = linearGain(min(v.DB, storage.MaxGainDB))
-					}
-				}
+		byID := speakers.Get()
+		gains := make(map[ts.ClientID]audioengine.SpeakerGain, len(byID))
+		for id, speaker := range byID {
+			v := volumes[speaker.uid]
+			gain := audioengine.SpeakerGain{LevelKey: speaker.levelKey}
+			if !v.Muted {
+				gain.Volume = linearGain(min(v.DB, storage.MaxGainDB))
 			}
+			gains[id] = gain
 		}
 		w.audioService.SetMemberGains(conn, gains)
 	})

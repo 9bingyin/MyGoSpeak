@@ -1,12 +1,15 @@
 package voice
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -54,7 +57,9 @@ type activeRun struct {
 // Pipeline bridges compressed TeamSpeak Opus packets with the Rust audioengine,
 // keeping all PCM DSP, RNNoise VAD, libopus coding, and mixing inside Rust.
 type Pipeline struct {
-	engine audioengine.Engine
+	engine      audioengine.Engine
+	store       *storage.AudioSettingsStore
+	savedLevels []audioengine.SpeakerLevel
 
 	micMuted     bool
 	speakerMuted atomic.Bool
@@ -76,7 +81,7 @@ type Pipeline struct {
 	onError          func(error)
 	onAppAudioChange func(string)
 	gainSession      uint64
-	memberGains      map[ts.ClientID]float64
+	memberGains      map[ts.ClientID]audioengine.SpeakerGain
 	speakingLastAt   map[ts.ClientID]time.Time
 	publishedActive  map[ts.ClientID]bool
 	selfSpeaking     bool
@@ -85,17 +90,50 @@ type Pipeline struct {
 }
 
 // NewPipeline creates a voice Pipeline backed by a non-nil audioengine.Engine.
-func NewPipeline(engine audioengine.Engine) *Pipeline {
+func NewPipeline(engine audioengine.Engine, store *storage.AudioSettingsStore) *Pipeline {
 	if engine == nil {
 		panic("voice.NewPipeline requires a non-nil audioengine.Engine")
 	}
 	p := &Pipeline{
 		engine:          engine,
+		store:           store,
 		settings:        storage.DefaultAudioSettings(),
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 	}
+	if store != nil {
+		levels, err := store.LoadSpeakerLevels()
+		if err == nil && len(levels) > 0 {
+			err = engine.RestoreSpeakerLevels(levels)
+			if err == nil {
+				p.savedLevels = levels
+			}
+		}
+		if err != nil {
+			log.Printf("load speaker levels: %v", err)
+		}
+	}
 	return p
+}
+
+func (p *Pipeline) saveSpeakerLevels() {
+	if p.store == nil {
+		return
+	}
+	levels, err := p.engine.SpeakerLevels()
+	if err != nil {
+		log.Printf("read speaker levels: %v", err)
+		return
+	}
+	slices.SortFunc(levels, func(a, b audioengine.SpeakerLevel) int { return cmp.Compare(a.LevelKey, b.LevelKey) })
+	if slices.Equal(levels, p.savedLevels) {
+		return
+	}
+	if err := p.store.SaveSpeakerLevels(levels); err != nil {
+		log.Printf("save speaker levels: %v", err)
+		return
+	}
+	p.savedLevels = levels
 }
 
 // Close detaches any active voice session and closes the underlying native audio engine.
@@ -478,6 +516,9 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 			p.opMu.Lock()
 			defer p.opMu.Unlock()
 			if p.run == run {
+				p.mu.Lock()
+				delete(p.memberGains, ev.ClientID)
+				p.mu.Unlock()
 				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, false)))
 				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, true)))
 				p.markRemoteStopped(ev.ClientID)
@@ -528,6 +569,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 
 	_ = p.engine.StopAppAudio()
 	p.stopDevicesLocked()
+	p.saveSpeakerLevels()
 
 	p.mu.Lock()
 	hadApp := p.appAudioID != ""
@@ -570,7 +612,7 @@ func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
 	return key
 }
 
-func (p *Pipeline) SetMemberGains(session uint64, gains map[ts.ClientID]float64) {
+func (p *Pipeline) SetMemberGains(session uint64, gains map[ts.ClientID]audioengine.SpeakerGain) {
 	p.mu.Lock()
 	p.gainSession, p.memberGains = session, gains
 	p.mu.Unlock()
@@ -623,7 +665,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 			p.mu.Lock()
 			gain, ok := p.memberGains[pkt.ClientID]
 			if !ok || p.gainSession != pkt.Session {
-				gain = 1
+				gain = audioengine.SpeakerGain{Volume: 1}
 			}
 			p.mu.Unlock()
 			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, pkt.Data)
@@ -764,11 +806,15 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 	defer ticker.Stop()
 	retry := time.NewTicker(deviceRetryInterval)
 	defer retry.Stop()
+	save := time.NewTicker(time.Minute)
+	defer save.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-save.C:
+			p.saveSpeakerLevels()
 		case <-retry.C:
 			p.recoverDevices()
 		case now := <-ticker.C:
@@ -897,7 +943,7 @@ func (p *Pipeline) deliverSpeaking(cb func(map[ts.ClientID]bool), snap map[ts.Cl
 // Stream tracks use keys above the TeamSpeak client ID range. Playback shares
 // the output mixer and echo reference, never the microphone encoder.
 func (p *Pipeline) PlayStream(id uint64, seq uint16, arrival int64, gain float64, data []byte) error {
-	return p.engine.WriteSpeakerOpus(id, seq, arrival, gain, data)
+	return p.engine.WriteSpeakerOpus(id, seq, arrival, audioengine.SpeakerGain{Volume: gain}, data)
 }
 
 func (p *Pipeline) EndStream(id uint64) { _ = p.engine.RemoveSpeaker(id) }

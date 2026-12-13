@@ -8,26 +8,22 @@ pub const PLAYBACK_TARGET_RING_SAMPLES: usize = FRAME_SAMPLES;
 const BUS_LIMITER_CEILING: f32 = 0.891_250_9;
 const BUS_LIMITER_RELEASE_TAU_SECS: f32 = 0.050;
 
-/// Computes RMS level in dBFS for a slice of mono f32 samples.
+pub fn amplitude_dbfs(amplitude: f64) -> f64 {
+    if amplitude <= 1e-6 {
+        return -120.0;
+    }
+    20.0 * amplitude.log10()
+}
+
 pub fn rms_dbfs(samples: &[f32]) -> f64 {
-    if samples.is_empty() {
-        return -120.0;
-    }
     let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    let rms = (sum / samples.len() as f64).sqrt();
-    if rms <= 1e-6 {
-        return -120.0;
-    }
-    20.0 * rms.log10()
+    amplitude_dbfs((sum / samples.len().max(1) as f64).sqrt())
 }
 
 /// Computes peak absolute amplitude in dBFS for a slice of mono f32 samples.
 pub fn peak_dbfs(samples: &[f32]) -> f64 {
     let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
-    if peak <= 1e-6 {
-        return -120.0;
-    }
-    20.0 * f64::from(peak).log10()
+    amplitude_dbfs(f64::from(peak))
 }
 
 /// Zero-latency peak envelope limiter protecting the summed playback bus from clipping

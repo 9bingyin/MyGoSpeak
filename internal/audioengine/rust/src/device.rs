@@ -19,7 +19,7 @@ use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
 use crate::mixer::{SpeakerMixer, TRACK_IDLE_TIMEOUT};
-use crate::mygo::{AudioApp, Device};
+use crate::mygo::{AudioApp, Device, SpeakerGain, SpeakerLevel};
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK, fixed_resampler};
 use crate::stats::AtomicStats;
 
@@ -145,13 +145,15 @@ pub enum MixerEvent {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
-        gain: f32,
+        gain: SpeakerGain,
         packet: Vec<u8>,
     },
     Pcm {
         speaker_key: u64,
         samples: Vec<f32>,
     },
+    RestoreSpeakerLevels(Vec<SpeakerLevel>),
+    SpeakerLevels(Sender<Vec<SpeakerLevel>>),
     RemoveSpeaker(u64),
     TargetLufs(f64),
     ResetAll,
@@ -192,6 +194,10 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     }
                 }
                 MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
+                MixerEvent::RestoreSpeakerLevels(levels) => mixer.restore_speaker_levels(levels),
+                MixerEvent::SpeakerLevels(reply) => {
+                    let _ = reply.send(mixer.speaker_levels());
+                }
                 MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
                 MixerEvent::ResetAll => mixer.clear(),
                 MixerEvent::AttachSink(prod) => {

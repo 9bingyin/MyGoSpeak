@@ -1,4 +1,4 @@
-use sonora::config::{EchoCanceller, NoiseSuppression};
+use sonora::config::{AdaptiveDigital, EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 use crate::dsp::TARGET_SAMPLE_RATE;
@@ -6,7 +6,6 @@ use crate::dsp::TARGET_SAMPLE_RATE;
 /// AEC3 operates on 10ms frames at 48kHz (480 mono samples).
 pub const AEC_FRAME_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 100;
 
-/// WebRTC echo cancellation and optional noise suppression share one processing pass.
 pub struct WebRtcProcessor {
     apm: AudioProcessing,
     render_scratch: [f32; AEC_FRAME_SAMPLES],
@@ -23,8 +22,37 @@ impl WebRtcProcessor {
     }
 
     pub fn new(echo: bool, denoise: bool) -> Self {
+        Self::from_config(Config {
+            echo_canceller: echo.then(EchoCanceller::default),
+            noise_suppression: denoise.then(NoiseSuppression::default),
+            ..Default::default()
+        })
+    }
+
+    // A separate pass keeps AGC2 after external denoisers such as RNNoise.
+    pub fn mic_agc() -> Self {
+        Self::from_config(Config {
+            gain_controller2: Some(GainController2 {
+                adaptive_digital: Some(AdaptiveDigital {
+                    initial_gain_db: 0.0,
+                    max_gain_db: 18.0,
+                    headroom_db: 6.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn from_config(config: Config) -> Self {
+        let stream = StreamConfig::new(TARGET_SAMPLE_RATE, 1);
         Self {
-            apm: build_apm(echo, denoise),
+            apm: AudioProcessing::builder()
+                .config(config)
+                .capture_config(stream)
+                .render_config(stream)
+                .build(),
             render_scratch: [0.0; AEC_FRAME_SAMPLES],
             capture_scratch: [0.0; AEC_FRAME_SAMPLES],
         }
@@ -37,7 +65,6 @@ impl WebRtcProcessor {
         let _ = self.apm.process_render_f32(&src, &mut dst);
     }
 
-    /// Cancels echo from one 10ms (480-sample) 48kHz mono microphone capture frame in place.
     pub fn process_capture_in_place(&mut self, capture_10ms: &mut [f32; AEC_FRAME_SAMPLES]) {
         let src: [&[f32]; 1] = [&capture_10ms[..]];
         let mut dst: [&mut [f32]; 1] = [&mut self.capture_scratch[..]];
@@ -45,20 +72,6 @@ impl WebRtcProcessor {
             capture_10ms.copy_from_slice(&self.capture_scratch);
         }
     }
-}
-
-fn build_apm(echo: bool, denoise: bool) -> AudioProcessing {
-    let stream = StreamConfig::new(TARGET_SAMPLE_RATE, 1);
-    let cfg = Config {
-        echo_canceller: echo.then(EchoCanceller::default),
-        noise_suppression: denoise.then(NoiseSuppression::default),
-        ..Default::default()
-    };
-    AudioProcessing::builder()
-        .config(cfg)
-        .capture_config(stream)
-        .render_config(stream)
-        .build()
 }
 
 #[cfg(test)]

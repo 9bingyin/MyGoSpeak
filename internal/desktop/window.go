@@ -76,7 +76,7 @@ type Service interface {
 
 // AudioSettingsService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
 type AudioSettingsService interface {
-	SetMemberGains(uint64, map[ts.ClientID]float64)
+	SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain)
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioSettings

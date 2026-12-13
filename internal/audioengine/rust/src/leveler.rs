@@ -1,11 +1,11 @@
 use nnnoiseless::DenoiseState;
 
-use crate::dsp::{TARGET_SAMPLE_RATE, peak_dbfs, rms_dbfs};
+use crate::dsp::{TARGET_SAMPLE_RATE, amplitude_dbfs, peak_dbfs, rms_dbfs};
 
 pub const DEFAULT_TARGET_LUFS: f64 = -18.0;
-const MAX_GAIN_DB: f64 = 30.0;
+pub(super) const MAX_GAIN_DB: f64 = 30.0;
 /// Maximum attenuation for overly hot microphones.
-const MIN_GAIN_DB: f64 = -24.0;
+pub(super) const MIN_GAIN_DB: f64 = -24.0;
 /// Upper bound on amplified output noise floor so noisy microphones don't pump hiss.
 const MAX_OUTPUT_NOISE_DBFS: f64 = -50.0;
 /// Peak ceiling reserved by the per-speaker saturation protector (-1 dBFS).
@@ -127,6 +127,53 @@ impl PowerAccumulator {
     }
 }
 
+/// Attenuates loud syllables within the current frame, independently of learned gain.
+#[derive(Default)]
+pub struct ShortTermProtection {
+    trim_db: f64,
+}
+
+impl ShortTermProtection {
+    pub fn process_in_place(&mut self, samples: &mut [f32], target_lufs: f64) {
+        const RMS_MARGIN_DB: f64 = 6.0;
+        const RELEASE_SECS: f64 = 0.15;
+        let limit = |block: &[f32]| {
+            let (sum, peak) = block.iter().fold((0.0, 0.0f32), |(sum, peak), &s| {
+                (sum + f64::from(s) * f64::from(s), peak.max(s.abs()))
+            });
+            let rms = (sum / block.len() as f64).sqrt();
+            (target_lufs + RMS_MARGIN_DB - amplitude_dbfs(rms))
+                .min(PEAK_CEILING_DBFS - amplitude_dbfs(f64::from(peak)))
+                .min(0.0)
+        };
+        for block in samples.chunks_mut(TARGET_SAMPLE_RATE as usize / 100) {
+            let ceiling = limit(block);
+            let previous = self.trim_db;
+            if ceiling < previous {
+                // Ramp over the first millisecond only as far as its own headroom allows.
+                let (attack, rest) =
+                    block.split_at_mut(block.len().min(TARGET_SAMPLE_RATE as usize / 1000));
+                let attack_start_db = previous.min(limit(attack));
+                let gain = db_to_linear(ceiling);
+                ramp_gain(attack, 1, db_to_linear(attack_start_db), gain);
+                for sample in rest {
+                    *sample *= gain;
+                }
+                self.trim_db = ceiling;
+            } else if previous < 0.0 {
+                let dt = block.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
+                let released = previous * (-dt / RELEASE_SECS).exp();
+                self.trim_db = if released > -0.01 {
+                    ceiling
+                } else {
+                    released.min(ceiling)
+                };
+                ramp_gain(block, 1, db_to_linear(previous), db_to_linear(self.trim_db));
+            }
+        }
+    }
+}
+
 /// WebRTC AGC2-inspired per-speaker adaptive loudness leveler:
 /// - ITU-R BS.1770 K-weighted active-speech power estimation (no fixed -45 dBFS blind gate)
 /// - RNNoise neural VAD on a pre-conditioned copy (original speaker audio is never denoised/altered)
@@ -148,10 +195,12 @@ pub struct SpeakerLeveler {
     headroom_db: f64,
 
     pub(super) gain_db: f64,
+    previous_gain_db: Option<f64>,
+    protection: ShortTermProtection,
 }
 
 impl SpeakerLeveler {
-    pub fn new() -> Self {
+    pub fn new(previous_gain_db: Option<f64>) -> Self {
         Self {
             k_filter: KWeightFilter::new(),
             vad: DenoiseState::new(),
@@ -165,7 +214,23 @@ impl SpeakerLeveler {
             noise_floor_dbfs: None,
             headroom_db: 14.0,
             gain_db: 0.0,
+            previous_gain_db,
+            protection: ShortTermProtection::default(),
         }
+    }
+
+    pub fn learned_gain_db(&self) -> Option<f64> {
+        (self.adjacent_speech >= ADJACENT_SPEECH_CHUNKS && self.preliminary.speech_secs >= 0.5)
+            .then_some(self.gain_db)
+    }
+
+    pub fn playback_gain_db(&self) -> f64 {
+        self.gain_db + self.protection.trim_db
+    }
+
+    pub fn end_talkspurt(&mut self) {
+        self.protection = ShortTermProtection::default();
+        self.finish_speech_run();
     }
 
     /// Processes decoded speaker audio in place, scaling smoothly with intra-frame interpolation.
@@ -189,12 +254,14 @@ impl SpeakerLeveler {
         }
 
         ramp_gain(samples, 1, prev_gain, db_to_linear(self.gain_db));
+        self.protection.process_in_place(samples, target_lufs);
     }
 
     // Release a previous voice gain without learning from music or boosting it into the limiter.
     pub fn release_voice_gain(&mut self, samples: &mut [f32], channels: usize) -> bool {
         let headroom = (PEAK_CEILING_DBFS - peak_dbfs(samples)).max(0.0);
-        self.gain_db = self.gain_db.min(headroom);
+        self.gain_db = self.playback_gain_db().min(headroom);
+        self.protection = ShortTermProtection::default();
         let start = db_to_linear(self.gain_db);
         let dt = (samples.len() / channels) as f64 / f64::from(TARGET_SAMPLE_RATE);
         self.slew_to(0.0, dt);
@@ -225,7 +292,7 @@ impl SpeakerLeveler {
                     if let Some(lufs) = self.preliminary.lufs() {
                         self.speech_lufs = Some(lufs);
                         // Update peak headroom (crest factor) conservatively on active speech.
-                        let chunk_peak_db = peak_dbfs(chunk);
+                        let chunk_peak_db = amplitude_dbfs(f64::from(peak));
                         let crest = (chunk_peak_db - lufs).clamp(6.0, 24.0);
                         let alpha = if crest > self.headroom_db { 0.15 } else { 0.02 };
                         self.headroom_db += alpha * (crest - self.headroom_db);
@@ -289,6 +356,9 @@ impl SpeakerLeveler {
             if let Some(noise_db) = self.noise_floor_dbfs {
                 target_gain_db = target_gain_db.min((MAX_OUTPUT_NOISE_DBFS - noise_db).max(0.0));
             }
+        }
+        if let Some(previous) = self.previous_gain_db.take() {
+            self.gain_db = previous.clamp(target_gain_db.min(0.0), target_gain_db.max(0.0));
         }
         if target_gain_db < self.gain_db || has_speech {
             self.slew_to(target_gain_db, dt_secs);
@@ -358,8 +428,8 @@ mod tests {
 
     #[test]
     fn boosts_very_quiet_speech_at_minus_50_dbfs_toward_target() {
-        let mut quiet = SpeakerLeveler::new();
-        let mut loud = SpeakerLeveler::new();
+        let mut quiet = SpeakerLeveler::new(None);
+        let mut loud = SpeakerLeveler::new(None);
 
         let mut quiet_out_db = -120.0;
         let mut loud_out_db = -120.0;
@@ -383,8 +453,22 @@ mod tests {
     }
 
     #[test]
+    fn previous_gain_waits_for_speech_and_respects_current_level() {
+        let mut leveler = SpeakerLeveler::new(Some(20.0));
+        leveler.process_in_place(
+            &mut [0.0; FRAME_SAMPLES],
+            FrameKind::Normal,
+            DEFAULT_TARGET_LUFS,
+        );
+        assert_eq!(leveler.gain_db, 0.0);
+        leveler.speech_lufs = Some(-21.0);
+        leveler.update_gain(0.02, DEFAULT_TARGET_LUFS, true);
+        assert_eq!(leveler.gain_db, 3.0);
+    }
+
+    #[test]
     fn changing_target_slews_speech_gain_at_six_db_per_second() {
-        let mut leveler = SpeakerLeveler::new();
+        let mut leveler = SpeakerLeveler::new(None);
         leveler.speech_lufs = Some(-24.0);
         for target in [-18.0, -24.0] {
             for _ in 0..50 {
@@ -398,7 +482,7 @@ mod tests {
 
     #[test]
     fn does_not_boost_pure_noise_or_silence() {
-        let mut lvl = SpeakerLeveler::new();
+        let mut lvl = SpeakerLeveler::new(None);
         let mut seed = 0xCAFE_BABE_1234_5678u64;
         for _ in 0..80 {
             let mut noise = white_noise_frame(0.015, &mut seed);
@@ -413,7 +497,7 @@ mod tests {
 
     #[test]
     fn noise_floor_constraint_caps_boost_for_noisy_quiet_mic() {
-        let mut lvl = SpeakerLeveler::new();
+        let mut lvl = SpeakerLeveler::new(None);
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
 
         // First establish a noticeable background noise floor around -48 dBFS.
@@ -448,7 +532,7 @@ mod tests {
 
     #[test]
     fn plc_frames_do_not_corrupt_learned_gain() {
-        let mut lvl = SpeakerLeveler::new();
+        let mut lvl = SpeakerLeveler::new(None);
         for idx in 0..60 {
             let mut f = speech_like_frame(0.02, idx);
             lvl.process_in_place(&mut f, FrameKind::Normal, DEFAULT_TARGET_LUFS);

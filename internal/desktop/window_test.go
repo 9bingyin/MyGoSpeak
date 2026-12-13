@@ -58,7 +58,7 @@ func (f *fakeService) MemberConnection(context.Context, teamspeak.MemberTarget) 
 func (f *fakeService) ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error {
 	return nil
 }
-func (f *fakeAudioSettingsService) SetMemberGains(uint64, map[ts.ClientID]float64) {}
+func (f *fakeAudioSettingsService) SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain) {}
 
 type fakeService struct {
 	mu           sync.Mutex
@@ -825,6 +825,16 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 	items := deviceMenuItems(audioSvc.inputs, "missing-mic")
 	if !slices.ContainsFunc(items, func(item deviceOption) bool { return item.id == "missing-mic" }) {
 		t.Fatalf("expected offline device ID missing-mic preserved in deviceMenuItems, got %+v", items)
+	}
+}
+
+func TestMemberLevelKeyUsesBothIdentities(t *testing.T) {
+	key := memberLevelKey("server", "member")
+	if key == 0 || key != memberLevelKey("server", "member") || key == memberLevelKey("other", "member") || key == memberLevelKey("server", "other") {
+		t.Fatal("automatic volume history must be scoped to the server and member")
+	}
+	if memberLevelKey("", "member") != 0 || memberLevelKey("server", "") != 0 {
+		t.Fatal("unknown identities must skip gain history")
 	}
 }
 

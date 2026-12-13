@@ -123,12 +123,13 @@ type Config struct {
 
 // Display holds the latest decoded or preview YUV frame for MyGo's GPU YUV renderer.
 type Display struct {
-	Debug   DebugLog
-	Paused  atomic.Bool
-	Volume  atomic.Int32
-	pending atomic.Pointer[displayFrame]
-	spare   atomic.Pointer[displayFrame]
-	shown   *displayFrame // UI thread only
+	publishStatus atomic.Pointer[publishStatus]
+	Debug         DebugLog
+	Paused        atomic.Bool
+	Volume        atomic.Int32
+	pending       atomic.Pointer[displayFrame]
+	spare         atomic.Pointer[displayFrame]
+	shown         *displayFrame // UI thread only
 }
 
 type displayFrame struct {

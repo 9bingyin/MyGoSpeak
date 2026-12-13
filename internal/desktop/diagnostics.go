@@ -151,6 +151,11 @@ func (w *Window) pollMetrics() *ui.Signal[debugSample] {
 			}
 			w.dispatch(func() {
 				if ctx.Err() == nil {
+					if session := w.video.current.Peek(); session != nil && session.publishing {
+						if status := session.display.EncoderStatus(); status != "" {
+							next.mediaEngine = status
+						}
+					}
 					sample.Set(next)
 				}
 			})

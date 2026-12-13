@@ -19,6 +19,7 @@ import (
 
 type recordedOpusWrite struct {
 	speakerKey uint64
+	gain       audioengine.SpeakerGain
 	seq        uint16
 	arrivalUs  int64
 	data       []byte
@@ -27,6 +28,7 @@ type recordedOpusWrite struct {
 type fakeAudioEngine struct {
 	mu               sync.Mutex
 	captureQueue     chan []byte
+	levels           []audioengine.SpeakerLevel
 	opusWrites       []recordedOpusWrite
 	opusWriteCh      chan recordedOpusWrite
 	resetCount       int
@@ -122,9 +124,17 @@ func (f *fakeAudioEngine) SetTargetLUFS(target float64) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain float64, data []byte) error {
+func (f *fakeAudioEngine) RestoreSpeakerLevels(levels []audioengine.SpeakerLevel) error {
+	f.levels = levels
+	return nil
+}
+func (f *fakeAudioEngine) SpeakerLevels() ([]audioengine.SpeakerLevel, error) {
+	return f.levels, nil
+}
+func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain audioengine.SpeakerGain, data []byte) error {
 	rec := recordedOpusWrite{
 		speakerKey: speakerKey,
+		gain:       gain,
 		seq:        seq,
 		arrivalUs:  arrivalUs,
 		data:       append([]byte(nil), data...),
@@ -267,7 +277,7 @@ func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
 	eng := newFakeAudioEngine()
 	tr := newFakeTransport(42)
 
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	p.Attach(tr)
 	defer p.Detach()
 
@@ -292,7 +302,7 @@ func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 	eng := newFakeAudioEngine()
 	eng.captureQueue = make(chan []byte)
 	tr := newFakeTransport(42)
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	p.Attach(tr)
 	defer p.Detach()
 
@@ -309,11 +319,26 @@ func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 	}
 }
 
+func TestSpeakerLevelsSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	eng := newFakeAudioEngine()
+	p := NewPipeline(eng, storage.NewAudioSettingsStore(dir))
+	p.Attach(newFakeTransport(42))
+	want := audioengine.SpeakerLevel{LevelKey: 1<<63 + 7, GainDB: 6.25, LearnedAt: time.Now().UTC()}
+	eng.levels = []audioengine.SpeakerLevel{want}
+	p.Detach()
+	restarted := newFakeAudioEngine()
+	NewPipeline(restarted, storage.NewAudioSettingsStore(dir))
+	if len(restarted.levels) != 1 || restarted.levels[0] != want {
+		t.Fatalf("restored levels: %+v", restarted.levels)
+	}
+}
+
 func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	eng := newFakeAudioEngine()
 	tr := newFakeTransport(42)
 
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	speaking := make(chan map[ts.ClientID]bool, 8)
 	p.SetCallbacks(func(active map[ts.ClientID]bool) {
 		speaking <- active
@@ -335,6 +360,8 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	p.Attach(tr)
 	defer p.Detach()
 
+	gain := audioengine.SpeakerGain{Volume: 0.5, LevelKey: 123}
+	p.SetMemberGains(1, map[ts.ClientID]audioengine.SpeakerGain{7: gain, 8: gain})
 	t0 := time.Now()
 	tr.rxCh <- tsclient.VoicePacket{
 		Session:    1,
@@ -367,6 +394,9 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 		t.Fatalf("timed out waiting for second opus write")
 	}
 
+	if first.gain != gain || second.gain != gain {
+		t.Fatalf("member gain lost: normal=%+v whisper=%+v", first.gain, second.gain)
+	}
 	if first.speakerKey == second.speakerKey {
 		t.Fatalf("expected distinct track keys for normal vs whisper speech, both got %d", first.speakerKey)
 	}
@@ -389,7 +419,10 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 		t.Fatalf("expected ResetSpeakers on VoicePacket.Session change")
 	}
 	select {
-	case <-eng.opusWriteCh:
+	case got := <-eng.opusWriteCh:
+		if got.gain != (audioengine.SpeakerGain{Volume: 1}) {
+			t.Fatalf("reused previous session gain: %+v", got.gain)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first packet after reconnect was not delivered")
 	}
@@ -398,7 +431,7 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 
 func TestRetrySelectedDeviceAfterFailedAttach(t *testing.T) {
 	eng := newFakeAudioEngine()
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	s := p.Settings()
 	s.InputDeviceID = "mic"
 	s.OutputDeviceID = "headset"
@@ -430,7 +463,7 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	eng := newFakeAudioEngine()
 	tr := newFakeTransport(42)
 
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	p.Attach(tr)
 	defer p.Detach()
 
@@ -475,7 +508,7 @@ func TestPipelineAppAudioLifecycleAndDetachCleanup(t *testing.T) {
 	eng.audioApps = []audioengine.AudioApp{{ID: "app:music", Name: "NetEase Music", Active: true}}
 	tr := newFakeTransport(42)
 
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	p.Attach(tr)
 
 	apps, err := p.AudioApps()
@@ -526,7 +559,7 @@ func TestPipelineDetectsTargetAppExitAndNotifiesCallback(t *testing.T) {
 	eng := newFakeAudioEngine()
 	tr := newFakeTransport(42)
 
-	p := NewPipeline(eng)
+	p := NewPipeline(eng, nil)
 	changedCh := make(chan string, 4)
 	p.SetAppAudioCallback(func(activeID string) {
 		changedCh <- activeID

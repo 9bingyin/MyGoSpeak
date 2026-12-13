@@ -135,7 +135,7 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     enc->sws_src_fmt = AV_PIX_FMT_NONE;
 }
 
-static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t err_cap) {
+static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *err_buf, size_t err_cap) {
     encoder_destroy_ctx(enc);
 
     w = make_even(w);
@@ -228,11 +228,20 @@ static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t 
         av_opt_set(enc->ctx->priv_data, "usage", "ultralowlatency", 0);
         av_opt_set(enc->ctx->priv_data, "quality", "speed", 0);
         av_opt_set(enc->ctx->priv_data, "rc", "cbr", 0);
-        av_opt_set(enc->ctx->priv_data, "header_insertion_mode", "idr", 0);
+        int ret = av_opt_set_int(enc->ctx->priv_data, "forced_idr", 1, 0);
+        if (ret < 0) {
+            set_av_err(err_buf, err_cap, "AMF forced_idr", ret);
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
         if (strcmp(enc->codec, "H264") == 0) {
             av_opt_set(enc->ctx->priv_data, "profile", "high", 0);
+        } else {
+            const char *mode = strcmp(enc->codec, "AV1") == 0 ? "frame" : "idr";
+            av_opt_set(enc->ctx->priv_data, "header_insertion_mode", mode, 0);
         }
     } else if (strstr(enc->backend, "_mf")) {
+        av_opt_set_int(enc->ctx->priv_data, "hw_encoding", mf_hw, 0);
         av_opt_set(enc->ctx->priv_data, "rate_control", "cbr", 0);
         av_opt_set(enc->ctx->priv_data, "scenario", "live_streaming", 0);
     } else if (strstr(enc->backend, "_qsv")) {
@@ -306,6 +315,13 @@ static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t 
         return -1;
     }
     return 0;
+}
+
+static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t err_cap) {
+    if (strstr(enc->backend, "_mf") && encoder_try_init_ctx(enc, w, h, 1, err_buf, err_cap) == 0) {
+        return 0;
+    }
+    return encoder_try_init_ctx(enc, w, h, 0, err_buf, err_cap);
 }
 
 LeEncoder *le_encoder_open(

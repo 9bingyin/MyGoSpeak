@@ -6,6 +6,7 @@ package audioengine
 
 import (
 	"io"
+	"time"
 
 	"github.com/egoist/mygo/native"
 )
@@ -26,6 +27,18 @@ type Device struct {
 	ID        string
 	Name      string
 	IsDefault bool
+}
+
+// SpeakerGain keeps manual volume separate from the optional automatic gain history.
+type SpeakerGain struct {
+	Volume   float64
+	LevelKey uint64
+}
+
+type SpeakerLevel struct {
+	LevelKey  uint64    `json:"key"`
+	GainDB    float64   `json:"gain_db"`
+	LearnedAt time.Time `json:"learned_at"`
 }
 
 // Stats combines engine counters with readings from the current audio frames.
@@ -105,11 +118,13 @@ type Engine interface {
 	SetAutoLeveling(enabled bool) error
 	// SetTargetLUFS sets the desired active-speech loudness for enabled levelers.
 	SetTargetLUFS(target float64) error
+	RestoreSpeakerLevels(levels []SpeakerLevel) error
+	SpeakerLevels() ([]SpeakerLevel, error)
 	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerKey's adaptive
 	// jitter buffer for sequence reordering, FEC/PLC, speech leveling, and mixing.
 	// arrivalUs is a relative monotonic arrival timestamp in microseconds.
 	// An empty opusPacket signals end-of-speech for speakerKey.
-	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain float64, opusPacket []byte) error
+	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain SpeakerGain, opusPacket []byte) error
 	// WriteSpeakerPCM queues 48kHz mono float32 LE samples from a shared buffer into the mixer.
 	WriteSpeakerPCM(speakerKey uint64, buf *native.Buffer, byteLen int) error
 	// RemoveSpeaker drops jitter buffer, decoder, and buffered audio for speakerKey.

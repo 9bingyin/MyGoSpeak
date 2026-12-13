@@ -44,7 +44,7 @@ func main() {
 		if err != nil {
 			log.Printf("audio engine unavailable (continuing without voice): %v", err)
 		} else {
-			audioPipeline = voice.NewPipeline(engine)
+			audioPipeline = voice.NewPipeline(engine, audioStore)
 			if savedAudio, loadErr := audioStore.Load(); loadErr != nil {
 				log.Printf("load audio settings: %v", loadErr)
 			} else if applyErr := audioPipeline.ApplySettings(savedAudio); applyErr != nil {

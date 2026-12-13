@@ -22,6 +22,7 @@ const (
 	msgPreviewOpen
 	msgPublishStart
 	msgPublishReady
+	msgPublishStatus
 	msgPublishCtrl
 	msgWatchStart
 	msgWatchPacket
@@ -300,17 +301,21 @@ type publishStartReq struct {
 }
 
 type publishReadyResp struct {
-	Encoder     string `json:"encoder"`
 	BackendInfo string `json:"backend_info"`
 	ColorInfo   string `json:"color_info"`
 	Width       int    `json:"width"`
 	Height      int    `json:"height"`
 }
 
+type publishStatus struct {
+	Viewers  [2]int    `json:"viewers"`
+	Encoders [2]string `json:"encoders"`
+}
+
 type publishCtrlReq struct {
-	SetFallback   *bool `json:"set_fallback,omitempty"`
-	ForceKeyframe *int  `json:"force_keyframe,omitempty"` // 0=primary, 1=h264 fallback, -1=both
-	PreviewPaused *bool `json:"preview_paused,omitempty"`
+	Viewers       *[2]int `json:"viewers,omitempty"`
+	ForceKeyframe *int    `json:"force_keyframe,omitempty"` // 0=primary, 1=h264 fallback
+	PreviewPaused *bool   `json:"preview_paused,omitempty"`
 }
 
 type watchStartReq struct {

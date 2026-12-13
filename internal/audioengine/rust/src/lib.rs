@@ -36,7 +36,7 @@ use denoise::NoiseMode;
 use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
-use mygo::{AudioApp, Buffer, Device, Engine, Error, Stats};
+use mygo::{AudioApp, Buffer, Device, Engine, Error, SpeakerGain, SpeakerLevel, Stats};
 use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
 #[global_allocator]
@@ -303,19 +303,29 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
+    fn restore_speaker_levels(&self, levels: Vec<SpeakerLevel>) -> Result<(), Error> {
+        self.send_mixer(MixerEvent::RestoreSpeakerLevels(levels))
+    }
+
+    fn speaker_levels(&self) -> Result<Vec<SpeakerLevel>, Error> {
+        let (tx, rx) = mpsc::channel();
+        self.send_mixer(MixerEvent::SpeakerLevels(tx))?;
+        Ok(rx.recv().map_err(|_| AudioError::Closed)?)
+    }
+
     fn write_speaker_opus(
         &self,
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
-        gain: f64,
+        gain: SpeakerGain,
         opus_packet: Vec<u8>,
     ) -> Result<(), Error> {
         self.send_mixer(MixerEvent::Opus {
             speaker_key,
             seq,
             arrival_us,
-            gain: gain as f32,
+            gain,
             packet: opus_packet,
         })
     }
@@ -482,7 +492,7 @@ mod latency_tests {
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
         let mut pkt = [0u8; MAX_OPUS_FRAME_BYTES];
-        let mut lvl = SpeakerLeveler::new();
+        let mut lvl = SpeakerLeveler::new(None);
         let mut lvl_times = Vec::with_capacity(ITERS);
 
         for i in 0..(WARMUP + ITERS) {

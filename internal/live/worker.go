@@ -593,11 +593,11 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 
 	var (
-		wantFallback  atomic.Bool
+		viewers       atomic.Pointer[[2]int]
 		previewPaused atomic.Bool
-		keyPrimary    atomic.Bool
-		keyFallback   atomic.Bool
+		keyframes     [2]atomic.Bool
 	)
+	viewers.Store(new([2]int))
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	stopAll := func() { stopOnce.Do(func() { close(stopCh) }) }
@@ -617,19 +617,14 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			if kind != msgPublishCtrl || json.Unmarshal(body, &ctrl) != nil {
 				continue
 			}
-			if ctrl.SetFallback != nil {
-				wantFallback.Store(*ctrl.SetFallback)
+			if ctrl.Viewers != nil {
+				viewers.Store(ctrl.Viewers)
 			}
 			if ctrl.PreviewPaused != nil {
 				previewPaused.Store(*ctrl.PreviewPaused)
 			}
-			if track := ctrl.ForceKeyframe; track != nil {
-				if *track != 1 {
-					keyPrimary.Store(true)
-				}
-				if *track != 0 {
-					keyFallback.Store(true)
-				}
+			if track := ctrl.ForceKeyframe; track != nil && *track >= 0 && *track < len(keyframes) {
+				keyframes[*track].Store(true)
 			}
 		}
 	}()
@@ -655,28 +650,6 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		backendInfo, firstFrame.ColorInfo, firstFrame.SourceWidth, firstFrame.SourceHeight,
 		firstYUV.Width, firstYUV.Height, req.Settings.FPS, req.Settings.Kbps)
 
-	primary := publishEncoder{engine: eng, settings: req.Settings, candidates: req.Encoders, log: sendLog}
-	defer primary.close()
-	start := time.Now()
-	firstYUV.PTSUs = 0
-	var firstPackets []liveengine.EncodedPacket
-	for len(firstPackets) == 0 {
-		firstPackets, err = primary.encode(firstYUV, false)
-		if err != nil {
-			sendErr(err.Error())
-			return
-		}
-		if len(firstPackets) == 0 {
-			select {
-			case <-stopCh:
-				return
-			case next := <-frames:
-				firstFrame = next
-				firstYUV = next.Image
-			}
-			firstYUV.PTSUs = time.Since(start).Microseconds()
-		}
-	}
 	var liveAudio liveengine.LiveAudio
 	if req.Audio.Enabled() {
 		var excludePID, discoverPID uint32
@@ -705,7 +678,6 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 
 	if err := out.sendJSON(msgPublishReady, publishReadyResp{
-		Encoder:     primary.name,
 		BackendInfo: backendInfo,
 		ColorInfo:   firstFrame.ColorInfo,
 		Width:       firstYUV.Width,
@@ -723,11 +695,6 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	previewSender := newLatestFrameSender(newIPCWriter(preview), time.Second/PreviewFPS)
 	defer previewSender.close()
 
-	for _, pkt := range firstPackets {
-		if err := out.send(msgEncodedVideo, encodeVideoPayload(0, pkt.Keyframe, pkt.PTSUs, pkt.Data)); err != nil {
-			return
-		}
-	}
 	if !previewPaused.Load() {
 		pushLatest(previewSender.ch, firstYUV)
 	}
@@ -758,11 +725,22 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 	defer audioWG.Wait()
 	defer stopAll()
-	fallback := publishEncoder{engine: eng, settings: req.Settings, log: sendLog}
-	fallback.settings.Codec = H264
-	defer fallback.close()
-	lastReport := time.Now()
-	encoded := 0
+	// FFmpeg's Media Foundation backend pairs COM initialization and teardown.
+	if runtime.GOOS == "windows" {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
+	encoders := [2]publishEncoder{
+		{engine: eng, settings: req.Settings, candidates: req.Encoders, log: sendLog},
+		{engine: eng, settings: req.Settings, candidates: req.FallbackEncoders, log: sendLog},
+	}
+	encoders[1].settings.Codec = H264
+	for i := range encoders {
+		defer encoders[i].close()
+	}
+	start := time.Now()
+	var previous publishStatus
+	var lastStatus time.Time
 	for {
 		var yuv liveengine.YUVFrame
 		select {
@@ -772,38 +750,36 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			yuv = f.Image
 		}
 		yuv.PTSUs = time.Since(start).Microseconds()
-		sendFrame := func(e *publishEncoder, idx byte, force bool) bool {
-			packets, err := e.encode(yuv, force)
+		status := publishStatus{Viewers: *viewers.Load()}
+		// Release unused hardware sessions before opening another codec.
+		for i, n := range status.Viewers {
+			if n == 0 {
+				encoders[i].close()
+			}
+		}
+		for i, n := range status.Viewers {
+			if n == 0 {
+				continue
+			}
+			e := &encoders[i]
+			packets, err := e.encode(yuv, keyframes[i].Swap(false))
 			if err != nil {
 				sendErr(err.Error())
-				return false
-			}
-			if idx == 0 {
-				encoded += len(packets)
-				if elapsed := time.Since(lastReport); elapsed >= 5*time.Second {
-					sendLog("encoder=%s output=%.1ffps size=%dx%d", e.name, float64(encoded)/elapsed.Seconds(), yuv.Width, yuv.Height)
-					lastReport, encoded = time.Now(), 0
-				}
-			}
-			for _, pkt := range packets {
-				if err := out.send(msgEncodedVideo, encodeVideoPayload(idx, pkt.Keyframe, pkt.PTSUs, pkt.Data)); err != nil {
-					return false
-				}
-			}
-			return true
-		}
-		if !sendFrame(&primary, 0, keyPrimary.Swap(false)) {
-			return
-		}
-		if wantFallback.Load() {
-			if fallback.enc == nil {
-				fallback.candidates = req.FallbackEncoders
-			}
-			if !sendFrame(&fallback, 1, keyFallback.Swap(false)) {
 				return
 			}
-		} else {
-			fallback.close()
+			status.Encoders[i] = e.name
+			for _, pkt := range packets {
+				if err := out.send(msgEncodedVideo, encodeVideoPayload(byte(i), pkt.Keyframe, pkt.PTSUs, pkt.Data)); err != nil {
+					return
+				}
+			}
+		}
+		// With no video packets, progress through the capture loop feeds the watchdog.
+		if status != previous || (status.Viewers == [2]int{} && time.Since(lastStatus) >= 2*time.Second) {
+			if err := out.sendJSON(msgPublishStatus, status); err != nil {
+				return
+			}
+			previous, lastStatus = status, time.Now()
 		}
 		if !previewPaused.Load() {
 			pushLatest(previewSender.ch, yuv)

@@ -11,24 +11,20 @@ import (
 
 const mediaStreamID = "stream-p2p-av"
 
-// Each peer negotiates one video codec. Peers that need H.264 share a
-// second encoder inside the publish worker, enabled only while they are watching.
+// Each negotiated codec has one shared encoder while at least one peer is bound.
 type videoTrack struct {
 	*webrtc.TrackLocalStaticRTP
 	codecs     []string
 	h264       *webrtc.TrackLocalStaticRTP
 	primaryPkt *videoPacketizer
 	h264Pkt    *videoPacketizer
-	frames     atomic.Uint64
-	h264Frames atomic.Uint64
-	viewers    atomic.Int32
+	frames     [2]atomic.Uint64
 
-	ctrlMu          sync.Mutex
-	onFallback      func(active bool)
-	onKeyframe      func(trackIdx int)
-	lastKeyPrimary  time.Time
-	lastKeyFallback time.Time
-	lastWriteErr    time.Time
+	ctrlMu       sync.Mutex
+	viewers      [2]int
+	control      func(publishCtrlReq)
+	lastKey      [2]time.Time
+	lastWriteErr time.Time
 }
 
 func newVideoTrack(s Settings, h264Encoders []string) (*videoTrack, error) {
@@ -53,69 +49,29 @@ func newVideoTrack(s Settings, h264Encoders []string) (*videoTrack, error) {
 	return t, nil
 }
 
-func (t *videoTrack) setCallbacks(onFallback func(bool), onKeyframe func(int)) {
-	t.ctrlMu.Lock()
-	t.onFallback = onFallback
-	t.onKeyframe = onKeyframe
-	t.ctrlMu.Unlock()
-}
-
 func (t *videoTrack) requestKeyframe(trackIdx int) {
-	now := time.Now()
 	t.ctrlMu.Lock()
-	cb := t.onKeyframe
-	if cb == nil {
-		t.ctrlMu.Unlock()
+	defer t.ctrlMu.Unlock()
+	if t.control == nil || t.viewers[trackIdx] == 0 || time.Since(t.lastKey[trackIdx]) < 300*time.Millisecond {
 		return
 	}
-	switch trackIdx {
-	case 0:
-		if now.Sub(t.lastKeyPrimary) < 300*time.Millisecond {
-			t.ctrlMu.Unlock()
-			return
-		}
-		t.lastKeyPrimary = now
-	case 1:
-		if now.Sub(t.lastKeyFallback) < 300*time.Millisecond {
-			t.ctrlMu.Unlock()
-			return
-		}
-		t.lastKeyFallback = now
-	default:
-		if now.Sub(t.lastKeyPrimary) < 300*time.Millisecond && now.Sub(t.lastKeyFallback) < 300*time.Millisecond {
-			t.ctrlMu.Unlock()
-			return
-		}
-		t.lastKeyPrimary = now
-		t.lastKeyFallback = now
-	}
-	t.ctrlMu.Unlock()
-	cb(trackIdx)
+	t.lastKey[trackIdx] = time.Now()
+	t.control(publishCtrlReq{ForceKeyframe: &trackIdx})
 }
 
 func (t *videoTrack) writeEncoded(trackIdx byte, data []byte, ptsUs int64, log DebugLog) {
-	var (
-		track *webrtc.TrackLocalStaticRTP
-		pktzr *videoPacketizer
-		count *atomic.Uint64
-	)
+	if int(trackIdx) >= len(t.codecs) {
+		return
+	}
+	track, pktzr := t.TrackLocalStaticRTP, t.primaryPkt
 	if trackIdx == 1 {
-		if t.h264 == nil || t.h264Pkt == nil {
-			return
-		}
-		track = t.h264
-		pktzr = t.h264Pkt
-		count = &t.h264Frames
-	} else {
-		track = t.TrackLocalStaticRTP
-		pktzr = t.primaryPkt
-		count = &t.frames
+		track, pktzr = t.h264, t.h264Pkt
 	}
 	packets := pktzr.packetize(data, ptsUs)
 	if len(packets) == 0 {
 		return
 	}
-	count.Add(1)
+	t.frames[trackIdx].Add(1)
 	for _, p := range packets {
 		if err := track.WriteRTP(p); err != nil {
 			t.ctrlMu.Lock()
@@ -135,47 +91,51 @@ func (t *videoTrack) writeEncoded(trackIdx byte, data []byte, ptsUs int64, log D
 // bound to the primary codec or the H.264 fallback track.
 type peerVideo struct {
 	*videoTrack
-	usesH264 atomic.Bool
+	fallback atomic.Bool
 }
 
 func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
 	t := v.videoTrack
 	codec, err := t.TrackLocalStaticRTP.Bind(peer)
-	if err == nil || t.h264 == nil {
-		return codec, err
+	fallback := err != nil && t.h264 != nil
+	if fallback {
+		codec, err = t.h264.Bind(peer)
 	}
-	codec, err = t.h264.Bind(peer)
-	if err != nil {
-		return codec, err
+	if err == nil {
+		v.fallback.Store(fallback)
+		t.changeViewers(v.trackIndex(), 1)
 	}
-	v.usesH264.Store(true)
-	t.changeFallbackViewers(1)
 	return codec, err
 }
 
 func (v *peerVideo) Unbind(peer webrtc.TrackLocalContext) error {
-	t := v.videoTrack
-	if !v.usesH264.Load() {
-		return t.TrackLocalStaticRTP.Unbind(peer)
+	idx := v.trackIndex()
+	track := v.TrackLocalStaticRTP
+	if idx == 1 {
+		track = v.h264
 	}
-	err := t.h264.Unbind(peer)
-	if err == nil {
-		t.changeFallbackViewers(-1)
+	if err := track.Unbind(peer); err != nil {
+		return err
 	}
-	return err
+	v.changeViewers(idx, -1)
+	return nil
 }
 
-func (t *videoTrack) changeFallbackViewers(delta int32) {
+func (t *videoTrack) changeViewers(idx, delta int) {
 	t.ctrlMu.Lock()
 	defer t.ctrlMu.Unlock()
-	n := t.viewers.Add(delta)
-	if (n == 0 || n == 1 && delta > 0) && t.onFallback != nil {
-		t.onFallback(n > 0)
+	t.viewers[idx] += delta
+	if t.viewers[idx] == 0 {
+		t.lastKey[idx] = time.Time{}
+	}
+	if t.control != nil {
+		counts := t.viewers
+		t.control(publishCtrlReq{Viewers: &counts})
 	}
 }
 
-func (v *peerVideo) keyframeTrackIndex() int {
-	if v.usesH264.Load() {
+func (v *peerVideo) trackIndex() int {
+	if v.fallback.Load() {
 		return 1
 	}
 	return 0

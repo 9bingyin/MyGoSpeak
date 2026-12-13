@@ -132,6 +132,39 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	}
 }
 
+func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
+	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	if err != nil || len(opts[0].Encoders) == 0 {
+		t.Skipf("H.264 encoder unavailable: %v", err)
+	}
+	eng, err := getLocalEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := eng.ConvertBGRAToI420(320, 180, 320*4, make([]byte, 320*180*4), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := publishEncoder{
+		engine: eng, settings: Settings{Codec: H264}.Normalize(), log: t.Logf,
+		candidates: []string{"missing_encoder", opts[0].Encoders[0]},
+	}
+	defer enc.close()
+	for range 2 {
+		packets, err := enc.encode(f, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(packets) == 0 || !packets[0].Keyframe {
+			t.Fatal("expected a decodable keyframe on join")
+		}
+		enc.close()
+		if len(enc.candidates) != 1 || enc.candidates[0] != opts[0].Encoders[0] {
+			t.Fatalf("unexpected candidates after close: %v", enc.candidates)
+		}
+	}
+}
+
 func TestH264KeyframeOnRequest(t *testing.T) {
 	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
 	if err != nil || len(opts[0].Encoders) == 0 {
@@ -482,7 +515,12 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer sender.Close()
+			defer func() {
+				sender.Close()
+				if video.viewers != [2]int{} {
+					t.Errorf("viewers after close: %v", video.viewers)
+				}
+			}()
 			if err := sender.SetConfiguration(webrtc.Configuration{}); err != nil {
 				t.Fatal(err)
 			}
@@ -528,11 +566,13 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 				}
 			}
 			out := video.TrackLocalStaticRTP
+			want := [2]int{1, 0}
 			if tc.codec == HEVC {
-				if video.viewers.Load() != 1 {
-					t.Fatal("H.264 fallback did not start")
-				}
+				want = [2]int{0, 1}
 				out = video.h264
+			}
+			if video.viewers != want {
+				t.Fatalf("negotiated viewers %v, want %v", video.viewers, want)
 			}
 			tick := time.NewTicker(20 * time.Millisecond)
 			defer tick.Stop()

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/honeybbq/teamspeak-go/stream"
@@ -21,6 +22,7 @@ type Events struct {
 func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
 	defer func() {
 		d.pending.Store(nil)
+		d.publishStatus.Store(nil)
 		d.Debug.failure("publish", result)
 	}()
 	c.Settings = c.Settings.Normalize()
@@ -111,7 +113,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 
-	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New("媒体进程启动超时，请检查采集设备和编码器")) })
+	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New("媒体进程启动超时，请检查采集设备")) })
 	defer startup.Stop()
 	var ready publishReadyResp
 	for {
@@ -154,18 +156,17 @@ published:
 			}
 		}
 	}()
-	d.Debug.printf("ready encoder=%s backend=%s color=%s %dx%d",
-		ready.Encoder, ready.BackendInfo, ready.ColorInfo, ready.Width, ready.Height)
+	d.Debug.printf("ready backend=%s color=%s %dx%d",
+		ready.BackendInfo, ready.ColorInfo, ready.Width, ready.Height)
 
-	videoTrack.setCallbacks(
-		func(active bool) {
-			_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{SetFallback: &active})
-		},
-		func(trackIdx int) {
-			d.Debug.printf("force keyframe track=%d", trackIdx)
-			_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{ForceKeyframe: &trackIdx})
-		},
-	)
+	videoTrack.control = func(ctrl publishCtrlReq) {
+		if ctrl.ForceKeyframe != nil {
+			d.Debug.printf("force keyframe track=%d", *ctrl.ForceKeyframe)
+		}
+		if err := wp.in.sendJSON(msgPublishCtrl, ctrl); err != nil {
+			stop(err)
+		}
+	}
 
 	access := stream.AccessibilityPublic
 	if c.Private {
@@ -257,7 +258,7 @@ published:
 	opusPkt := newOpusPacketizer()
 	writeAudio := d.Debug.rtpPacketWriter(audioTrack)
 	const stallTimeout = 8 * time.Second
-	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New("媒体进程超时，未收到编码画面")) })
+	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New("媒体进程超时，未收到画面或采集状态")) })
 	defer watchdog.Stop()
 
 	for {
@@ -269,14 +270,19 @@ published:
 			return wp.exitError("媒体进程中断", err)
 		}
 		switch kind {
+		case msgPublishStatus:
+			var status publishStatus
+			if err := json.Unmarshal(payload, &status); err != nil {
+				return err
+			}
+			d.publishStatus.Store(&status)
+			watchdog.Reset(stallTimeout)
 		case msgEncodedVideo:
 			trackIdx, _, ptsUs, data, err := decodeVideoPayload(payload)
 			if err != nil {
 				return err
 			}
-			if trackIdx == 0 {
-				watchdog.Reset(stallTimeout)
-			}
+			watchdog.Reset(stallTimeout)
 			videoTrack.writeEncoded(trackIdx, data, ptsUs, d.Debug)
 		case msgEncodedAudio:
 			samples, opusData, err := decodeAudioPayload(payload)
@@ -290,4 +296,21 @@ published:
 			return errors.New(string(payload))
 		}
 	}
+}
+
+func (d *Display) EncoderStatus() string {
+	status := d.publishStatus.Load()
+	if status == nil {
+		return ""
+	}
+	var parts []string
+	for i, name := range status.Encoders {
+		if name != "" {
+			parts = append(parts, fmt.Sprintf("%s · %d 人", name, status.Viewers[i]))
+		}
+	}
+	if len(parts) == 0 {
+		return "等待观众，编码器已停用"
+	}
+	return strings.Join(parts, " / ")
 }

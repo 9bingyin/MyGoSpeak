@@ -13,7 +13,7 @@ use crate::denoise::{Denoiser, NoiseMode, VoiceEstimate};
 use crate::device::{MixerEvent, SharedState};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
-use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, SpeakerLeveler};
+use crate::leveler::{DEFAULT_TARGET_LUFS, ShortTermProtection};
 use crate::mygo::Stats;
 
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
@@ -69,6 +69,36 @@ impl AppAudio {
     }
 }
 
+#[derive(Default)]
+struct MicLeveler {
+    agc: Option<Box<WebRtcProcessor>>,
+    protection: ShortTermProtection,
+}
+
+impl MicLeveler {
+    fn process_in_place(
+        &mut self,
+        samples: &mut [f32; FRAME_SAMPLES],
+        volume: f32,
+        target_lufs: f64,
+    ) {
+        let agc = self
+            .agc
+            .get_or_insert_with(|| Box::new(WebRtcProcessor::mic_agc()));
+        for frame in samples.as_chunks_mut::<AEC_FRAME_SAMPLES>().0 {
+            agc.process_capture_in_place(frame);
+        }
+        apply_volume(samples, volume);
+        self.protection.process_in_place(samples, target_lufs);
+    }
+}
+
+fn apply_volume(samples: &mut [f32], volume: f32) {
+    for sample in samples {
+        *sample *= volume;
+    }
+}
+
 /// Owns the non-real-time microphone consumer, WebRTC AEC3, denoiser, VAD gate,
 /// shared application audio bypass mixer, and libopus encoder.
 pub struct CapturePipeline {
@@ -79,7 +109,7 @@ pub struct CapturePipeline {
     echo_enabled: bool,
     denoiser: Denoiser,
     noise: NoiseMode,
-    mic_leveler: Option<Box<SpeakerLeveler>>,
+    mic_leveler: Option<MicLeveler>,
     pub target_lufs: f64,
     monitor: Option<SyncSender<MixerEvent>>,
     mic_limiter: BusLimiter,
@@ -126,10 +156,7 @@ impl CapturePipeline {
         self.last_mic_at = Some(Instant::now());
         self.webrtc = None;
         self.denoiser = Denoiser::new(self.noise);
-        if self.mic_leveler.is_some() {
-            self.mic_leveler = Some(Box::new(SpeakerLeveler::new()));
-        }
-        self.mic_limiter = BusLimiter::new();
+        self.reset_mic_gain();
         let _ = self.encoder.reset();
         self.hangover = 0;
     }
@@ -137,6 +164,7 @@ impl CapturePipeline {
     pub fn detach_consumer(&mut self) {
         self.consumer = None;
         self.denoiser = Denoiser::Bypass;
+        self.reset_mic_gain();
         self.last_mic_at = None;
         self.webrtc = None;
         self.speaking = false;
@@ -230,6 +258,7 @@ impl CapturePipeline {
     pub fn reset_mic(&mut self) {
         self.webrtc = None;
         self.denoiser.reset();
+        self.reset_mic_gain();
         self.mic_level_dbfs = None;
         self.hangover = 0;
         if let Some(input) = &mut self.consumer {
@@ -266,8 +295,14 @@ impl CapturePipeline {
 
     pub fn set_mic_leveling(&mut self, enabled: bool) {
         if self.mic_leveler.is_some() != enabled {
-            self.mic_leveler = enabled.then(|| Box::new(SpeakerLeveler::new()));
+            self.mic_leveler = enabled.then(MicLeveler::default);
+            self.mic_limiter = BusLimiter::new();
         }
+    }
+
+    fn reset_mic_gain(&mut self) {
+        self.mic_leveler = self.mic_leveler.is_some().then(MicLeveler::default);
+        self.mic_limiter = BusLimiter::new();
     }
 
     fn process_webrtc(&mut self) {
@@ -346,12 +381,11 @@ impl CapturePipeline {
 
         self.process_webrtc();
         self.estimate = self.denoiser.process_in_place(&mut self.frame_scratch);
-        if let Some(leveler) = &mut self.mic_leveler {
-            leveler.process_in_place(&mut self.frame_scratch, FrameKind::Normal, self.target_lufs);
-        }
         let volume = shared.input_volume();
-        for sample in &mut self.frame_scratch {
-            *sample *= volume;
+        if let Some(leveler) = &mut self.mic_leveler {
+            leveler.process_in_place(&mut self.frame_scratch, volume, self.target_lufs);
+        } else {
+            apply_volume(&mut self.frame_scratch, volume);
         }
         self.mic_limiter.process_in_place(&mut self.frame_scratch);
         let level_db = rms_dbfs(&self.frame_scratch);
@@ -547,7 +581,14 @@ mod tests {
                 panic!("missing music packet")
             };
             assert!(n > 0);
-            mixer.push_opus(1, seq, i64::from(seq) * 20_000, 1.0, &out[..n], &stats);
+            mixer.push_opus(
+                1,
+                seq,
+                i64::from(seq) * 20_000,
+                crate::mygo::SpeakerGain::UNITY,
+                &out[..n],
+                &stats,
+            );
         }
         let mut decoded = [[0.0; 2]; FRAME_SAMPLES];
         assert!(mixer.mix_into(&mut decoded, false, true, 1.0, &stats));
@@ -595,6 +636,44 @@ mod tests {
         mic.push_slice(&frame);
         cap.set_monitor(None);
         assert!(cap.step_opus_at(&state, &mut out, Instant::now()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mic_agc_protects_after_manual_gain_without_shifting_samples() -> Result<(), AudioError> {
+        let shared = SharedState::new();
+        shared.set_input_volume(4.0);
+        let mut cap = CapturePipeline::new()?;
+        cap.set_echo(false);
+        cap.set_noise(NoiseMode::Off);
+        cap.set_mic_leveling(true);
+        let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
+        cap.attach_consumer(input);
+        let mut process = |cap: &mut CapturePipeline,
+                           frame: &[f32]|
+         -> Result<[f32; FRAME_SAMPLES], AudioError> {
+            assert_eq!(mic.push_slice(frame), FRAME_SAMPLES);
+            let mut out = [0; FRAME_SAMPLES * 4];
+            assert_eq!(
+                cap.step_pcm(&shared, &mut out).transpose()?,
+                Some(out.len())
+            );
+            let bytes = out.as_chunks::<4>().0;
+            Ok(std::array::from_fn(|i| f32::from_le_bytes(bytes[i])))
+        };
+        let mut impulses = [0.0; FRAME_SAMPLES];
+        impulses[31] = 0.5;
+        impulses[712] = -0.5;
+        for (sample, original) in process(&mut cap, &impulses)?.into_iter().zip(impulses) {
+            assert_eq!(sample != 0.0, original != 0.0);
+            assert!(sample.abs() <= 0.892);
+        }
+
+        let loud = sine_frame(500.0, 0.2);
+        let protected = process(&mut cap, &loud)?;
+        assert!((rms_dbfs(&protected) - (DEFAULT_TARGET_LUFS + 6.0)).abs() < 0.2);
+        cap.set_mic_leveling(false);
+        assert_eq!(process(&mut cap, &loud)?, loud.map(|x| x * 4.0));
         Ok(())
     }
 
