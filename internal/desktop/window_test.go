@@ -1037,15 +1037,21 @@ func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testin
 	}
 
 	// Splitter exposes RoleSplitter with Range and keyboard resizing, and enforces main min width at 800px.
-	splitter, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度")
-	if !ok {
+	const sidebarResizeStep float32 = 10
+	splitter, ok := tester.AccessByRole(ui.RoleSplitter, "")
+	if !ok || splitter.Name == "" {
 		t.Fatalf("expected RoleSplitter for sidebar resizer")
 	}
 	if splitter.Min != float64(minSidebarWidth) || splitter.Max != float64(maxSidebarWidth) || splitter.Step != float64(sidebarResizeStep) {
 		t.Fatalf("unexpected splitter range/step: min=%v max=%v step=%v", splitter.Min, splitter.Max, splitter.Step)
 	}
-	if err := tester.Focus("调整侧边栏宽度"); err != nil {
+	if err := tester.Focus(splitter.Name); err != nil {
 		t.Fatalf("focus splitter: %v", err)
+	}
+	tester.Key(0, ui.KeyHome)
+	flush()
+	if got := win.sidebarWidth.Peek(); got != minSidebarWidth {
+		t.Fatalf("Home set sidebar width to %v", got)
 	}
 	beforeW := win.sidebarWidth.Peek()
 	tester.Key(0, ui.KeyRight)
@@ -1064,12 +1070,12 @@ func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testin
 	if toolbar, ok := tester.AccessByRole(ui.RoleToolbar, "主工具栏"); !ok || toolbar.Bounds.W < minMainWorkspaceWidth {
 		t.Fatalf("expected main workspace preserved at >=%.0fpx in 800px window, got toolbar=%+v", minMainWorkspaceWidth, toolbar.Bounds)
 	}
-	if sp, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度"); !ok || sp.Now != 399 || sp.Max != 399 || sp.Step != float64(sidebarResizeStep) {
+	if sp, ok := tester.AccessByRole(ui.RoleSplitter, splitter.Name); !ok || sp.Now != 399 || sp.Max != 399 || sp.Step != float64(sidebarResizeStep) {
 		t.Fatalf("expected splitter a11y Now=399 Max=399 Step=%v in 800px window, got %+v", sidebarResizeStep, sp)
 	}
 	tester.Key(0, ui.KeyLeft)
 	flush()
-	if sp, ok := tester.AccessByRole(ui.RoleSplitter, "调整侧边栏宽度"); !ok || sp.Now != 389 {
+	if sp, ok := tester.AccessByRole(ui.RoleSplitter, splitter.Name); !ok || sp.Now != 389 {
 		t.Fatalf("expected first KeyLeft from 399px to move immediately to 389px, got %+v", sp)
 	}
 }

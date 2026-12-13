@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v1.0.0-beta.12
+	github.com/egoist/mygo v1.0.0-beta.13
 	github.com/go-macos/screencapture v0.2.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/honeybbq/teamspeak-go v1.0.0-beta.28

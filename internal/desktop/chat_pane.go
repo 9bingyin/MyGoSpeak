@@ -42,8 +42,8 @@ func (w *Window) workspaceMode() workspaceMode {
 	return workspaceConnected
 }
 
-func (w *Window) renderMainWorkspace() {
-	ui.Column().Style(
+func (w *Window) renderMainWorkspace() ui.Element {
+	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Align(s.Stretch),

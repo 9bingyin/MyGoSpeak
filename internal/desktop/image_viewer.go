@@ -129,13 +129,12 @@ func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
 		source := func() ui.ImageSource { return photo.thumbnail }
 		if photo.original != nil {
 			longest := max(photo.size.X, photo.size.Y)
+			c := ui.Current()
 			bitmap := ui.NewAsync(func() int {
-				// Use a few size classes so resizing and zooming don't decode on every step.
-				needed := float32(longest) * visible.Get().scale
-				if needed <= 1536 && longest > 1536 {
-					return 1536
-				}
-				return longest
+				// Bucket physical pixels so zooming doesn't decode on every step.
+				const step = 1536
+				pixels := float32(longest) * visible.Get().scale * c.Scale().Get() * c.Zoom()
+				return min(longest, step*int(math.Ceil(float64(pixels)/step)))
 			}, func(ctx context.Context, side int) (*ui.Bitmap, error) {
 				if err := ctx.Err(); err != nil {
 					return nil, err

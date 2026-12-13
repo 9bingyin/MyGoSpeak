@@ -27,7 +27,6 @@ const (
 	minSidebarWidth       float32 = 310
 	maxSidebarWidth       float32 = 480
 	minMainWorkspaceWidth float32 = 400
-	sidebarResizeStep     float32 = 10
 	TopBarHeight                  = 52
 )
 
@@ -422,52 +421,28 @@ func (w *Window) View() {
 	}
 	w.pendingToasts = nil
 
-	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
-		s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
-	)
-	rootSize := rootRow.Size()
-	clampSidebarWidth := func(target, total float32) float32 {
-		hi := maxSidebarWidth
-		if total > 0 {
-			if room := total - minMainWorkspaceWidth - 1; room < hi {
-				hi = max(minSidebarWidth, room)
+	var sidebar, workspace ui.Element
+	ui.Split(w.sidebarWidth, func() { sidebar = w.renderSidebar() }, func() { workspace = w.renderMainWorkspace() }).
+		Limits(ui.SplitLimits{FirstMin: minSidebarWidth, FirstMax: maxSidebarWidth, SecondMin: minMainWorkspaceWidth}).
+		Reset(defaultSidebarWidth).
+		Collapsed(func() bool { return !w.sidebarOpen.Get() || w.video.fullscreen.Get() }).
+		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
+			s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
+		).
+		OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods != 0 || sidebar.FocusWithin() || workspace.FocusWithin() {
+				return false
 			}
-		}
-		return max(minSidebarWidth, min(hi, target))
-	}
-	effectiveSidebarWidth := func() float32 {
-		return clampSidebarWidth(w.sidebarWidth.Get(), rootSize.Get().Width)
-	}
-	effectiveSidebarWidthPeek := func() float32 {
-		return clampSidebarWidth(w.sidebarWidth.Peek(), rootSize.Peek().Width)
-	}
-
-	rootRow.Children(func() {
-		ui.Show(func() bool { return w.sidebarOpen.Get() && !w.video.fullscreen.Get() }, func() {
-			ui.Box().Style(
-				s.Width(effectiveSidebarWidth),
-				s.MinWidth(minSidebarWidth),
-				s.MaxWidth(maxSidebarWidth),
-				s.Shrink(1),
-				s.Height(s.Fill),
-				s.Overflow(s.Clip),
-			).Children(func() {
-				w.renderSidebar()
-			})
-
-			w.renderSidebarResizer(rootSize, clampSidebarWidth, effectiveSidebarWidth, effectiveSidebarWidthPeek)
+			switch ev.Key {
+			case ui.KeyHome:
+				w.sidebarWidth.Set(minSidebarWidth)
+			case ui.KeyEnd:
+				w.sidebarWidth.Set(maxSidebarWidth)
+			default:
+				return false
+			}
+			return true
 		})
-
-		// Keep the main workspace permanently mounted so toggling the sidebar preserves
-		// composer focus and message list scroll state while enforcing minimum width.
-		ui.Box().Style(
-			s.Grow(1),
-			s.MinWidth(minMainWorkspaceWidth),
-			s.Height(s.Fill),
-		).Children(func() {
-			w.renderMainWorkspace()
-		})
-	})
 
 	w.renderLiveDialogs()
 	w.renderImageViewer()
@@ -478,95 +453,6 @@ func (w *Window) View() {
 	w.renderMemberPrompt()
 	w.watchMemberGains()
 	w.renderToastViewport()
-}
-
-func (w *Window) renderSidebarResizer(
-	rootSize ui.Reader[ui.Size],
-	clampWidth func(target, total float32) float32,
-	effectiveWidth func() float32,
-	effectiveWidthPeek func() float32,
-) {
-	hovered := ui.NewSignal(false)
-	dragging := ui.NewSignal(false)
-	var dragStartWidth, dragStartX float32
-
-	handle := ui.Box().
-		Focusable().
-		Role(ui.RoleSplitter).
-		Label("调整侧边栏宽度").
-		Step(float64(sidebarResizeStep)).
-		OnKey(func(ev ui.KeyEvent) bool {
-			if ev.Mods != 0 {
-				return false
-			}
-			total := rootSize.Peek().Width
-			switch ev.Key {
-			case ui.KeyLeft:
-				w.sidebarWidth.Set(clampWidth(effectiveWidthPeek()-sidebarResizeStep, total))
-				return true
-			case ui.KeyRight:
-				w.sidebarWidth.Set(clampWidth(effectiveWidthPeek()+sidebarResizeStep, total))
-				return true
-			case ui.KeyHome:
-				w.sidebarWidth.Set(clampWidth(minSidebarWidth, total))
-				return true
-			case ui.KeyEnd:
-				w.sidebarWidth.Set(clampWidth(maxSidebarWidth, total))
-				return true
-			default:
-				return false
-			}
-		}).
-		Style(
-			s.Width(1),
-			s.Height(s.Fill),
-			s.NoShrink(true),
-			s.Background(func() s.Color {
-				if hovered.Get() || dragging.Get() {
-					return s.Palette.Accent
-				}
-				return colorHairline
-			}),
-		)
-
-	ui.Effect(func() {
-		hi := clampWidth(maxSidebarWidth, rootSize.Get().Width)
-		handle.Range(float64(minSidebarWidth), float64(hi), float64(effectiveWidth()))
-	})
-
-	handle.Children(func() {
-		grip := ui.Box().Style(
-			s.Position(s.Absolute),
-			s.Top(0),
-			s.Bottom(0),
-			s.Left(-3),
-			s.Width(7),
-			s.Cursor(s.CursorResizeEW),
-		)
-		grip.OnHover(func(in bool) { hovered.Set(in) })
-		grip.OnPointer(func(ev ui.PointerEvent) {
-			switch ev.Kind {
-			case ui.PointerPress:
-				if ev.Button != 0 {
-					return
-				}
-				if ev.Clicks == 2 {
-					w.sidebarWidth.Set(clampWidth(defaultSidebarWidth, rootSize.Peek().Width))
-					return
-				}
-				dragStartWidth = effectiveWidthPeek()
-				dragStartX = ev.Window.X
-				dragging.Set(true)
-			case ui.PointerMove:
-				if !dragging.Peek() {
-					return
-				}
-				w.sidebarWidth.Set(clampWidth(dragStartWidth+(ev.Window.X-dragStartX), rootSize.Peek().Width))
-			case ui.PointerRelease, ui.PointerCancel:
-				dragging.Set(false)
-			}
-		})
-	})
 }
 
 func (w *Window) renderToastViewport() {

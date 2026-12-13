@@ -16,13 +16,13 @@ import (
 	"teamspeak-client/internal/storage"
 )
 
-func (w *Window) renderSidebar() {
+func (w *Window) renderSidebar() ui.Element {
 	isHome := func() bool {
 		snap := w.snapshot.Get()
 		return snap.Status == ts.StatusDisconnected && !snap.Reconnecting
 	}
 
-	ui.Column().Style(
+	return ui.Column().Style(
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(colorSidebarBg),
