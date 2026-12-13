@@ -76,7 +76,13 @@ func (log DebugLog) connection(codecs []string) (*webrtc.PeerConnection, error) 
 	if log != nil {
 		settings.LoggerFactory = &logging.DefaultLoggerFactory{DefaultLogLevel: logging.LogLevelWarn, Writer: log}
 	}
-	cfg := webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:stun.l.google.com:19302"}}}}
+	// Gather in parallel across different routes and UDP ports on split networks.
+	stunURLs := []string{
+		"stun:stun.hitv.com:3478",
+		"stun:stun.l.google.com:19302",
+		"stun:stun.nextcloud.com:443",
+	}
+	cfg := webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: stunURLs}}}
 	log.printf("WebRTC codecs=%v ICE servers=%+v", codecs, cfg.ICEServers)
 	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(&engine), webrtc.WithSettingEngine(settings)).NewPeerConnection(cfg)
 	if err == nil && log != nil {
