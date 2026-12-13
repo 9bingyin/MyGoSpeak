@@ -80,7 +80,7 @@ func renderAvatarImage(picture ui.ImageSource, size float32) {
 }
 
 func (w *Window) renderBookmarkIcon(bm storage.Bookmark, size float32) {
-	if image := w.serverIcons[bm.Address]; image != nil {
+	if image := w.bookmarkIcons[bm.Address]; image != nil {
 		ui.Image(func() ui.ImageSource { return image }).Style(s.Width(size), s.Height(size), s.NoShrink(true))
 		return
 	}
@@ -162,7 +162,7 @@ func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, sig *ui
 		}
 		var source ui.ImageSource
 		if err == nil && len(data) > 0 {
-			if bitmap, _, err := decodeThumbnail(data, 96); err == nil {
+			if bitmap, _, _, err := decodeThumbnail(data, 96); err == nil {
 				source = bitmap
 			} else if key.Icon != 0 && bytes.Contains(data, []byte("<svg")) {
 				if svg, err := ui.ParseSVG(data); err == nil {
@@ -175,7 +175,9 @@ func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, sig *ui
 				return
 			}
 			if snap := w.snapshot.Peek(); source != nil && key.Icon != 0 && snap.View.Server.IconID == key.Icon {
-				w.serverIcons[snap.Address] = source
+				if _, bookmarked := w.bookmarkIcons[snap.Address]; bookmarked {
+					w.bookmarkIcons[snap.Address] = source
+				}
 			}
 			sig.Set(artworkResult{image: source, failed: source == nil})
 		})

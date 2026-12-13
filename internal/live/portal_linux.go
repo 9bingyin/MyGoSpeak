@@ -96,14 +96,15 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		}
 		return src, nil, errors.New("系统返回的共享来源与选择的类型不符")
 	}
-	src.open = func(ctx context.Context) (string, func(), error) {
+	nodeID := fmt.Sprintf("%d", nodes[0].ID)
+	src.CapKind = "pipewire"
+	src.Target = nodeID
+	src.openFD = func(ctx context.Context) (*os.File, string, error) {
 		var fd dbus.UnixFD
 		if err := obj.CallWithContext(ctx, iface+"OpenPipeWireRemote", 0, path, map[string]dbus.Variant{}).Store(&fd); err != nil {
-			return "", nil, err
+			return nil, "", err
 		}
-		file := os.NewFile(uintptr(fd), "screen share")
-		// Without a fixed pixel aspect ratio PipeWire can negotiate 1/INT_MAX with videoscale.
-		return fmt.Sprintf("pipewiresrc name=portal fd=%d path=%d do-timestamp=true keepalive-time=33 min-buffers=3 max-buffers=4 ! video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert", fd, nodes[0].ID), func() { file.Close() }, nil
+		return os.NewFile(uintptr(fd), "pipewire-remote"), nodeID, nil
 	}
 	src.Name = "屏幕共享"
 	if src.Kind == stream.SourceWindow {

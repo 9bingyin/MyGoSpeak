@@ -34,6 +34,11 @@ type ChatMessage struct {
 	Poke       bool
 }
 
+type LogEntry struct {
+	ID   uint64
+	Line string
+}
+
 // ServerSnapshot is an immutable view of the active TeamSpeak session for the desktop UI.
 type ServerSnapshot struct {
 	SessionGen      uint64
@@ -58,7 +63,7 @@ type ServerSnapshot struct {
 	AwayMessage     string
 	Speaking        map[ts.ClientID]bool
 	Messages        []ChatMessage
-	ConnectLogs     []string
+	ConnectLogs     []LogEntry
 	LastError       string
 }
 

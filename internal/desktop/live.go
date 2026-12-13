@@ -252,34 +252,34 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 	})
 }
 
-// The UI reads only the newest frame. An occluded window never queues frames
-// on the main thread, and an inactive publisher closes only the preview valve.
+// The UI reads only the newest YUV frame and uploads it directly to MyGo's GPU
+// YUV shader (NV12/I420). An occluded window never queues frames on the main
+// thread, and an inactive publisher pauses preview IPC in the media worker.
 func showLivePicture(d *live.Display, local bool, empty string) {
 	c := ui.Current()
 	hidden, active := c.WindowHidden(), c.WindowActive()
 	paused := func() bool { return hidden.Get() || local && !active.Get() }
 	bitmap := ui.NewSignal[*ui.Bitmap](nil)
-	var last *image.RGBA
+	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
 	interval := time.Second / 60
 	if local {
-		interval = time.Second / 15
+		interval = time.Second / live.PreviewFPS
 	}
+	ui.OnCleanup(func() {
+		d.Paused.Store(true)
+		d.ClearFrames()
+	})
 	ui.Watch(paused, func(p, _ bool) {
 		d.Paused.Store(p)
 		if p {
+			d.ClearFrames()
 			return
 		}
 		var cancel func()
 		var tick func()
 		tick = func() {
-			if frame := d.Image.Swap(nil); frame != nil {
-				if bm := bitmap.Peek(); bm == nil {
-					bitmap.Set(ui.NewBitmap(frame))
-				} else {
-					bm.Update(frame)
-				}
-				d.Recycle(last)
-				last = frame
+			if d.UpdateBitmap(bm) && bitmap.Peek() == nil {
+				bitmap.Set(bm)
 			}
 			cancel = c.After(interval, tick)
 		}

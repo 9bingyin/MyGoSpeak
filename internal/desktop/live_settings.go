@@ -25,23 +25,36 @@ func backendName(name string) string {
 	if name == "" {
 		return "自动选择"
 	}
-	for _, entry := range []struct{ prefix, label string }{
-		{"nvd3d11", "NVIDIA D3D11"},
-		{"nv", "NVIDIA"},
-		{"qsv", "Intel Quick Sync"},
-		{"amf", "AMD AMF"},
-		{"va", "VA-API"},
-		{"mf", "Media Foundation"},
-		{"vt", "VideoToolbox"},
-		{"d3d11", "Direct3D 11"},
-		{"openh264", "Cisco OpenH264"},
-		{"avdec", "FFmpeg"},
+	for _, entry := range []struct{ match, label string }{
+		{"_nvenc", "NVIDIA NVENC"},
+		{"_amf", "AMD AMF"},
+		{"_qsv", "Intel Quick Sync"},
+		{"_mf", "Media Foundation"},
+		{"_videotoolbox", "VideoToolbox"},
+		{"_vaapi", "VA-API"},
+		{"_d3d11va", "Direct3D 11"},
+		{"_dxva2", "DXVA2"},
+		{"libopenh264", "Cisco OpenH264"},
+		{"libdav1d", "dav1d 软件"},
+		{"libsvtav1", "SVT-AV1 软件"},
+		{"libx264", "x264 软件"},
+		{"libx265", "x265 软件"},
 	} {
-		if strings.HasPrefix(name, entry.prefix) {
+		if strings.Contains(name, entry.match) {
 			return entry.label + " · " + name
 		}
 	}
-	return name + " · 软件"
+	return "FFmpeg 软件 · " + name
+}
+
+func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, error), show func(T)) {
+	data := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (T, error) { return fetch(ctx) })
+	message := func(text string) { ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) }
+	ui.Errored(func(err error, _ func()) { message(err.Error()) }, func() {
+		ui.Loading(func() { message(pending) }, func() {
+			ui.Dynamic(func() { show(data.Get()) })
+		})
+	})
 }
 
 func (w *Window) renderVideoSettings() {
@@ -60,29 +73,10 @@ func (w *Window) renderVideoSettings() {
 	ui.Divider()
 	ui.Text("视频编解码器").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 	ui.DynamicOn(func() [2]bool { return [2]bool{hardware.Get(), openH264.Get()} }, func(_ [2]bool) {
-		ctx, cancel := context.WithCancel(w.ctx)
-		ui.OnCleanup(cancel)
-		message := ui.NewSignal("正在检测本机编解码器…")
-		options := ui.NewSignal[*[3]live.Options](nil)
 		v := settings.Peek()
-		go func() {
-			opts, err := live.Probe(v)
-			w.dispatch(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				if err != nil {
-					message.Set(err.Error())
-					return
-				}
-				options.Set(&opts)
-			})
-		}()
-		ui.DynamicOn(options.Get, func(opts *[3]live.Options) {
-			if opts == nil {
-				ui.Text(message).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-				return
-			}
+		loadLiveOptions("正在检测本机编解码器…", func(ctx context.Context) ([3]live.Options, error) {
+			return live.ProbeContext(ctx, v)
+		}, func(opts [3]live.Options) {
 			for i, codec := range live.Codecs {
 				label := codecLabel(codec)
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {

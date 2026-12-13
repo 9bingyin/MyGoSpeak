@@ -37,6 +37,10 @@ use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker}
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
 use mygo::{AudioApp, Buffer, Device, Engine, Error, Stats};
+use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
+
+#[global_allocator]
+static ALLOCATOR: &StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
@@ -202,14 +206,6 @@ impl Engine for NativeAudioEngine {
 
     fn stop_capture(&self) -> Result<(), Error> {
         self.send_command(Command::StopCapture)
-    }
-
-    fn open_broadcast_audio(
-        &self,
-        ids: Vec<String>,
-        gains: Vec<f64>,
-    ) -> Result<Arc<dyn mygo::BroadcastAudio>, Error> {
-        app_capture::open_broadcast(ids, gains)
     }
 
     fn audio_apps(&self) -> Result<Vec<AudioApp>, Error> {
@@ -393,6 +389,8 @@ impl Engine for NativeAudioEngine {
 
     fn stats(&self) -> Result<Stats, Error> {
         let mut stats = self.shared.stats.snapshot();
+        let heap = ALLOCATOR.stats();
+        stats.rust_heap_bytes = heap.bytes_allocated.saturating_sub(heap.bytes_deallocated) as u64;
         if !self.shared.input_muted.load(Ordering::Relaxed) {
             self.capture
                 .lock()

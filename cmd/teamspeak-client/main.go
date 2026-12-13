@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -13,12 +14,18 @@ import (
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/desktop"
+	"teamspeak-client/internal/live"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 	"teamspeak-client/internal/voice"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == live.MediaWorkerArg {
+		live.RunMediaWorker()
+		return
+	}
+
 	mygo.App.WhenReady(func() {
 		configDir, err := mygo.App.Path(mygo.PathAppData)
 		if err != nil {

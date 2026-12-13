@@ -74,7 +74,7 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 			sawBadDisconn = true
 		}
 		logs := snap.ConnectLogs
-		if snap.Status == ts.StatusConnecting && len(logs) > 0 && strings.Contains(logs[len(logs)-1], "level=DEBUG") {
+		if snap.Status == ts.StatusConnecting && len(logs) > 0 && strings.Contains(logs[len(logs)-1].Line, "level=DEBUG") {
 			select {
 			case logArrivedCh <- struct{}{}:
 			default:

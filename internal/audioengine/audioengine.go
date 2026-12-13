@@ -31,6 +31,7 @@ type Device struct {
 // Stats combines engine counters with readings from the current audio frames.
 // A nil reading means the corresponding processor has no active sample.
 type Stats struct {
+	RustHeapBytes        uint64
 	PlaybackStreamErrors uint64
 	CaptureStreamErrors  uint64
 	PlaybackUnderruns    uint64
@@ -59,12 +60,6 @@ type AudioApp struct {
 	Active bool
 }
 
-// BroadcastAudio mixes selected application outputs for the independent live track.
-type BroadcastAudio interface {
-	io.Closer
-	ReadPCM() ([]byte, error)
-}
-
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
 //
 //mygo:native
@@ -84,7 +79,6 @@ type Engine interface {
 	StopCapture() error
 	// AudioApps lists running applications whose audio output can be shared.
 	AudioApps() ([]AudioApp, error)
-	OpenBroadcastAudio(ids []string, gains []float64) (BroadcastAudio, error)
 	// StartAppAudio captures audio from the selected application ID and mixes it into outgoing audio.
 	StartAppAudio(appID string) error
 	// StopAppAudio stops any active application audio capture.

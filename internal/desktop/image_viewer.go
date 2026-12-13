@@ -23,32 +23,12 @@ func (w *Window) renderImageViewer() {
 			s.Padding(0), s.Gap(0), s.Radius(9), s.Overflow(s.Clip),
 			s.Background(colorElevatedBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
 		)
-		if photo.original == nil {
-			renderZoomableImage(photo.thumbnail, expanded)
-		} else {
-			original := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (*ui.Bitmap, error) {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				return ui.DecodeBitmap(photo.original)
+		ui.Errored(func(_ error, retry func()) {
+			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
+				ui.Text("原图解码失败")
+				ui.Button("重新加载").OnClick(retry)
 			})
-			ui.Errored(func(_ error, retry func()) {
-				ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-					ui.Text("原图解码失败")
-					ui.Button("重新加载").OnClick(retry)
-				})
-			}, func() {
-				ui.Loading(func() {
-					ui.Box().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Spinner() })
-				}, func() {
-					ui.DynamicOn(original.Get, func(bitmap *ui.Bitmap) {
-						if bitmap != nil {
-							renderZoomableImage(bitmap, expanded)
-						}
-					})
-				})
-			})
-		}
+		}, func() { renderZoomableImage(photo, expanded) })
 		ui.Row().Style(
 			s.Height(26), s.NoShrink(true), s.Align(s.Center), s.Padding(0, 10),
 			s.Background(colorContentBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colorHairline),
@@ -75,8 +55,8 @@ func viewerButton(label string, icon *ui.SVG, click func()) ui.Element {
 // Offsets are relative to the viewport center. A zero scale follows the available space.
 type imageView struct{ scale, x, y float32 }
 
-func renderZoomableImage(bitmap *ui.Bitmap, expanded *ui.Signal[bool]) {
-	width, height := ui.ImageSize(bitmap)
+func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
+	width, height := float32(photo.size.X), float32(photo.size.Y)
 	stage := ui.Box().Label("图片画布").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip))
 	size := stage.Size()
 	view := ui.NewSignal(imageView{})
@@ -146,7 +126,25 @@ func renderZoomableImage(bitmap *ui.Bitmap, expanded *ui.Signal[bool]) {
 		}
 	})
 	stage.Children(func() {
-		ui.Image(bitmap).Fit(ui.Contain).Label("原图").Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
+		source := func() ui.ImageSource { return photo.thumbnail }
+		if photo.original != nil {
+			longest := max(photo.size.X, photo.size.Y)
+			bitmap := ui.NewAsync(func() int {
+				// Use a few size classes so resizing and zooming don't decode on every step.
+				needed := float32(longest) * visible.Get().scale
+				if needed <= 1536 && longest > 1536 {
+					return 1536
+				}
+				return longest
+			}, func(ctx context.Context, side int) (*ui.Bitmap, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return ui.DecodeBitmapScaled(photo.original, side)
+			})
+			source = func() ui.ImageSource { return bitmap.Get() }
+		}
+		ui.Image(source).Fit(ui.Contain).Label("原图").Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
 			box, v := size.Get(), visible.Get()
 			w, h := width*v.scale, height*v.scale
 			return s.Of(s.Width(w), s.Height(h), s.Left((box.Width-w)/2+v.x), s.Top((box.Height-h)/2+v.y))

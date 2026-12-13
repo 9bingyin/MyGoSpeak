@@ -64,7 +64,9 @@ type Session struct {
 	confirmedAwayMessage string
 	speaking             map[ts.ClientID]bool
 	lastError            string
-	connectLogs          []string
+	connectLogs          []LogEntry
+	nextLogID            uint64
+	onStreamLog          func()
 	connectLogLevel      slog.LevelVar
 	nextMessageID        uint64
 	messages             []ChatMessage
@@ -879,13 +881,31 @@ func (s *Session) newConnectLogger(gen uint64) *slog.Logger {
 	return slog.New(handler)
 }
 
+func (s *Session) appendLogLocked(line string) {
+	s.nextLogID++
+	s.connectLogs = appendHistory(s.connectLogs, LogEntry{ID: s.nextLogID, Line: line}, 500)
+}
+
+// ConnectionLogs returns the current read-only history without building a server snapshot.
+func (s *Session) ConnectionLogs() []LogEntry {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return slices.Clip(s.connectLogs)
+}
+
+func (s *Session) SetStreamLogCallback(fn func()) {
+	s.mu.Lock()
+	s.onStreamLog = fn
+	s.mu.Unlock()
+}
+
 func (s *Session) appendConnectLog(gen uint64, line string) {
 	s.mu.Lock()
 	if s.generation != gen || (!s.connecting && !s.reconnecting) {
 		s.mu.Unlock()
 		return
 	}
-	s.connectLogs = appendHistory(s.connectLogs, line, 500)
+	s.appendLogLocked(line)
 	s.mu.Unlock()
 	s.notify()
 }
@@ -910,9 +930,12 @@ func (s *Session) appendStreamLog(gen, connection uint64, message string) {
 		s.mu.Unlock()
 		return
 	}
-	s.connectLogs = appendHistory(s.connectLogs, line, 500)
+	s.appendLogLocked(line)
+	changed := s.onStreamLog
 	s.mu.Unlock()
-	s.notify()
+	if changed != nil {
+		changed()
+	}
 }
 
 func (s *Session) Streams(gen, connection uint64) (*stream.Streams, func(string), error) {

@@ -39,7 +39,7 @@ func (w *Window) pasteImage(text string) bool {
 	if text != "" {
 		return false
 	}
-	clip := w.uiCtx.Clipboard().Data(transfer.PNG)
+	clip := ui.Current().Clipboard().Data(transfer.PNG)
 	data, err := clip.Read(transfer.PNG)
 	if err != nil || len(data) == 0 {
 		return false
@@ -68,7 +68,7 @@ func (w *Window) prepareImage(path string, data []byte) {
 		var draft draftImage
 		if err == nil && ctx.Err() == nil {
 			var format string
-			draft.preview, format, err = decodeThumbnail(data, 280)
+			draft.preview, format, _, err = decodeThumbnail(data, 280)
 			draft.upload.Data = data
 			draft.upload.Name = fmt.Sprintf("image_%d.%s", time.Now().UnixMilli(), format)
 		}

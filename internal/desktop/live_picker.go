@@ -7,13 +7,11 @@ import (
 	"image"
 	"runtime"
 	"slices"
-	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/live"
 )
 
@@ -85,11 +83,13 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 					if ctx.Err() != nil {
 						return
 					}
-					err := src.Preview(ctx, false, display.Image.Store)
+					var preview live.Previewer
+					defer preview.Close()
+					err := preview.Show(ctx, *src, false, display.SetPreview)
 					if err != nil && ctx.Err() == nil {
 						w.dispatch(func() {
 							if ctx.Err() == nil {
-								w.notifyError("无法预览", err)
+								w.notifyError("预览失败", err)
 							}
 						})
 					}
@@ -116,38 +116,20 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
-	message := ui.NewSignal("正在查找来源…")
-	sources := ui.NewSignalFunc([]live.Source(nil), nil)
 	choosing := ui.NewSignal(false)
-	go func() {
-		list, err := live.Sources(kind)
-		w.dispatch(func() {
-			if ctx.Err() != nil {
-				return
-			}
-			switch {
-			case err != nil:
-				message.Set(err.Error())
-			case len(list) == 0:
-				message.Set("未找到可用来源")
-			default:
-				message.Set("")
-				sources.Set(list)
-			}
-		})
-	}()
-	ui.Show(func() bool { return message.Get() != "" }, func() { ui.Text(message).Style(s.TextColor(s.Palette.TextMuted)) })
-	ui.Dynamic(func() {
-		list := sources.Get()
+	loadLiveOptions("正在查找来源…", func(context.Context) ([]live.Source, error) {
+		return live.Sources(kind)
+	}, func(list []live.Source) {
 		if len(list) == 0 {
+			ui.Text("未找到可用来源").Style(s.TextColor(s.Palette.TextMuted))
 			return
 		}
-		previews := make([]*ui.Signal[*ui.Bitmap], len(list))
+		var thumbnails live.Previewer
+		ui.OnCleanup(func() { go thumbnails.Close() })
 		ui.Box().Style(s.Columns(s.Repeat(2, s.Fr(1))), s.Width(s.Fill), s.Gap(10)).Children(func() {
 			for i := range list {
 				src := &list[i]
 				preview := ui.NewSignal[*ui.Bitmap](nil)
-				previews[i] = preview
 				choose := func() {
 					p.clear()
 					if src.Pick == nil {
@@ -176,7 +158,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 						})
 					}()
 				}
-				ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Pick != nil && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
+				card := ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Pick != nil && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
 					ui.Show(func() bool { return preview.Get() != nil }, func() { ui.Image(preview.Peek()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill)) }, func() {
 						if src.Minimized {
 							ui.Text("已最小化")
@@ -188,29 +170,37 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 					})
 					ui.Text(src.Name).Style(s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(7), s.Padding(5, 8), s.Radius(6), s.SingleLine(true), s.Background(s.RGBA(0, 0, 0, 0.75)), s.TextColor(s.Hex("#ffffff")), s.FontSize(12))
 				})
+				if kind != stream.SourceCamera && !src.Minimized && src.Pick == nil {
+					w.loadThumbnail(ctx, &thumbnails, card, src, preview)
+				}
 			}
 		})
-		if kind == stream.SourceCamera {
+	})
+}
+
+func (w *Window) loadThumbnail(ctx context.Context, thumbnails *live.Previewer, card ui.Element, src *live.Source, preview *ui.Signal[*ui.Bitmap]) {
+	visible := card.InView(ui.InViewOptions{})
+	hidden := ui.Current().WindowHidden()
+	ui.Watch(func() bool { return visible.Get() && !hidden.Get() }, func(on, _ bool) {
+		if !on {
+			preview.Set(nil)
 			return
 		}
+		if preview.Peek() != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		ui.OnCleanup(cancel)
 		go func() {
-			for i, src := range list {
-				if ctx.Err() != nil {
-					return
-				}
-				if src.Minimized || src.Pick != nil {
-					continue
-				}
-				once, stop := context.WithTimeout(ctx, 1500*time.Millisecond)
-				_ = src.Preview(once, true, func(img *image.RGBA) {
-					w.dispatch(func() {
-						if ctx.Err() == nil {
-							previews[i].Set(ui.NewBitmap(img))
-						}
-					})
+			thumbnails.Show(ctx, *src, true, func(yuv *ui.YUVImage) {
+				w.dispatch(func() {
+					if ctx.Err() == nil {
+						bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+						bm.UpdateYUV(yuv)
+						preview.Set(bm)
+					}
 				})
-				stop()
-			}
+			})
 		}()
 	})
 }
@@ -333,7 +323,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 }
 
 type audioSource struct {
-	app      audioengine.AudioApp
+	app      live.AudioApp
 	selected *ui.Signal[bool]
 	db       *ui.Signal[float64]
 }
@@ -347,53 +337,26 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 	enabled := ui.NewSignal(false)
 	mode := ui.NewSignal(0)
 	master := ui.NewSignal(0.0)
-	apps := ui.NewSignalFunc([]audioSource(nil), nil)
-	message := ui.NewSignal("正在查找应用…")
-	svc := w.audioService
-	provider, _ := svc.(live.AudioProvider)
-	ui.Watch(enabled.Get, func(on, _ bool) {
-		if !on || svc == nil {
-			return
-		}
-		message.Set("正在查找应用…")
-		apps.Set(nil)
-		ctx, cancel := context.WithCancel(w.mediaCtx)
-		ui.OnCleanup(cancel)
-		go func() {
-			list, err := svc.AudioApps()
-			w.dispatch(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				if err != nil {
-					message.Set(err.Error())
-					return
-				}
-				var rows []audioSource
-				for _, app := range list {
-					match := src.PID != 0 && src.PID == app.PID
-					rows = append(rows, audioSource{app, ui.NewSignal(match), ui.NewSignal(0.0)})
-				}
-				apps.Set(rows)
-				message.Set("未找到可共享音频的应用")
-			})
-		}()
-	})
+	var apps []audioSource
 	liveRow("应用程序音频", func() {
 		ui.Show(enabled, func() { ui.Segmented(mode, "所选应用", "排除所选", "全部应用") })
-		ui.Switch(enabled, "").Label("共享应用音频").Disabled(provider == nil && runtime.GOOS != "windows")
+		ui.Switch(enabled, "").Label("共享应用音频")
 	})
 	ui.Show(enabled, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Background(colorRowSelectFill), s.Radius(9), s.Padding(9, 12), s.Gap(5)).Children(func() {
 			liveRow("主音量", func() { liveGain("直播主音量", master) })
-			ui.Show(func() bool { return mode.Get() != 2 || runtime.GOOS != "windows" }, func() {
-				ui.Dynamic(func() {
-					list := apps.Get()
-					if len(list) == 0 {
-						ui.Text(message).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-						return
+			loadLiveOptions("正在查找应用…", live.AudioApps, func(list []live.AudioApp) {
+				apps = make([]audioSource, 0, len(list))
+				ui.OnCleanup(func() { apps = nil })
+				for _, app := range list {
+					match := src.PID != 0 && src.PID == app.PID
+					apps = append(apps, audioSource{app, ui.NewSignal(match), ui.NewSignal(0.0)})
+				}
+				ui.Show(func() bool { return mode.Get() != 2 || runtime.GOOS != "windows" }, func() {
+					if len(apps) == 0 {
+						ui.Text("未找到可共享音频的应用").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					}
-					for _, row := range list {
+					for _, row := range apps {
 						ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.MinHeight(30)).Children(func() {
 							ui.Show(func() bool { return mode.Get() != 2 }, func() { ui.Checkbox(row.selected, "").Label(row.app.Name) })
 							ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
@@ -408,17 +371,22 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 		if !enabled.Peek() {
 			return live.AudioMix{}, nil
 		}
-		mix := live.AudioMix{Provider: provider, Volume: linearGain(master.Peek()), System: mode.Peek() == 2 && runtime.GOOS == "windows"}
+		mix := live.AudioMix{Volume: linearGain(master.Peek()), System: mode.Peek() == 2 && runtime.GOOS == "windows"}
 		if mix.System {
 			return mix, nil
 		}
-		for _, row := range apps.Peek() {
-			if mode.Peek() == 2 || row.selected.Peek() == (mode.Peek() == 0) {
+		mix.Dynamic = mode.Peek() != 0
+		for _, row := range apps {
+			if mode.Peek() == 1 && row.selected.Peek() {
+				mix.Excluded = append(mix.Excluded, row.app.ID)
+				continue
+			}
+			if mix.Dynamic || row.selected.Peek() {
 				mix.IDs = append(mix.IDs, row.app.ID)
 				mix.Gains = append(mix.Gains, linearGain(row.db.Peek()))
 			}
 		}
-		if len(mix.IDs) == 0 {
+		if !mix.Enabled() {
 			return mix, errors.New("请选择要共享音频的应用")
 		}
 		return mix, nil

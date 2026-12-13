@@ -555,8 +555,9 @@ func TestPipelineDetectsTargetAppExitAndNotifiesCallback(t *testing.T) {
 	if activeID, _ := p.AppAudioState(); activeID != "" {
 		t.Fatalf("expected activeID cleared after natural exit, got %q", activeID)
 	}
-}
-
-func (f *fakeAudioEngine) OpenBroadcastAudio([]string, []float64) (audioengine.BroadcastAudio, error) {
-	return nil, nil
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	if eng.appAudioStopCnt != 1 || eng.appAudioID != "" {
+		t.Fatalf("capture still held after target exit: id=%q stops=%d", eng.appAudioID, eng.appAudioStopCnt)
+	}
 }

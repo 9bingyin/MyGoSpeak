@@ -1,16 +1,21 @@
+// Package live connects TeamSpeak's P2P signalling to WebRTC and the isolated
+// native media engine (FFmpeg codecs + OS native screen/window/camera/audio capture).
 package live
 
 import (
 	"context"
-	"errors"
-	"fmt"
-	"image"
+	"maps"
+	"os"
+	"runtime/debug"
 	"slices"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/honeybbq/teamspeak-go/stream"
+
+	"teamspeak-client/internal/liveengine"
 )
 
 const (
@@ -27,6 +32,7 @@ var (
 )
 
 type CodecOptions struct{ Encoder, Decoder string }
+
 type Settings struct {
 	SoftwareOnly                        bool
 	DisableOpenH264                     bool
@@ -57,70 +63,55 @@ func (s Settings) Normalize() Settings {
 
 type Options struct{ Encoders, Decoders []string }
 
-func Probe(s Settings) ([3]Options, error) {
-	var all [3]Options
-	if err := load(); err != nil {
-		return all, err
+func optionsFromInventory(inv liveengine.CodecInventory) [3]Options {
+	return [3]Options{
+		{Encoders: inv.H264Encoders, Decoders: inv.H264Decoders},
+		{Encoders: inv.H265Encoders, Decoders: inv.H265Decoders},
+		{Encoders: inv.AV1Encoders, Decoders: inv.AV1Decoders},
 	}
-	for i, codec := range Codecs {
-		c := strings.ToLower(codec)
-		opt := &all[i]
-		if !s.SoftwareOnly {
-			for _, prefix := range []string{"nvd3d11", "nv", "qsv", "amf", "va", "mf"} {
-				opt.Encoders = append(opt.Encoders, prefix+c+"enc")
-			}
-			for _, prefix := range []string{"d3d11", "nv", "va", "qsv"} {
-				opt.Decoders = append(opt.Decoders, prefix+c+"dec")
-			}
-			if codec != AV1 {
-				opt.Encoders = append(opt.Encoders, "vtenc_"+c+"_hw")
-			}
-			opt.Decoders = append(opt.Decoders, "vtdec_hw")
-		}
-		switch codec {
-		case H264:
-			if !s.DisableOpenH264 {
-				opt.Encoders = append(opt.Encoders, "openh264enc")
-				opt.Decoders = append(opt.Decoders, "openh264dec")
-			}
-			opt.Encoders = append(opt.Encoders, "x264enc")
-		case HEVC:
-			opt.Encoders = append(opt.Encoders, "x265enc")
-		case AV1:
-			opt.Encoders = append(opt.Encoders, "av1enc", "rav1enc", "svtav1enc")
-			opt.Decoders = append(opt.Decoders, "dav1ddec", "av1dec")
-		}
-		opt.Decoders = append(opt.Decoders, "avdec_"+c)
-		filter := func(names []string, plugin string) []string {
-			if !available(plugin) {
-				return nil
-			}
-			return slices.DeleteFunc(names, func(name string) bool { return !available(name) })
-		}
-		opt.Encoders = filter(opt.Encoders, "rtp"+c+"pay")
-		opt.Decoders = filter(opt.Decoders, "rtp"+c+"depay")
-	}
-	return all, nil
 }
 
 func prefer(names []string, name string) []string {
-	if slices.Contains(names, name) {
-		return []string{name}
+	if i := slices.Index(names, name); i > 0 {
+		names = slices.Clone(names)
+		copy(names[1:i+1], names[:i])
+		names[0] = name
 	}
 	return names
 }
 
-// Source holds a platform capture description or a system picker.
+// Source holds a native platform capture descriptor or a system picker.
 type Source struct {
 	Kind      stream.Source
 	Name      string
 	PID       uint32
-	input     string
-	fallback  string
+	CapKind   string // "screen", "window", "camera", "pipewire", "x11_screen", "x11_window", "v4l2"
+	Target    string // platform handle / rect / device path / PipeWire node ID
 	Minimized bool
 	Pick      func(context.Context, Source) (Source, func(), error)
-	open      func(context.Context) (string, func(), error)
-	feed      func(context.Context, *pipeline, int) error
+	openFD    func(context.Context) (*os.File, string, error)
+}
+
+// AudioApp describes a running application whose audio can be shared in live streams.
+type AudioApp struct {
+	PID    uint32
+	ID     string
+	Name   string
+	Active bool
+}
+
+// AudioMix configures the independent live broadcast audio source.
+type AudioMix struct {
+	IDs      []string
+	Gains    []float64
+	System   bool
+	Dynamic  bool
+	Excluded []string
+	Volume   float64
+}
+
+func (m AudioMix) Enabled() bool {
+	return m.System || m.Dynamic || len(m.IDs) > 0
 }
 
 type Config struct {
@@ -130,190 +121,149 @@ type Config struct {
 	Private bool
 }
 
-func (s Source) start(ctx context.Context, fps int, spec string) (*pipeline, error) {
-	p, err := startPipeline(spec)
-	if err != nil || s.feed == nil {
-		return p, err
-	}
-	capture, cancel := context.WithCancelCause(ctx)
-	done := make(chan struct{})
-	p.capture = capture
-	p.stopCapture = func() {
-		cancel(nil)
-		<-done
-	}
-	go func() {
-		defer close(done)
-		cancel(s.feed(capture, p, fps))
-	}()
-	return p, nil
+// Display holds the latest decoded or preview YUV frame for MyGo's GPU YUV renderer.
+type Display struct {
+	Debug   DebugLog
+	Paused  atomic.Bool
+	Volume  atomic.Int32
+	pending atomic.Pointer[displayFrame]
+	spare   atomic.Pointer[displayFrame]
+	shown   *displayFrame // UI thread only
 }
 
-func (s Source) Preview(ctx context.Context, one bool, show func(*image.RGBA)) error {
-	if s.open != nil {
-		input, release, err := s.open(ctx)
-		if err != nil {
-			return err
-		}
-		defer release()
-		s.input = input
-	}
-	if s.Minimized || s.input == "" {
-		return errors.New("无法预览该来源")
-	}
-	err := s.preview(ctx, one, show)
-	if err != nil && ctx.Err() == nil && s.fallback != "" {
-		s.input, s.fallback = s.fallback, ""
-		return s.preview(ctx, one, show)
-	}
-	return err
+type displayFrame struct {
+	image   *ui.YUVImage
+	payload []byte
 }
 
-func (s Source) preview(ctx context.Context, one bool, show func(*image.RGBA)) error {
-	width := 640
-	if one {
-		width = 304
-	}
-	spec := fmt.Sprintf("%s ! videorate drop-only=true ! videoscale ! video/x-raw,width=%d,height=[1,1080],framerate=[1/1,10/1],pixel-aspect-ratio=1/1", s.input, width)
-	p, err := s.start(ctx, 10, spec+frameSink)
+func (d *Display) SetPreview(img *ui.YUVImage) {
+	d.pending.Store(&displayFrame{image: img})
+}
+
+func (d *Display) queueFrame(payload []byte) error {
+	img, _, err := decodeYUVPayload(payload)
 	if err != nil {
 		return err
 	}
-	defer p.close()
-	deadline := time.Now().Add(5 * time.Second)
-	if one && s.fallback != "" {
-		deadline = time.Now().Add(750 * time.Millisecond)
+	if old := d.pending.Swap(&displayFrame{image: img, payload: payload}); old != nil {
+		d.spare.Store(old)
 	}
-	for ctx.Err() == nil {
-		img, err := p.frame(100*time.Millisecond, nil)
-		if err != nil {
-			return err
-		}
-		if img == nil && !deadline.IsZero() && time.Now().After(deadline) {
-			return errors.New("等待预览首帧超时")
-		}
-		if img != nil {
-			deadline = time.Time{}
-			show(img)
-			if one {
-				return nil
+	return nil
+}
+
+// UpdateBitmap runs on the UI thread. MyGo borrows the current planes until the next update.
+func (d *Display) UpdateBitmap(bitmap *ui.Bitmap) bool {
+	frame := d.pending.Swap(nil)
+	if frame == nil {
+		return false
+	}
+	bitmap.UpdateYUV(frame.image)
+	if d.shown != nil && d.shown.payload != nil {
+		d.spare.Store(d.shown)
+	}
+	d.shown = frame
+	return true
+}
+
+func (d *Display) ClearFrames() {
+	d.pending.Store(nil)
+	d.spare.Store(nil)
+	d.shown = nil
+}
+
+// FrameBytes counts the YUV planes retained by the display, on the UI thread.
+func (d *Display) FrameBytes() int {
+	var total int
+	for _, frame := range []*displayFrame{d.shown, d.pending.Load(), d.spare.Load()} {
+		if frame != nil {
+			for _, plane := range frame.image.Planes {
+				total += len(plane)
 			}
 		}
 	}
-	return ctx.Err()
+	return total
 }
 
-func encoder(name string, s Settings) string {
-	switch name {
-	case "openh264enc":
-		return fmt.Sprintf("openh264enc bitrate=%d gop-size=%d complexity=low", s.Kbps*1000, s.FPS)
-	case "x264enc", "x265enc":
-		return fmt.Sprintf("%s tune=zerolatency speed-preset=ultrafast bitrate=%d key-int-max=%d", name, s.Kbps, s.FPS)
-	case "vaav1enc":
-		return fmt.Sprintf("vaav1enc hierarchical-level=1 bitrate=%d key-int-max=%d", s.Kbps, s.FPS)
-	case "av1enc":
-		return fmt.Sprintf("av1enc usage-profile=realtime cpu-used=8 lag-in-frames=0 target-bitrate=%d keyframe-max-dist=%d", s.Kbps, s.FPS)
-	case "svtav1enc":
-		// Capped CRF keeps forced keyframes enabled. SVT's low-delay mode can
-		// block GStreamer's packet drain after the first frame.
-		return fmt.Sprintf("svtav1enc name=svt preset=9 crf=35 intra-period-length=%d parameters-string=hierarchical-levels=2:enable-tf=0:lookahead=0:mbr=%d", s.FPS-1, s.Kbps)
-	case "rav1enc":
-		return fmt.Sprintf("rav1enc speed-preset=10 low-latency=true rdo-lookahead-frames=1 bitrate=%d max-key-frame-interval=%d", s.Kbps*1000, s.FPS)
-	}
-	extra := ""
-	switch {
-	case strings.HasPrefix(name, "va"):
-		extra = "key-int-max"
-	case strings.HasPrefix(name, "vt"):
-		return fmt.Sprintf("%s realtime=true bitrate=%d max-keyframe-interval=%d", name, s.Kbps, s.FPS)
-	default:
-		extra = "gop-size"
-	}
-	return fmt.Sprintf("%s bitrate=%d %s=%d", name, s.Kbps, extra, s.FPS)
+var mediaMetrics struct {
+	sync.Mutex
+	workers     map[int]string
+	lastCleanup time.Time
+	lastBackend string
+	reclaim     *time.Timer
 }
 
-const alignVideo = " ! videobox name=alignment ! video/x-raw,format=I420"
-
-func (c Config) spec(name string) string {
-	scale := ""
-	if c.Height > 0 {
-		scale = fmt.Sprintf(",height=%d", c.Height)
-	}
-	rate := fmt.Sprintf("video/x-raw,framerate=%d/1", c.FPS)
-	// Without drop-only, videorate holds a static window’s first frame until the next update.
-	dropOnly := c.Source.Kind == stream.SourceWindow || strings.HasPrefix(c.Source.input, "pipewiresrc ")
-	if dropOnly {
-		rate += fmt.Sprintf(";video/x-raw,framerate=[1/1,%d/1]", c.FPS)
-	}
-	input := fmt.Sprintf("%s ! videorate drop-only=%t ! %s ! tee name=split", c.Source.input, dropOnly, rate)
-	preview := fmt.Sprintf(" split. ! queue max-size-buffers=1 leaky=downstream ! valve name=preview ! videorate drop-only=true ! video/x-raw,framerate=[1/1,%d/1] ! videoscale ! video/x-raw,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1", min(15, c.FPS))
-	if c.Source.Kind == stream.SourceWindow || c.Source.Kind == stream.SourceScreen {
-		scale += ",colorimetry=bt709"
-	}
-	output := " split. ! queue max-size-buffers=3 leaky=downstream ! videoconvertscale ! video/x-raw,format=I420" + scale + ",pixel-aspect-ratio=1/1" + alignVideo
-	if c.Codec != H264 {
-		// Keep at most one raw buffer available for peers negotiating H.264.
-		output += " ! tee name=aligned aligned. ! appsink name=raw sync=false async=false max-buffers=1 drop=true wait-on-eos=false aligned."
-	}
-	return input + preview + frameSink + output + c.Settings.encode(name)
-}
-
-func (s Settings) encode(name string) string {
-	codec := strings.ToLower(s.Codec)
-	encoded := encoder(name, s)
-	parser := codec + "parse"
-	pay := "rtp" + codec + "pay mtu=1150"
-	switch s.Codec {
-	case H264:
-		// Let the parser insert one SPS/PPS pair per IDR, including after a PLI.
-		encoded += " ! video/x-h264,profile=constrained-baseline"
-		parser += " config-interval=-1 ! video/x-h264,stream-format=avc,alignment=au"
-		pay += " aggregate-mode=zero-latency"
-	case HEVC:
-		pay += " config-interval=-1"
-	}
-	return " ! videoconvert ! " + encoded + " ! " + parser + " ! " + pay + packetSink
-}
-
-type Display struct {
-	Debug  DebugLog
-	Paused atomic.Bool
-	Volume atomic.Int32
-	Image  atomic.Pointer[image.RGBA]
-	spare  atomic.Pointer[image.RGBA]
-}
-
-// Recycle returns the previous bitmap only after MyGo has switched to a new frame.
-func (d *Display) Recycle(previous *image.RGBA) {
-	if previous != nil {
-		d.spare.Store(previous)
-	}
-}
-
-func (d *Display) show(ctx context.Context, p *pipeline, requestKeyframe func()) error {
-	last := time.Now()
-	paused := false
-	for ctx.Err() == nil {
-		if next := d.Paused.Load(); paused != next && p.gate != 0 {
-			paused = next
-			gst.set(p.gate, "drop", fmt.Sprint(paused))
+func trackWorker(pid int, backend string) {
+	mediaMetrics.Lock()
+	defer mediaMetrics.Unlock()
+	if backend != "" {
+		if mediaMetrics.workers == nil {
+			mediaMetrics.workers = make(map[int]string)
 		}
-		img, err := p.frame(80*time.Millisecond, &d.spare)
-		if err != nil {
-			return err
+		mediaMetrics.workers[pid] = backend
+		mediaMetrics.lastBackend = backend
+		if mediaMetrics.reclaim != nil {
+			mediaMetrics.reclaim.Stop()
 		}
-		if img == nil {
-			if requestKeyframe != nil && time.Since(last) >= 500*time.Millisecond && ctx.Err() == nil {
-				requestKeyframe()
-				last = time.Now()
-			}
-			continue
-		}
-		last = time.Now()
-		if !d.Paused.Load() {
-			img = d.Image.Swap(img)
-		}
-		d.Recycle(img)
+		return
 	}
-	return ctx.Err()
+	delete(mediaMetrics.workers, pid)
+	if len(mediaMetrics.workers) == 0 {
+		mediaMetrics.lastCleanup = time.Now()
+		if mediaMetrics.lastBackend != "probe" && mediaMetrics.lastBackend != "audio-apps" {
+			// Coalesce thumbnail workers and let the UI release its last bitmap first.
+			mediaMetrics.reclaim = time.AfterFunc(2*time.Second, debug.FreeOSMemory)
+		}
+	}
+}
+
+func WorkerProcesses() map[int]string {
+	mediaMetrics.Lock()
+	defer mediaMetrics.Unlock()
+	return maps.Clone(mediaMetrics.workers)
+}
+
+func MediaStats() (active int, peers int64, lastCleanup time.Time) {
+	mediaMetrics.Lock()
+	defer mediaMetrics.Unlock()
+	return len(mediaMetrics.workers), activePeers.Load(), mediaMetrics.lastCleanup
+}
+
+func EngineStatus() string {
+	mediaMetrics.Lock()
+	defer mediaMetrics.Unlock()
+	if len(mediaMetrics.workers) == 0 {
+		return "空闲（独立子进程模式，主进程未加载媒体库）"
+	}
+	if mediaMetrics.lastBackend != "" {
+		return "独立子进程运行中 · " + mediaMetrics.lastBackend
+	}
+	return "独立子进程运行中"
+}
+
+// Local in-process liveengine singleton, used only inside the media worker subprocess
+// (or directly in unit tests). Main UI processes use the worker subprocess so FFmpeg
+// and GPU capture drivers never stay resident in the main process.
+var (
+	localEngineOnce sync.Once
+	localEngineInst liveengine.Engine
+	localEngineErr  error
+)
+
+func getLocalEngine() (liveengine.Engine, error) {
+	localEngineOnce.Do(func() {
+		localEngineInst, localEngineErr = liveengine.NewEngine()
+	})
+	return localEngineInst, localEngineErr
+}
+
+func ProbeDirect(s Settings) ([3]Options, error) {
+	eng, err := getLocalEngine()
+	if err != nil {
+		return [3]Options{}, err
+	}
+	inv, err := eng.ProbeCodecs(s.SoftwareOnly, s.DisableOpenH264)
+	if err != nil {
+		return [3]Options{}, err
+	}
+	return optionsFromInventory(inv), nil
 }

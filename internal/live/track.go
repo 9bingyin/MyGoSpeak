@@ -1,64 +1,141 @@
 package live
 
 import (
-	"context"
-	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
-	"golang.org/x/sync/errgroup"
 )
 
 const mediaStreamID = "stream-p2p-av"
 
 // Each peer negotiates one video codec. Peers that need H.264 share a
-// second encoder, fed from the same capture only while they are watching.
+// second encoder inside the publish worker, enabled only while they are watching.
 type videoTrack struct {
 	*webrtc.TrackLocalStaticRTP
 	codecs     []string
 	h264       *webrtc.TrackLocalStaticRTP
-	encoders   []string
-	keyframe   atomic.Uint64
+	primaryPkt *videoPacketizer
+	h264Pkt    *videoPacketizer
 	frames     atomic.Uint64
 	h264Frames atomic.Uint64
 	viewers    atomic.Int32
-	wake       chan struct{}
-	failed     chan struct{}
+
+	ctrlMu          sync.Mutex
+	onFallback      func(active bool)
+	onKeyframe      func(trackIdx int)
+	lastKeyPrimary  time.Time
+	lastKeyFallback time.Time
+	lastWriteErr    time.Time
 }
 
-func newVideoTrack(s Settings) (*videoTrack, error) {
+func newVideoTrack(s Settings, h264Encoders []string) (*videoTrack, error) {
 	primary, err := webrtc.NewTrackLocalStaticRTP(videoCodec(s.Codec), "video", mediaStreamID)
 	if err != nil {
 		return nil, err
 	}
-	t := &videoTrack{TrackLocalStaticRTP: primary, codecs: []string{s.Codec}}
-	if s.Codec == H264 {
-		return t, nil
+	t := &videoTrack{
+		TrackLocalStaticRTP: primary,
+		codecs:              []string{s.Codec},
+		primaryPkt:          newVideoPacketizer(s.Codec),
 	}
-	opts, err := Probe(s)
-	if err != nil {
-		return nil, err
-	}
-	t.encoders = prefer(opts[0].Encoders, s.Backends[0].Encoder)
-	if len(t.encoders) == 0 {
+	if s.Codec == H264 || len(h264Encoders) == 0 {
 		return t, nil
 	}
 	t.h264, err = webrtc.NewTrackLocalStaticRTP(videoCodec(H264), "video", mediaStreamID)
 	if err != nil {
 		return nil, err
 	}
+	t.h264Pkt = newVideoPacketizer(H264)
 	t.codecs = append(t.codecs, H264)
-	t.wake = make(chan struct{}, 1)
-	t.failed = make(chan struct{})
 	return t, nil
 }
 
-// A failed secondary encoder only ends peers that negotiated H.264.
+func (t *videoTrack) setCallbacks(onFallback func(bool), onKeyframe func(int)) {
+	t.ctrlMu.Lock()
+	t.onFallback = onFallback
+	t.onKeyframe = onKeyframe
+	t.ctrlMu.Unlock()
+}
+
+func (t *videoTrack) requestKeyframe(trackIdx int) {
+	now := time.Now()
+	t.ctrlMu.Lock()
+	cb := t.onKeyframe
+	if cb == nil {
+		t.ctrlMu.Unlock()
+		return
+	}
+	switch trackIdx {
+	case 0:
+		if now.Sub(t.lastKeyPrimary) < 300*time.Millisecond {
+			t.ctrlMu.Unlock()
+			return
+		}
+		t.lastKeyPrimary = now
+	case 1:
+		if now.Sub(t.lastKeyFallback) < 300*time.Millisecond {
+			t.ctrlMu.Unlock()
+			return
+		}
+		t.lastKeyFallback = now
+	default:
+		if now.Sub(t.lastKeyPrimary) < 300*time.Millisecond && now.Sub(t.lastKeyFallback) < 300*time.Millisecond {
+			t.ctrlMu.Unlock()
+			return
+		}
+		t.lastKeyPrimary = now
+		t.lastKeyFallback = now
+	}
+	t.ctrlMu.Unlock()
+	cb(trackIdx)
+}
+
+func (t *videoTrack) writeEncoded(trackIdx byte, data []byte, ptsUs int64, log DebugLog) {
+	var (
+		track *webrtc.TrackLocalStaticRTP
+		pktzr *videoPacketizer
+		count *atomic.Uint64
+	)
+	if trackIdx == 1 {
+		if t.h264 == nil || t.h264Pkt == nil {
+			return
+		}
+		track = t.h264
+		pktzr = t.h264Pkt
+		count = &t.h264Frames
+	} else {
+		track = t.TrackLocalStaticRTP
+		pktzr = t.primaryPkt
+		count = &t.frames
+	}
+	packets := pktzr.packetize(data, ptsUs)
+	if len(packets) == 0 {
+		return
+	}
+	count.Add(1)
+	for _, p := range packets {
+		if err := track.WriteRTP(p); err != nil {
+			t.ctrlMu.Lock()
+			shouldLog := time.Since(t.lastWriteErr) >= time.Second
+			if shouldLog {
+				t.lastWriteErr = time.Now()
+			}
+			t.ctrlMu.Unlock()
+			if shouldLog {
+				log.failure("write video RTP", err)
+			}
+		}
+	}
+}
+
+// peerVideo wraps the shared videoTrack so we remember whether this specific peer
+// bound to the primary codec or the H.264 fallback track.
 type peerVideo struct {
 	*videoTrack
-	ctx    context.Context
-	cancel context.CancelFunc
+	usesH264 atomic.Bool
 }
 
 func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
@@ -71,113 +148,49 @@ func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParamete
 	if err != nil {
 		return codec, err
 	}
-	go func() {
-		select {
-		case <-v.ctx.Done():
-		case <-t.failed:
-			v.cancel()
-		}
-	}()
-	if t.viewers.Add(1) == 1 {
-		select {
-		case t.wake <- struct{}{}:
-		default:
-		}
-	}
+	v.usesH264.Store(true)
+	t.changeFallbackViewers(1)
 	return codec, err
 }
 
-func (t *videoTrack) Unbind(peer webrtc.TrackLocalContext) error {
-	err := t.TrackLocalStaticRTP.Unbind(peer)
-	if err == nil || t.h264 == nil {
-		return err
+func (v *peerVideo) Unbind(peer webrtc.TrackLocalContext) error {
+	t := v.videoTrack
+	if !v.usesH264.Load() {
+		return t.TrackLocalStaticRTP.Unbind(peer)
 	}
-	if err = t.h264.Unbind(peer); err == nil {
-		t.viewers.Add(-1)
+	err := t.h264.Unbind(peer)
+	if err == nil {
+		t.changeFallbackViewers(-1)
 	}
 	return err
 }
 
-// A departing viewer must not stop the shared encoder.
-func (log DebugLog) rtpWriter(track *webrtc.TrackLocalStaticRTP) func([]byte) error {
+func (t *videoTrack) changeFallbackViewers(delta int32) {
+	t.ctrlMu.Lock()
+	defer t.ctrlMu.Unlock()
+	n := t.viewers.Add(delta)
+	if (n == 0 || n == 1 && delta > 0) && t.onFallback != nil {
+		t.onFallback(n > 0)
+	}
+}
+
+func (v *peerVideo) keyframeTrackIndex() int {
+	if v.usesH264.Load() {
+		return 1
+	}
+	return 0
+}
+
+// A departing viewer must not stop the shared audio sender.
+func (log DebugLog) rtpPacketWriter(track *webrtc.TrackLocalStaticRTP) func(*rtp.Packet) {
 	var lastError time.Time
-	return func(packet []byte) error {
-		if _, err := track.Write(packet); err != nil && time.Since(lastError) >= time.Second {
+	return func(pkt *rtp.Packet) {
+		if pkt == nil {
+			return
+		}
+		if err := track.WriteRTP(pkt); err != nil && time.Since(lastError) >= time.Second {
 			log.failure("write "+track.Kind().String()+" RTP", err)
 			lastError = time.Now()
 		}
-		return nil
 	}
-}
-
-func (t *videoTrack) sendVideo(ctx context.Context, p *pipeline, track *webrtc.TrackLocalStaticRTP, log DebugLog) error {
-	var served uint64
-	var last time.Time
-	write := log.rtpWriter(track)
-	frames := &t.frames
-	if track == t.h264 {
-		frames = &t.h264Frames
-	}
-	return p.readPackets(ctx, func(packet []byte) error {
-		// Only the pipeline owner touches GStreamer. Coalesce requests from all viewers.
-		if requested := t.keyframe.Load(); requested != served && time.Since(last) >= 300*time.Millisecond {
-			served, last = requested, time.Now()
-			ok := p.forceKeyframe(track.Codec().MimeType != webrtc.MimeTypeH264)
-			log.printf("force keyframe codec=%s accepted=%t", track.Codec().MimeType, ok)
-		}
-		if log != nil && len(packet) >= 12 && packet[1]&0x80 != 0 { // RTP marker ends a video frame.
-			frames.Add(1)
-		}
-		return write(packet)
-	})
-}
-
-func (t *videoTrack) runFallback(ctx context.Context, raw uintptr, s Settings, log DebugLog) error {
-	s.Codec = H264
-watch:
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-t.wake:
-		}
-		for _, name := range t.encoders {
-			if ctx.Err() != nil || t.viewers.Load() == 0 {
-				continue watch
-			}
-			p, err := startPipeline("appsrc name=input is-live=true format=time max-buffers=2 leaky-type=downstream" + s.encode(name))
-			if err != nil {
-				log.failure(name, err)
-				continue
-			}
-			err = t.sendFallback(ctx, raw, p, log)
-			p.close()
-			log.failure(name, err)
-			if errors.Is(err, context.Canceled) {
-				continue watch
-			}
-		}
-		close(t.failed)
-		return nil
-	}
-}
-
-func (t *videoTrack) sendFallback(ctx context.Context, raw uintptr, p *pipeline, log DebugLog) error {
-	group, run := errgroup.WithContext(ctx)
-	group.Go(func() error { return t.sendVideo(run, p, t.h264, log) })
-	group.Go(func() error {
-		for run.Err() == nil && t.viewers.Load() > 0 {
-			sample := gst.pull(raw, uint64(100*time.Millisecond))
-			if sample == 0 {
-				continue
-			}
-			result := gst.pushSample(p.input, sample)
-			gst.sampleUnref(sample)
-			if result != 0 {
-				return errors.New("H.264 编码已停止")
-			}
-		}
-		return context.Canceled
-	})
-	return group.Wait()
 }

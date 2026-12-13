@@ -17,6 +17,7 @@ var windowsFound []Source
 var user32 = windows.NewLazySystemDLL("user32.dll")
 var getTitle = user32.NewProc("GetWindowTextW")
 var isMinimized = user32.NewProc("IsIconic")
+
 var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
 	if !windows.IsWindowVisible(hwnd) {
 		return 1
@@ -37,38 +38,35 @@ var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uin
 		return 1
 	}
 	minimized, _, _ := isMinimized.Call(uintptr(hwnd))
-	src := desktopSource(stream.SourceWindow, windows.UTF16ToString(title[:n]), fmt.Sprintf("capture-api=wgc window-handle=%d", hwnd))
-	src.PID, src.Minimized = pid, minimized != 0
-	windowsFound = append(windowsFound, src)
+	windowsFound = append(windowsFound, Source{
+		Kind:      stream.SourceWindow,
+		Name:      windows.UTF16ToString(title[:n]),
+		PID:       pid,
+		CapKind:   "window",
+		Target:    fmt.Sprintf("%d", uintptr(hwnd)),
+		Minimized: minimized != 0,
+	})
 	return 1
 })
+
 var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintptr {
 	name := fmt.Sprintf("屏幕 %d", len(windowsFound)+1)
-	windowsFound = append(windowsFound, desktopSource(stream.SourceScreen, name, fmt.Sprintf("monitor-handle=%d", monitor)))
+	windowsFound = append(windowsFound, Source{
+		Kind:    stream.SourceScreen,
+		Name:    name,
+		CapKind: "screen",
+		Target:  fmt.Sprintf("%d", monitor),
+	})
 	return 1
 })
 
-// D3D12 retains the latest WGC frame while a window is idle and handles HDR desktops.
-func desktopSource(kind stream.Source, name, target string) Source {
-	src := Source{Kind: kind, Name: name, input: "d3d12screencapturesrc " + target + " ! video/x-raw"}
-	if kind == stream.SourceWindow {
-		// The 1.26 D3D11 backend only updates both dimensions in client mode.
-		target += " window-capture-mode=client"
-	}
-	src.fallback = "d3d11screencapturesrc " + target + " ! d3d11download"
-	return src
-}
-
 func Sources(kind stream.Source) ([]Source, error) {
-	if err := load(); err != nil {
-		return nil, err
-	}
 	if kind == stream.SourceCamera {
-		return []Source{{Kind: kind, Name: "默认摄像头", input: "mfvideosrc"}}, nil
+		return []Source{{Kind: kind, Name: "默认摄像头", CapKind: "camera", Target: "default"}}, nil
 	}
 	enumMu.Lock()
 	defer enumMu.Unlock()
-	windowsFound = nil
+	defer func() { windowsFound = nil }()
 	if kind == stream.SourceWindow {
 		if err := windows.EnumWindows(enumerateWindow, nil); err != nil {
 			return nil, err

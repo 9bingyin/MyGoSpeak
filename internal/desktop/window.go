@@ -60,6 +60,8 @@ type Service interface {
 	MemberConnection(context.Context, teamspeak.MemberTarget) (ts.ClientConnectionInfo, error)
 	ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error
 	Snapshot() teamspeak.ServerSnapshot
+	ConnectionLogs() []teamspeak.LogEntry
+	SetStreamLogCallback(func())
 	RoundTrip() (tsclient.RoundTripEstimate, bool)
 	Connect(ctx context.Context, params teamspeak.ConnectParams) error
 	Reconnect(ctx context.Context) error
@@ -142,11 +144,6 @@ type appAudioPopoverState struct {
 	volume     *ui.Signal[float64]
 }
 
-type pendingToast struct {
-	title string
-	kind  string
-}
-
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
 	video         videoState
@@ -158,7 +155,7 @@ type Window struct {
 	account       accountState
 	mediaCtx      context.Context
 	cancelMedia   context.CancelFunc
-	serverIcons   map[string]ui.ImageSource
+	bookmarkIcons map[string]ui.ImageSource
 	artwork       map[teamspeak.Artwork]*artworkLoad
 	downloadSlots chan struct{}
 	badges        *ui.Signal[map[string]myteamspeak.Badge]
@@ -167,10 +164,10 @@ type Window struct {
 	audioStore    *storage.AudioSettingsStore
 	rawDispatch   func(func())
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	closed atomic.Bool
-	uiCtx  *ui.Context
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closed  atomic.Bool
+	mounted bool
 
 	unsubscribe func()
 	snapshot    *ui.Signal[teamspeak.ServerSnapshot]
@@ -191,11 +188,12 @@ type Window struct {
 	selectedTreeKey *ui.Signal[treeNodeKey]
 	seenChannels    map[ts.ChannelID]bool
 
-	composerText *ui.Signal[string]
-	draftImage   *ui.Signal[*draftImage]
-	zoomImage    *ui.Signal[*chatImage]
-	imageBusy    *ui.Signal[bool]
-	cancelImage  context.CancelFunc
+	composerText                  *ui.Signal[string]
+	draftImage                    *ui.Signal[*draftImage]
+	zoomImage                     *ui.Signal[*chatImage]
+	chatThumbBytes, chatFileBytes int
+	imageBusy                     *ui.Signal[bool]
+	cancelImage                   context.CancelFunc
 
 	micMuted     *ui.Signal[bool]
 	speakerMuted *ui.Signal[bool]
@@ -220,7 +218,7 @@ type Window struct {
 	audioApplyRunning    bool
 	audioSettingsGen     uint64
 
-	pendingToasts []pendingToast
+	pendingToasts []ui.Toast
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
@@ -237,7 +235,6 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		store:             store,
 		profile:           ui.NewSignalFunc(storage.Profile{}, nil),
 		account:           newAccountState(),
-		serverIcons:       make(map[string]ui.ImageSource),
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
 		downloadSlots:     make(chan struct{}, 3),
 		rawDispatch:       dispatch,
@@ -321,7 +318,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		w.loadPreferences()
 		local, err := store.Load()
 		if err != nil {
-			w.pendingToasts = append(w.pendingToasts, pendingToast{title: "读取本地资料失败：" + err.Error(), kind: "error"})
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "读取本地资料失败：" + err.Error(), Type: "error"})
 		} else {
 			w.showProfile(local, true)
 		}
@@ -396,24 +393,28 @@ func (w *Window) notifyError(prefix string, err error) {
 		title += "：" + err.Error()
 	}
 	w.dispatch(func() {
-		if w.uiCtx != nil {
-			w.uiCtx.AddToast(ui.Toast{Title: title, Type: "error"})
+		if w.mounted {
+			ui.Current().AddToast(ui.Toast{Title: title, Type: "error"})
 			return
 		}
-		w.pendingToasts = append(w.pendingToasts, pendingToast{title: title, kind: "error"})
+		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: title, Type: "error"})
 	})
 }
 
 // View builds the native desktop interface once for MyGo 1.0.
 func (w *Window) View() {
 	c := ui.Current()
-	w.uiCtx = c
+	w.mounted = true
+	ui.OnCleanup(func() { w.mounted = false })
 	c.SetMenuPresentation(ui.PopoverMenus)
-	w.applyThemeMode(w.themeMode.Peek())
+	applyThemeMode(w.themeMode.Peek())
 	if w.store != nil {
 		w.watchPreferences()
 	}
-	w.flushToasts()
+	for _, toast := range w.pendingToasts {
+		c.AddToast(toast)
+	}
+	w.pendingToasts = nil
 
 	rootRow := ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
 		s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
@@ -562,20 +563,6 @@ func (w *Window) renderSidebarResizer(
 	})
 }
 
-func (w *Window) flushToasts() {
-	c := ui.Current()
-	if len(w.pendingToasts) == 0 {
-		return
-	}
-	for _, item := range w.pendingToasts {
-		c.AddToast(ui.Toast{
-			Title: item.title,
-			Type:  item.kind,
-		})
-	}
-	w.pendingToasts = nil
-}
-
 func (w *Window) renderToastViewport() {
 	ui.ToastViewport(func(viewport ui.Element) {
 		viewport.Style(
@@ -614,7 +601,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.appAudio.activeName.Set("")
 	}
 
-	if !newSession && w.uiCtx != nil {
+	if !newSession && w.mounted {
 		var lastID uint64
 		if n := len(previous.Messages); n > 0 {
 			lastID = previous.Messages[n-1].ID
@@ -625,7 +612,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		}
 		for _, msg := range snap.Messages[start:] {
 			if msg.Poke {
-				w.uiCtx.AddToast(ui.Toast{Title: msg.Body})
+				ui.Current().AddToast(ui.Toast{Title: msg.Body})
 			}
 		}
 	}
@@ -913,7 +900,7 @@ func (w *Window) showSettings(tab string) {
 func (w *Window) loadPreferences() {
 	prefs, err := w.store.LoadPreferences()
 	if err != nil {
-		w.pendingToasts = append(w.pendingToasts, pendingToast{title: "读取偏好设置失败：" + err.Error(), kind: "error"})
+		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "读取偏好设置失败：" + err.Error(), Type: "error"})
 		return
 	}
 	w.video.settings.Set(prefs.Video.Normalize())
@@ -968,14 +955,15 @@ func (w *Window) watchPreferences() {
 	}, nil)
 }
 
-func (w *Window) applyThemeMode(mode int) {
+func applyThemeMode(mode int) {
+	c := ui.Current()
 	switch mode {
 	case 1:
-		w.uiCtx.SetTheme(ui.DarkTheme())
+		c.SetTheme(ui.DarkTheme())
 	case 2:
-		w.uiCtx.SetTheme(ui.LightTheme())
+		c.SetTheme(ui.LightTheme())
 	default:
-		w.uiCtx.SetTheme(nil)
+		c.SetTheme(nil)
 	}
 }
 

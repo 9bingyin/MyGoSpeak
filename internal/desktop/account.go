@@ -55,6 +55,11 @@ func (w *Window) defaultNickname() string {
 func (w *Window) showProfile(p storage.Profile, reset bool) {
 	old, _ := w.profile.Peek().Identity("")
 	current, _ := p.Identity("")
+	icons := make(map[string]ui.ImageSource, len(p.Bookmarks))
+	for _, bm := range p.Bookmarks {
+		icons[bm.Address] = w.bookmarkIcons[bm.Address]
+	}
+	w.bookmarkIcons = icons
 	w.profile.Set(p)
 	if _, ok := p.Identity(w.account.selected.Peek()); reset || !ok || w.account.selected.Peek() == "" {
 		w.account.selected.Set(current.ID)
@@ -162,7 +167,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 					a := &w.account
 					a.busy.Set(false)
 					a.status.Set("网络暂不可用，稍后自动恢复登录")
-					a.stop = w.uiCtx.After(time.Minute, w.RestoreAccount)
+					a.stop = ui.Current().After(time.Minute, w.RestoreAccount)
 				})
 				return
 			}
@@ -284,7 +289,7 @@ func (w *Window) syncAccount() {
 }
 
 func (w *Window) closeProfileDialogs() {
-	clear(w.serverIcons)
+	clear(w.bookmarkIcons)
 	w.connectForm.open.Set(false)
 	w.connectForm.serverPassword.Set("")
 	w.quickAddress.Set("")

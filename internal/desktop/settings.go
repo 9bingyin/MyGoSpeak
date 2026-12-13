@@ -71,7 +71,7 @@ var settingsNavItems = []settingsNavItem{
 		icon:     iconPalette,
 		keywords: "外观 主题 深色 浅色 系统 theme dark light appearance",
 	},
-	{id: settingsTabDebug, group: "应用", label: "调试", icon: iconActivity, keywords: "诊断 连接 网络 日志 音频 降噪 回声 平衡 debug logs"},
+	{id: settingsTabDebug, group: "应用", label: "调试", icon: iconActivity, keywords: "诊断 连接 网络 日志 音频 降噪 回声 平衡 内存 直播 管线 GC debug logs memory"},
 	{
 		id:       settingsTabAbout,
 		group:    "应用",
@@ -394,7 +394,7 @@ func (w *Window) renderSettingsAppearanceTab() {
 				ui.Text("选择界面配色主题，或自动跟随系统外观").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色").OnChange(func() {
-				w.applyThemeMode(w.themeMode.Peek())
+				applyThemeMode(w.themeMode.Peek())
 			})
 		})
 	})

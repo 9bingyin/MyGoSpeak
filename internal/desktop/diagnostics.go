@@ -3,7 +3,12 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -12,40 +17,90 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/live"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/internal/teamspeak"
 )
 
 const (
 	debugMetrics = iota
 	debugLogs
+	debugMemory
 )
 
 type debugSample struct {
-	rtt        tsclient.RoundTripEstimate
-	hasRTT     bool
-	settings   storage.AudioSettings
-	stats      audioengine.Stats
-	audioError string
+	rtt                               tsclient.RoundTripEstimate
+	hasRTT                            bool
+	settings                          storage.AudioSettings
+	stats                             audioengine.Stats
+	audioError, mediaEngine           string
+	resident, processDetail           uint64
+	goMemory, heapAlloc, heapReleased uint64
+	gcCount                           int64
+	lastGC, lastCleanup               time.Time
+	goroutines, pipelines             int
+	peers                             int64
 }
 
 func (w *Window) renderDebugTab() {
 	section := w.settings.debugSection
+	hidden := ui.Current().WindowHidden()
+	history := ui.NewSignalFunc([]teamspeak.LogEntry(nil), sameHistory[teamspeak.LogEntry])
+	ui.Watch(func() bool { return section.Get() == debugLogs && !hidden.Get() }, func(visible, _ bool) {
+		if !visible {
+			history.Set(nil)
+			return
+		}
+		var pending atomic.Bool
+		active := true
+		w.service.SetStreamLogCallback(func() {
+			if pending.Swap(true) {
+				return
+			}
+			w.dispatch(func() {
+				pending.Store(false)
+				if active {
+					history.Set(w.service.ConnectionLogs())
+				}
+			})
+		})
+		ui.OnCleanup(func() {
+			active = false
+			w.service.SetStreamLogCallback(nil)
+		})
+		ui.WatchFunc(func() []teamspeak.LogEntry { return w.snapshot.Get().ConnectLogs }, func(_, _ []teamspeak.LogEntry) {
+			history.Set(w.service.ConnectionLogs())
+		}, sameHistory[teamspeak.LogEntry])
+	})
 	ui.Row().Style(s.Width(s.Fill), s.Padding(16, 24), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		ui.Segmented(section, "实时指标", "连接日志")
+		ui.Segmented(section, "实时指标", "连接日志", "内存")
 		ui.Spacer()
 		ui.Show(func() bool { return section.Get() == debugLogs }, func() {
-			ui.Button("复制日志").Disabled(func() bool { return len(w.snapshot.Get().ConnectLogs) == 0 }).OnClick(func() {
-				ui.Current().WriteClipboard(strings.Join(w.snapshot.Peek().ConnectLogs, "\n"))
+			ui.Button("复制日志").Disabled(func() bool { return len(history.Get()) == 0 }).OnClick(func() {
+				var text strings.Builder
+				for i, entry := range w.service.ConnectionLogs() {
+					if i > 0 {
+						text.WriteByte('\n')
+					}
+					text.WriteString(entry.Line)
+				}
+				ui.Current().WriteClipboard(text.String())
 			})
 		})
 	})
 	ui.DynamicOn(section.Get, func(index int) {
 		if index == debugLogs {
-			w.renderConnectionLogs()
+			renderConnectionLogs(history)
 			return
 		}
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 24, 24, 24), s.Gap(12)).Children(w.renderMetrics)
+		ui.Show(func() bool { return !hidden.Get() }, func() {
+			render := w.renderMetrics
+			if index == debugMemory {
+				render = w.renderMemory
+			}
+			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 24, 24, 24), s.Gap(12)).Children(render)
+			})
 		})
 	})
 }
@@ -62,8 +117,27 @@ func (w *Window) pollMetrics() *ui.Signal[debugSample] {
 	go func() {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
+		var gc debug.GCStats
+		memory := []metrics.Sample{
+			{Name: "/memory/classes/total:bytes"},
+			{Name: "/memory/classes/heap/objects:bytes"},
+			{Name: "/memory/classes/heap/released:bytes"},
+		}
 		for ctx.Err() == nil {
 			var next debugSample
+			next.resident, next.processDetail = processMemory(os.Getpid())
+			next.pipelines, next.peers, next.lastCleanup = live.MediaStats()
+			next.mediaEngine = live.EngineStatus()
+			next.goroutines = runtime.NumGoroutine()
+			metrics.Read(memory)
+			next.heapAlloc = memory[1].Value.Uint64()
+			next.heapReleased = memory[2].Value.Uint64()
+			next.goMemory = memory[0].Value.Uint64() - next.heapReleased
+			debug.ReadGCStats(&gc)
+			next.gcCount = gc.NumGC
+			if gc.NumGC > 0 {
+				next.lastGC = gc.LastGC
+			}
 			next.rtt, next.hasRTT = w.service.RoundTrip()
 			if audio == nil {
 				next.audioError = "音频引擎不可用"
@@ -121,6 +195,44 @@ func (w *Window) renderMetrics() {
 				return fmt.Sprintf("%d ms", ms)
 			})
 		})
+	})
+	ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Wrap(true)).Children(func() {
+		metricPanel("进程与直播", func() {
+			metricRow("进程常驻", func() string { return processSize(sample.Get().resident) })
+			metricRow(processDetailLabel, func() string { return processSize(sample.Get().processDetail) })
+			metricRow("直播状态", func() string {
+				session := w.video.current.Get()
+				switch {
+				case session == nil:
+					return "空闲"
+				case !session.publishing:
+					return "观看中"
+				case !session.ready.Get():
+					return "正在开播"
+				default:
+					return "直播中"
+				}
+			})
+			metricRow("WebRTC 会话", func() string { return fmt.Sprint(sample.Get().peers) })
+			metricRow("媒体子进程", func() string { return fmt.Sprint(sample.Get().pipelines) })
+			metricRow("上次媒体清理", func() string { return metricTime(sample.Get().lastCleanup) })
+		})
+		metricPanel("Go 运行时", func() {
+			metricRow("Go 管理内存", func() string { return processSize(sample.Get().goMemory) })
+			metricRow("Go 堆已用", func() string { return processSize(sample.Get().heapAlloc) })
+			metricRow("已归还系统", func() string { return fmt.Sprintf("%.1f MiB", float64(sample.Get().heapReleased)/(1<<20)) })
+			metricRow("GC 次数", func() string { return fmt.Sprint(sample.Get().gcCount) })
+			metricRow("上次 GC", func() string { return metricTime(sample.Get().lastGC) })
+			metricRow("Goroutine", func() string { return fmt.Sprint(sample.Get().goroutines) })
+		})
+	})
+	settingsCard("直播媒体引擎", func() {
+		ui.Text(func() string {
+			if status := sample.Get().mediaEngine; status != "" {
+				return status
+			}
+			return "空闲"
+		}).Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 	})
 	ui.DynamicOn(func() string { return sample.Get().audioError }, func(message string) {
 		if message != "" {
@@ -180,6 +292,20 @@ func (w *Window) renderMetrics() {
 	})
 }
 
+func processSize(bytes uint64) string {
+	if bytes == 0 {
+		return "—"
+	}
+	return bufferSize(bytes)
+}
+
+func metricTime(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.Format("15:04:05")
+}
+
 func decibels(value *float64, unit string) string {
 	if value == nil {
 		return "—"
@@ -208,23 +334,11 @@ func metricTile(label string, value func() string) {
 	})
 }
 
-func (w *Window) renderConnectionLogs() {
-	history := ui.NewMemoFunc(func() []string { return w.snapshot.Get().ConnectLogs }, sameHistory[string])
-	type entry struct {
-		index int
-		line  string
-	}
+func renderConnectionLogs(history *ui.Signal[[]teamspeak.LogEntry]) {
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Padding(0, 24, 24, 24)).Children(func() {
 		ui.Show(func() bool { return len(history.Get()) > 0 }, func() {
-			ui.List(func() []entry {
-				logs := history.Get()
-				out := make([]entry, len(logs))
-				for i, line := range logs {
-					out[i] = entry{i, line}
-				}
-				return out
-			}, func(e entry) entry { return e }, func(e entry, _ ui.ListRow) {
-				renderLogLine(e.line)
+			ui.List(history, func(e teamspeak.LogEntry) uint64 { return e.ID }, func(e teamspeak.LogEntry, _ ui.ListRow) {
+				renderLogLine(e.Line)
 			}).FollowEnd().Style(s.Width(s.Fill), s.Grow(1), s.Radius(10), s.Background(colorElevatedBg))
 		}, func() { ui.Text("暂无连接日志").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	})

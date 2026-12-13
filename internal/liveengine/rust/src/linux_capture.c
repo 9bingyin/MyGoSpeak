@@ -1,0 +1,701 @@
+#ifdef __linux__
+
+#define _GNU_SOURCE
+#include "linux_capture.h"
+#include "ffmpeg_shim.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <libavcodec/defs.h>
+#include <libswscale/swscale.h>
+
+#include <pipewire/pipewire.h>
+#include <spa/param/video/format-utils.h>
+#include <spa/param/video/raw.h>
+
+static int64_t now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)ts.tv_nsec / 1000LL;
+}
+
+static void set_cap_err(char *buf, size_t cap, const char *msg) {
+    if (buf && cap > 0) snprintf(buf, cap, "%s", msg ? msg : "capture error");
+}
+
+enum CaptureBackend {
+    CAP_PIPEWIRE = 1,
+    CAP_X11_SCREEN = 2,
+    CAP_X11_WINDOW = 3,
+    CAP_V4L2 = 4,
+};
+
+struct V4l2Buf {
+    void *start;
+    size_t length;
+};
+
+struct LeLinuxCapture {
+    enum CaptureBackend backend;
+    char info[128];
+    int fps;
+
+    /* PipeWire state */
+    struct pw_thread_loop *pw_loop;
+    struct pw_context *pw_ctx;
+    struct pw_core *pw_core;
+    struct pw_stream *pw_stream;
+    struct spa_hook stream_listener;
+    struct spa_video_info_raw pw_format;
+    int pw_has_format;
+    int pw_closed;
+    pthread_mutex_t pw_mu;
+    pthread_cond_t pw_cv;
+    uint8_t *pw_frame;
+    int pw_w, pw_h, pw_stride;
+    int64_t pw_pts_us;
+    uint64_t pw_seq;
+    uint64_t pw_seen;
+
+    /* X11 state */
+    Display *dpy;
+    Window xid;
+    int x_off, y_off, req_w, req_h;
+
+    /* V4L2 state */
+    int v4l_fd;
+    int v4l_stride;
+    struct SwsContext *v4l_sws;
+    uint32_t v4l_pixfmt;
+    int v4l_w, v4l_h;
+    struct V4l2Buf *v4l_bufs;
+    unsigned int v4l_nbufs;
+};
+
+/* ---------------- PipeWire ---------------- */
+
+static void pw_on_state_changed(void *userdata, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
+    (void)old;
+    (void)error;
+    LeLinuxCapture *c = (LeLinuxCapture *)userdata;
+    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
+        pthread_mutex_lock(&c->pw_mu);
+        c->pw_closed = 1;
+        pthread_cond_broadcast(&c->pw_cv);
+        pthread_mutex_unlock(&c->pw_mu);
+    }
+}
+
+static void pw_on_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
+    LeLinuxCapture *c = (LeLinuxCapture *)userdata;
+    if (!param || id != SPA_PARAM_Format) return;
+    if (spa_format_video_raw_parse(param, &c->pw_format) < 0) return;
+    c->pw_has_format = 1;
+
+    uint8_t buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    const struct spa_pod *params[1];
+    params[0] = spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+        SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)),
+        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8)
+    );
+    pw_stream_update_params(c->pw_stream, params, 1);
+}
+
+static void pw_on_process(void *userdata) {
+    LeLinuxCapture *c = (LeLinuxCapture *)userdata;
+    struct pw_buffer *b = pw_stream_dequeue_buffer(c->pw_stream);
+    if (!b) return;
+    struct pw_buffer *newer;
+    while ((newer = pw_stream_dequeue_buffer(c->pw_stream))) {
+        pw_stream_queue_buffer(c->pw_stream, b);
+        b = newer;
+    }
+
+    struct spa_buffer *buf = b->buffer;
+    if (c->pw_has_format && buf && buf->n_datas > 0 && buf->datas[0].data != NULL &&
+        buf->datas[0].chunk && buf->datas[0].chunk->size > 0) {
+        int w = (int)c->pw_format.size.width;
+        int h = (int)c->pw_format.size.height;
+        int stride = buf->datas[0].chunk->stride;
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+            pw_stream_queue_buffer(c->pw_stream, b);
+            return;
+        }
+        if (stride == 0) stride = w * 4;
+        if (stride >= w * 4) {
+            const struct spa_data *plane = &buf->datas[0];
+            size_t offset = plane->chunk->offset;
+            size_t needed_bytes = (size_t)stride * (h - 1) + (size_t)w * 4;
+            if (offset <= plane->maxsize && needed_bytes <= plane->maxsize - offset &&
+                needed_bytes <= plane->chunk->size) {
+                const uint8_t *src = (const uint8_t *)plane->data + offset;
+                int swap_rb = (c->pw_format.format == SPA_VIDEO_FORMAT_RGBA || c->pw_format.format == SPA_VIDEO_FORMAT_RGBx);
+                pthread_mutex_lock(&c->pw_mu);
+                size_t needed = (size_t)w * (size_t)h * 4;
+                if (c->pw_w != w || c->pw_h != h || !c->pw_frame) {
+                    free(c->pw_frame);
+                    c->pw_frame = (uint8_t *)malloc(needed);
+                    c->pw_w = w;
+                    c->pw_h = h;
+                    c->pw_stride = w * 4;
+                }
+                if (c->pw_frame) {
+                    for (int row = 0; row < h; row++) {
+                        const uint8_t *srow = src + (size_t)row * (size_t)stride;
+                        uint8_t *drow = c->pw_frame + (size_t)row * (size_t)(w * 4);
+                        if (!swap_rb) {
+                            memcpy(drow, srow, (size_t)w * 4);
+                        } else {
+                            for (int x = 0; x < w; x++) {
+                                drow[x * 4 + 0] = srow[x * 4 + 2];
+                                drow[x * 4 + 1] = srow[x * 4 + 1];
+                                drow[x * 4 + 2] = srow[x * 4 + 0];
+                                drow[x * 4 + 3] = 255;
+                            }
+                        }
+                    }
+                    c->pw_pts_us = now_us();
+                    c->pw_seq++;
+                    pthread_cond_broadcast(&c->pw_cv);
+                }
+                pthread_mutex_unlock(&c->pw_mu);
+            }
+        }
+    }
+    /* Return buffer immediately on PipeWire's process thread to avoid deadlock (#5507). */
+    pw_stream_queue_buffer(c->pw_stream, b);
+}
+
+static const struct pw_stream_events pw_events = {
+    PW_VERSION_STREAM_EVENTS,
+    .state_changed = pw_on_state_changed,
+    .param_changed = pw_on_param_changed,
+    .process = pw_on_process,
+};
+
+static int open_pipewire(LeLinuxCapture *c, const char *target, int fd, char *err_buf, size_t err_cap) {
+    static int pw_inited = 0;
+    if (!pw_inited) {
+        pw_init(NULL, NULL);
+        pw_inited = 1;
+    }
+    pthread_mutex_init(&c->pw_mu, NULL);
+    pthread_cond_init(&c->pw_cv, NULL);
+    uint32_t node_id = (uint32_t)strtoul(target ? target : "0", NULL, 10);
+    if (fd < 0 || node_id == 0) {
+        set_cap_err(err_buf, err_cap, "invalid PipeWire fd or node id");
+        return -1;
+    }
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        set_cap_err(err_buf, err_cap, "dup PipeWire fd failed");
+        return -1;
+    }
+
+    c->pw_loop = pw_thread_loop_new("liveengine-pw", NULL);
+    if (!c->pw_loop) {
+        close(dup_fd);
+        set_cap_err(err_buf, err_cap, "pw_thread_loop_new failed");
+        return -1;
+    }
+    c->pw_ctx = pw_context_new(pw_thread_loop_get_loop(c->pw_loop), NULL, 0);
+    if (!c->pw_ctx) {
+        close(dup_fd);
+        set_cap_err(err_buf, err_cap, "pw_context_new failed");
+        return -1;
+    }
+    if (pw_thread_loop_start(c->pw_loop) < 0) {
+        close(dup_fd);
+        set_cap_err(err_buf, err_cap, "pw_thread_loop_start failed");
+        return -1;
+    }
+
+    pw_thread_loop_lock(c->pw_loop);
+    c->pw_core = pw_context_connect_fd(c->pw_ctx, dup_fd, NULL, 0);
+    if (!c->pw_core) {
+        pw_thread_loop_unlock(c->pw_loop);
+        set_cap_err(err_buf, err_cap, "pw_context_connect_fd failed");
+        return -1;
+    }
+
+    c->pw_stream = pw_stream_new(
+        c->pw_core,
+        "liveengine-capture",
+        pw_properties_new(
+            PW_KEY_MEDIA_TYPE, "Video",
+            PW_KEY_MEDIA_CATEGORY, "Capture",
+            PW_KEY_MEDIA_ROLE, "Screen",
+            NULL
+        )
+    );
+    if (!c->pw_stream) {
+        pw_thread_loop_unlock(c->pw_loop);
+        set_cap_err(err_buf, err_cap, "pw_stream_new failed");
+        return -1;
+    }
+
+    pw_stream_add_listener(c->pw_stream, &c->stream_listener, &pw_events, c);
+
+    uint8_t buf[1024];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+    const struct spa_pod *params[1];
+    struct spa_rectangle def_size = SPA_RECTANGLE(1920, 1080);
+    struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
+    struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
+    struct spa_fraction def_fps = SPA_FRACTION(c->fps > 0 ? c->fps : 30, 1);
+    struct spa_fraction min_fps = SPA_FRACTION(0, 1);
+    struct spa_fraction max_fps = SPA_FRACTION(60, 1);
+
+    params[0] = spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+            5,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_RGBx,
+            SPA_VIDEO_FORMAT_RGBA
+        ),
+        SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_size, &min_size, &max_size),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&def_fps, &min_fps, &max_fps)
+    );
+
+    int res = pw_stream_connect(
+        c->pw_stream,
+        PW_DIRECTION_INPUT,
+        node_id,
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
+        params,
+        1
+    );
+    pw_thread_loop_unlock(c->pw_loop);
+    if (res < 0) {
+        set_cap_err(err_buf, err_cap, "pw_stream_connect failed");
+        return -1;
+    }
+    snprintf(c->info, sizeof(c->info), "linux-pipewire node=%u", node_id);
+    return 0;
+}
+
+/* ---------------- X11 ---------------- */
+
+static int x11_error_flag = 0;
+static int x11_err_handler(Display *d, XErrorEvent *e) {
+    (void)d; (void)e;
+    x11_error_flag = 1;
+    return 0;
+}
+
+static int open_x11(LeLinuxCapture *c, int is_window, const char *target, char *err_buf, size_t err_cap) {
+    c->dpy = XOpenDisplay(NULL);
+    if (!c->dpy) {
+        set_cap_err(err_buf, err_cap, "XOpenDisplay failed");
+        return -1;
+    }
+    if (is_window) {
+        c->xid = (Window)strtoull(target ? target : "0", NULL, 10);
+        if (c->xid == 0) {
+            set_cap_err(err_buf, err_cap, "invalid X11 window id");
+            return -1;
+        }
+        snprintf(c->info, sizeof(c->info), "linux-x11-window xid=%lu", (unsigned long)c->xid);
+    } else {
+        c->xid = DefaultRootWindow(c->dpy);
+        int x = 0, y = 0, w = 0, h = 0;
+        if (target && sscanf(target, "%d,%d,%d,%d", &x, &y, &w, &h) == 4 && w > 0 && h > 0) {
+            c->x_off = x; c->y_off = y; c->req_w = w; c->req_h = h;
+        } else {
+            int scr = DefaultScreen(c->dpy);
+            c->x_off = 0; c->y_off = 0;
+            c->req_w = DisplayWidth(c->dpy, scr);
+            c->req_h = DisplayHeight(c->dpy, scr);
+        }
+        snprintf(c->info, sizeof(c->info), "linux-x11-screen %dx%d+%d+%d", c->req_w, c->req_h, c->x_off, c->y_off);
+    }
+    return 0;
+}
+
+static int capture_x11_frame(
+    LeLinuxCapture *c,
+    uint8_t **out_data,
+    int *out_w,
+    int *out_h,
+    int *out_stride,
+    int64_t *out_pts_us,
+    char *err_buf,
+    size_t err_cap
+) {
+    XErrorHandler prev = XSetErrorHandler(x11_err_handler);
+    x11_error_flag = 0;
+
+    int x = c->x_off, y = c->y_off, w = c->req_w, h = c->req_h;
+    if (c->backend == CAP_X11_WINDOW) {
+        XWindowAttributes attr;
+        if (!XGetWindowAttributes(c->dpy, c->xid, &attr) || x11_error_flag || attr.width <= 0 || attr.height <= 0) {
+            XSetErrorHandler(prev);
+            set_cap_err(err_buf, err_cap, "X11 window closed or unavailable");
+            return -1;
+        }
+        x = 0; y = 0; w = attr.width; h = attr.height;
+    }
+
+    XImage *img = XGetImage(c->dpy, c->xid, x, y, (unsigned int)w, (unsigned int)h, AllPlanes, ZPixmap);
+    XSetErrorHandler(prev);
+    if (!img || x11_error_flag) {
+        if (img) XDestroyImage(img);
+        set_cap_err(err_buf, err_cap, "XGetImage failed");
+        return -1;
+    }
+
+    size_t stride = (size_t)w * 4;
+    uint8_t *bgra;
+    if (img->bits_per_pixel == 32 && img->blue_mask == 0xff && img->green_mask == 0xff00 &&
+        img->red_mask == 0xff0000 && img->byte_order == LSBFirst) {
+        // swscale ignores alpha. Transfer the XGetImage allocation to the caller.
+        bgra = (uint8_t *)img->data;
+        stride = img->bytes_per_line;
+        img->data = NULL;
+    } else {
+        bgra = malloc(stride * h);
+        if (!bgra) {
+            XDestroyImage(img);
+            set_cap_err(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        for (int row = 0; row < h; row++) {
+            uint8_t *drow = bgra + (size_t)row * stride;
+            for (int col = 0; col < w; col++) {
+                unsigned long p = XGetPixel(img, col, row);
+                drow[col * 4 + 0] = (uint8_t)(p & 0xff);
+                drow[col * 4 + 1] = (uint8_t)((p >> 8) & 0xff);
+                drow[col * 4 + 2] = (uint8_t)((p >> 16) & 0xff);
+                drow[col * 4 + 3] = 255;
+            }
+        }
+    }
+    XDestroyImage(img);
+    *out_data = bgra;
+    *out_w = w;
+    *out_h = h;
+    *out_stride = (int)stride;
+    *out_pts_us = now_us();
+    return 1;
+}
+
+static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t err_cap) {
+    c->v4l_fd = open(dev ? dev : "/dev/video0", O_RDWR | O_NONBLOCK);
+    if (c->v4l_fd < 0) {
+        set_cap_err(err_buf, err_cap, "cannot open V4L2 camera device");
+        return -1;
+    }
+    struct v4l2_format fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    fmt.fmt.pix.width = 1280;
+    fmt.fmt.pix.height = 720;
+    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_MJPEG;
+    fmt.fmt.pix.field = V4L2_FIELD_ANY;
+    if (ioctl(c->v4l_fd, VIDIOC_S_FMT, &fmt) < 0 ||
+        (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG && fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV)) {
+        fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+        if (ioctl(c->v4l_fd, VIDIOC_S_FMT, &fmt) < 0) {
+            set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_S_FMT failed");
+            return -1;
+        }
+    }
+    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG && fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
+        set_cap_err(err_buf, err_cap, "unsupported camera format");
+        return -1;
+    }
+    if (!fmt.fmt.pix.width || !fmt.fmt.pix.height || fmt.fmt.pix.width > 16384 || fmt.fmt.pix.height > 16384 || fmt.fmt.pix.bytesperline > INT32_MAX) {
+        set_cap_err(err_buf, err_cap, "invalid V4L2 dimensions");
+        return -1;
+    }
+    c->v4l_stride = (int)fmt.fmt.pix.bytesperline;
+    c->v4l_pixfmt = fmt.fmt.pix.pixelformat;
+    c->v4l_w = (int)fmt.fmt.pix.width;
+    c->v4l_h = (int)fmt.fmt.pix.height;
+
+    if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
+        c->v4l_sws = sws_getContext(c->v4l_w, c->v4l_h, AV_PIX_FMT_YUYV422, c->v4l_w, c->v4l_h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+        unsigned int encoding = fmt.fmt.pix.ycbcr_enc;
+        if (!encoding) encoding = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt.fmt.pix.colorspace);
+        const int *coeff = sws_getCoefficients(encoding == V4L2_YCBCR_ENC_709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+        unsigned int quant = fmt.fmt.pix.quantization;
+        if (!quant) quant = V4L2_MAP_QUANTIZATION_DEFAULT(0, fmt.fmt.pix.colorspace, encoding);
+        if (!c->v4l_sws || sws_setColorspaceDetails(c->v4l_sws, coeff, quant == V4L2_QUANTIZATION_FULL_RANGE, coeff, 1, 0, 1<<16, 1<<16) < 0) {
+            set_cap_err(err_buf, err_cap, "cannot convert V4L2 YUYV");
+            return -1;
+        }
+    }
+    struct v4l2_requestbuffers req;
+    memset(&req, 0, sizeof(req));
+    req.count = 4;
+    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(c->v4l_fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+        set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_REQBUFS failed");
+        return -1;
+    }
+    c->v4l_bufs = (struct V4l2Buf *)calloc(req.count, sizeof(struct V4l2Buf));
+    if (!c->v4l_bufs) return -1;
+    c->v4l_nbufs = req.count;
+    for (unsigned int i = 0; i < req.count; i++) {
+        struct v4l2_buffer buf;
+        memset(&buf, 0, sizeof(buf));
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.index = i;
+        if (ioctl(c->v4l_fd, VIDIOC_QUERYBUF, &buf) < 0) return -1;
+        c->v4l_bufs[i].length = buf.length;
+        c->v4l_bufs[i].start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, c->v4l_fd, buf.m.offset);
+        if (c->v4l_bufs[i].start == MAP_FAILED) return -1;
+        if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) return -1;
+    }
+    enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(c->v4l_fd, VIDIOC_STREAMON, &type) < 0) {
+        set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_STREAMON failed");
+        return -1;
+    }
+    snprintf(c->info, sizeof(c->info), "linux-v4l2 %s %dx%d", dev ? dev : "/dev/video0", c->v4l_w, c->v4l_h);
+    return 0;
+}
+
+static int capture_v4l2_frame(
+    LeLinuxCapture *c,
+    int timeout_ms,
+    uint8_t **out_data,
+    int *out_w,
+    int *out_h,
+    int *out_stride,
+    int64_t *out_pts_us,
+    char *err_buf,
+    size_t err_cap
+) {
+    struct pollfd pfd = { .fd = c->v4l_fd, .events = POLLIN };
+    int pr = poll(&pfd, 1, timeout_ms);
+    if (pr == 0) return 0;
+    if (pr < 0) {
+        if (errno == EINTR) return 0;
+        set_cap_err(err_buf, err_cap, "V4L2 poll error");
+        return -1;
+    }
+    struct v4l2_buffer buf;
+    memset(&buf, 0, sizeof(buf));
+    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (ioctl(c->v4l_fd, VIDIOC_DQBUF, &buf) < 0) {
+        if (errno == EAGAIN) return 0;
+        set_cap_err(err_buf, err_cap, "V4L2 DQBUF failed");
+        return -1;
+    }
+    if (buf.index >= c->v4l_nbufs) {
+        set_cap_err(err_buf, err_cap, "invalid V4L2 buffer index");
+        return -1;
+    }
+    if (!buf.bytesused || buf.bytesused > c->v4l_bufs[buf.index].length || (buf.flags & V4L2_BUF_FLAG_ERROR) ||
+        (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV && ((c->v4l_w & 1) || c->v4l_stride < c->v4l_w * 2 ||
+        (size_t)c->v4l_stride * (c->v4l_h - 1) + c->v4l_w * 2 > buf.bytesused))) {
+        ioctl(c->v4l_fd, VIDIOC_QBUF, &buf);
+        set_cap_err(err_buf, err_cap, "invalid V4L2 frame");
+        return -1;
+    }
+    int res = -1;
+    const uint8_t *raw = (const uint8_t *)c->v4l_bufs[buf.index].start;
+    if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
+        if (le_decode_mjpeg_to_bgra(raw, buf.bytesused, out_data, out_w, out_h) == 0) {
+            *out_stride = (*out_w) * 4;
+            *out_pts_us = now_us();
+            res = 1;
+        }
+    } else if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
+        size_t bytes = (size_t)c->v4l_w * (size_t)c->v4l_h * 4;
+        uint8_t *bgra = malloc(bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+        const uint8_t *src[4] = {raw};
+        int strides[4] = {c->v4l_stride};
+        uint8_t *dst[4] = {bgra};
+        int pitches[4] = {c->v4l_w * 4};
+        if (bgra && sws_scale(c->v4l_sws, src, strides, 0, c->v4l_h, dst, pitches) == c->v4l_h) {
+            *out_data = bgra;
+            *out_w = c->v4l_w;
+            *out_h = c->v4l_h;
+            *out_stride = c->v4l_w * 4;
+            *out_pts_us = now_us();
+            res = 1;
+        } else {
+            free(bgra);
+        }
+    }
+    if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) {
+        free(*out_data);
+        *out_data = NULL;
+        set_cap_err(err_buf, err_cap, "V4L2 requeue failed");
+        return -1;
+    }
+    if (res < 0) {
+        set_cap_err(err_buf, err_cap, "V4L2 frame decode failed");
+    }
+    return res;
+}
+
+/* ---------------- Public API ---------------- */
+
+LeLinuxCapture *le_linux_capture_open(
+    const char *kind,
+    const char *target,
+    int fd,
+    int fps,
+    char *err_buf,
+    size_t err_cap
+) {
+    LeLinuxCapture *c = (LeLinuxCapture *)calloc(1, sizeof(LeLinuxCapture));
+    if (!c) {
+        set_cap_err(err_buf, err_cap, "out of memory");
+        return NULL;
+    }
+    c->fps = fps > 0 ? fps : 30;
+    c->v4l_fd = -1;
+
+    int rc = -1;
+    if (kind && strcmp(kind, "pipewire") == 0) {
+        c->backend = CAP_PIPEWIRE;
+        rc = open_pipewire(c, target, fd, err_buf, err_cap);
+    } else if (kind && strcmp(kind, "x11_screen") == 0) {
+        c->backend = CAP_X11_SCREEN;
+        rc = open_x11(c, 0, target, err_buf, err_cap);
+    } else if (kind && strcmp(kind, "x11_window") == 0) {
+        c->backend = CAP_X11_WINDOW;
+        rc = open_x11(c, 1, target, err_buf, err_cap);
+    } else if (kind && strcmp(kind, "v4l2") == 0) {
+        c->backend = CAP_V4L2;
+        rc = open_v4l2(c, target, err_buf, err_cap);
+    } else {
+        set_cap_err(err_buf, err_cap, "unsupported Linux capture kind");
+    }
+    if (rc < 0) {
+        le_linux_capture_close(c);
+        return NULL;
+    }
+    return c;
+}
+
+int le_linux_capture_next(
+    LeLinuxCapture *c,
+    int timeout_ms,
+    uint8_t **out_data,
+    int *out_w,
+    int *out_h,
+    int *out_stride,
+    int64_t *out_pts_us,
+    char *err_buf,
+    size_t err_cap
+) {
+    *out_data = NULL;
+    *out_w = 0; *out_h = 0; *out_stride = 0; *out_pts_us = 0;
+    if (!c) return -1;
+
+    if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
+        return capture_x11_frame(c, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
+    }
+    if (c->backend == CAP_V4L2) {
+        return capture_v4l2_frame(c, timeout_ms, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
+    }
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&c->pw_mu);
+    while (c->pw_seq == c->pw_seen && !c->pw_closed) {
+        int r = pthread_cond_timedwait(&c->pw_cv, &c->pw_mu, &ts);
+        if (r == ETIMEDOUT) break;
+    }
+    if (c->pw_closed) {
+        pthread_mutex_unlock(&c->pw_mu);
+        set_cap_err(err_buf, err_cap, "PipeWire stream closed");
+        return -1;
+    }
+    if (!c->pw_frame || c->pw_seq == c->pw_seen) {
+        pthread_mutex_unlock(&c->pw_mu);
+        return 0;
+    }
+    c->pw_seen = c->pw_seq;
+    *out_data = c->pw_frame;
+    c->pw_frame = NULL;
+    *out_w = c->pw_w;
+    *out_h = c->pw_h;
+    *out_stride = c->pw_stride;
+    *out_pts_us = c->pw_pts_us;
+    pthread_mutex_unlock(&c->pw_mu);
+    return 1;
+}
+
+const char *le_linux_capture_info(LeLinuxCapture *c) {
+    return c ? c->info : "";
+}
+
+void le_linux_capture_close(LeLinuxCapture *c) {
+    if (!c) return;
+    if (c->backend == CAP_PIPEWIRE) {
+        if (c->pw_loop) {
+            pw_thread_loop_lock(c->pw_loop);
+            if (c->pw_stream) {
+                pw_stream_destroy(c->pw_stream);
+                c->pw_stream = NULL;
+            }
+            if (c->pw_core) {
+                pw_core_disconnect(c->pw_core);
+                c->pw_core = NULL;
+            }
+            pw_thread_loop_unlock(c->pw_loop);
+            pw_thread_loop_stop(c->pw_loop);
+        }
+        if (c->pw_ctx) pw_context_destroy(c->pw_ctx);
+        if (c->pw_loop) pw_thread_loop_destroy(c->pw_loop);
+        free(c->pw_frame);
+        pthread_cond_destroy(&c->pw_cv);
+        pthread_mutex_destroy(&c->pw_mu);
+    } else if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
+        if (c->dpy) XCloseDisplay(c->dpy);
+    } else if (c->backend == CAP_V4L2) {
+        sws_freeContext(c->v4l_sws);
+        if (c->v4l_fd >= 0) {
+            enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            ioctl(c->v4l_fd, VIDIOC_STREAMOFF, &type);
+            for (unsigned int i = 0; i < c->v4l_nbufs; i++) {
+                if (c->v4l_bufs[i].start && c->v4l_bufs[i].start != MAP_FAILED) {
+                    munmap(c->v4l_bufs[i].start, c->v4l_bufs[i].length);
+                }
+            }
+            free(c->v4l_bufs);
+            close(c->v4l_fd);
+        }
+    }
+    free(c);
+}
+
+#endif

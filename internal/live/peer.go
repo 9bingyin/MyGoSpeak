@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -118,7 +119,11 @@ func (log DebugLog) candidate(direction string, c stream.IceCandidate) {
 	log.printf("%s ICE %s", direction, raw)
 }
 
+var activePeers atomic.Int64
+
 func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer *stream.Peer, local <-chan stream.IceCandidate) error {
+	activePeers.Add(1)
+	defer activePeers.Add(-1)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	deadline := time.NewTimer(30 * time.Second)
@@ -130,7 +135,7 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 			deadline.Stop()
 			for _, sender := range pc.GetSenders() {
 				if video, ok := sender.Track().(*peerVideo); ok {
-					video.keyframe.Add(1)
+					video.requestKeyframe(video.keyframeTrackIndex())
 				}
 			}
 		case webrtc.PeerConnectionStateFailed:
@@ -247,7 +252,7 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 				lastReport = now
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				if video != nil {
-					video.keyframe.Add(1)
+					video.requestKeyframe(video.keyframeTrackIndex())
 				}
 			}
 		}
@@ -298,8 +303,11 @@ type Playback interface {
 
 func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info, settings Settings, audio Playback) (result error) {
 	log := d.Debug.peer(info.ID, info.ClientID)
-	defer func() { log.failure("watch", result) }()
-	opts, err := Probe(settings)
+	defer func() {
+		d.pending.Store(nil)
+		log.failure("watch", result)
+	}()
+	opts, err := ProbeContext(ctx, settings)
 	if err != nil {
 		return err
 	}
@@ -417,66 +425,141 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 }
 
 func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
-	c := strings.ToLower(codec)
-	// Give NACK/RTX a chance to repair gaps before discarding dependent frames.
-	input := fmt.Sprintf("appsrc name=input is-live=true format=time do-timestamp=true leaky-type=downstream max-bytes=2097152 "+
-		"caps=application/x-rtp,media=video,encoding-name=%s,clock-rate=90000,payload=%d "+
-		"! rtpjitterbuffer latency=120 do-lost=true ! rtp%sdepay wait-for-keyframe=true ! %sparse ! ", codec, track.PayloadType(), c, c)
-	for _, name := range decoders {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		d.Debug.printf("decoder=%s codec=%s", name, codec)
-		p, err := startPipeline(input + name + " ! queue max-size-buffers=1 leaky=downstream" + frameSink)
-		if err != nil {
-			d.Debug.failure(name, err)
-			continue
-		}
-		err = d.decode(ctx, pc, track, p)
-		p.close()
-		if !errors.Is(err, errDecoder) {
-			return err
-		}
+	defer d.pending.Store(nil)
+	if len(decoders) == 0 {
+		return fmt.Errorf("无法解码 %s 视频，请检查视频设置", codec)
 	}
-	return fmt.Errorf("无法解码 %s 视频，请检查视频设置", codec)
-}
 
-var errDecoder = errors.New("视频解码器不可用")
+	wp, err := spawnWorker(nil, "watch-"+codec)
+	if err != nil {
+		return err
+	}
+	defer wp.close()
 
-// Some hardware decoders reject a profile only after receiving the first keyframe.
-// Wake the RTP reader on failure so the next decoder can request a fresh keyframe.
-func (d *Display) decode(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, p *pipeline) error {
 	ctx, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	_ = track.SetReadDeadline(time.Time{})
-	go func() {
-		request := func() {
-			d.Debug.printf("request keyframe ssrc=%d", track.SSRC())
-			d.Debug.failure("send PLI", pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())}}))
+	defer stop()
+	stopWorker := context.AfterFunc(ctx, wp.close)
+	defer stopWorker()
+
+	if err := wp.in.sendJSON(msgWatchStart, watchStartReq{
+		Codec:    codec,
+		Decoders: decoders,
+	}); err != nil {
+		return err
+	}
+
+	var (
+		pliMu        sync.Mutex
+		lastPLI      time.Time
+		lastFrameNs  atomic.Int64
+		writeStarted atomic.Int64
+	)
+	lastFrameNs.Store(time.Now().UnixNano())
+
+	sendPLI := func(force bool) {
+		now := time.Now()
+		pliMu.Lock()
+		if !force && now.Sub(lastPLI) < 400*time.Millisecond {
+			pliMu.Unlock()
+			return
 		}
-		request()
-		err := d.show(ctx, p, request)
-		_ = track.SetReadDeadline(time.Now())
-		done <- err
+		lastPLI = now
+		pliMu.Unlock()
+		d.Debug.printf("request keyframe ssrc=%d", track.SSRC())
+		d.Debug.failure("send PLI", pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())}}))
+	}
+
+	_ = track.SetReadDeadline(time.Time{})
+	workerErr := make(chan error, 1)
+	go func() {
+		defer func() {
+			_ = track.SetReadDeadline(time.Now())
+			wp.close()
+		}()
+		for {
+			kind, payload, err := wp.out.recvFor(d)
+			if err != nil {
+				if ctx.Err() != nil {
+					workerErr <- nil
+				} else {
+					workerErr <- wp.exitError("解码进程退出", err)
+				}
+				return
+			}
+			switch kind {
+			case msgYUVFrame:
+				lastFrameNs.Store(time.Now().UnixNano())
+				if !d.Paused.Load() {
+					if err := d.queueFrame(payload); err != nil {
+						workerErr <- err
+						return
+					}
+				}
+			case msgWatchNeedPLI:
+				sendPLI(true)
+			case msgLog:
+				d.Debug.printf("%s", string(payload))
+			case msgError:
+				workerErr <- errors.New(string(payload))
+				return
+			}
+		}
 	}()
-	buf := make([]byte, 65536)
+
+	sendPLI(true)
+	go func() {
+		tick := time.NewTicker(300 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+				if start := writeStarted.Load(); start != 0 && time.Since(time.Unix(0, start)) > 8*time.Second {
+					d.Debug.printf("decoder input blocked for 8s")
+					wp.close()
+					return
+				}
+				if !d.Paused.Load() && time.Since(time.Unix(0, lastFrameNs.Load())) >= 600*time.Millisecond {
+					sendPLI(false)
+				}
+			}
+		}
+	}()
+
+	reassembler := newVideoReassembler(codec)
 	var readErr error
 	for ctx.Err() == nil {
-		n, _, err := track.Read(buf)
+		pkt, _, err := track.ReadRTP()
 		if err != nil {
 			readErr = err
 			break
 		}
-		if err := p.send(buf[:n]); err != nil {
-			d.Debug.failure("decoder input", err)
-			readErr = errDecoder
+		frames, needPLI := reassembler.push(pkt, time.Now())
+		if needPLI {
+			sendPLI(false)
+		}
+		for _, f := range frames {
+			writeStarted.Store(time.Now().UnixNano())
+			err := wp.in.sendWatchPacket(f, d.Paused.Load())
+			writeStarted.Store(0)
+			if err != nil {
+				readErr = err
+				break
+			}
+		}
+		if readErr != nil {
 			break
 		}
 	}
+	cancelled := ctx.Err() != nil
 	stop()
-	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
-		d.Debug.failure("decode", err)
-		return errDecoder
+	wp.close()
+	if err := <-workerErr; err != nil {
+		return err
+	}
+	if cancelled {
+		return nil
 	}
 	return readErr
 }

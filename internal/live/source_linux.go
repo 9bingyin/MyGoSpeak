@@ -13,15 +13,17 @@ import (
 )
 
 func Sources(kind stream.Source) ([]Source, error) {
-	if err := load(); err != nil {
-		return nil, err
-	}
 	var out []Source
 	if kind == stream.SourceCamera {
 		devices, _ := filepath.Glob("/dev/video[0-9]*")
 		for _, dev := range devices {
 			name, _ := os.ReadFile("/sys/class/video4linux/" + filepath.Base(dev) + "/name")
-			out = append(out, Source{Kind: kind, Name: strings.TrimSpace(string(name)) + " · " + filepath.Base(dev), input: "v4l2src device=" + dev + " ! decodebin"})
+			out = append(out, Source{
+				Kind:    kind,
+				Name:    strings.TrimSpace(string(name)) + " · " + filepath.Base(dev),
+				CapKind: "v4l2",
+				Target:  dev,
+			})
 		}
 		return out, nil
 	}
@@ -38,13 +40,17 @@ func Sources(kind stream.Source) ([]Source, error) {
 		if randr.Init(conn) == nil {
 			if result, err := randr.GetMonitors(conn, root, true).Reply(); err == nil {
 				for i, m := range result.Monitors {
-					x, y := int(m.X), int(m.Y)
-					out = append(out, Source{Kind: kind, Name: fmt.Sprintf("屏幕 %d", i+1), input: fmt.Sprintf("ximagesrc use-damage=false startx=%d starty=%d endx=%d endy=%d", x, y, x+int(m.Width)-1, y+int(m.Height)-1)})
+					out = append(out, Source{
+						Kind:    kind,
+						Name:    fmt.Sprintf("屏幕 %d", i+1),
+						CapKind: "x11_screen",
+						Target:  fmt.Sprintf("%d,%d,%d,%d", int(m.X), int(m.Y), int(m.Width), int(m.Height)),
+					})
 				}
 			}
 		}
 		if len(out) == 0 {
-			out = append(out, Source{Kind: kind, Name: "屏幕", input: "ximagesrc use-damage=false"})
+			out = append(out, Source{Kind: kind, Name: "屏幕", CapKind: "x11_screen", Target: ""})
 		}
 		return out, nil
 	}
@@ -86,7 +92,14 @@ func Sources(kind stream.Source) ([]Source, error) {
 		if err != nil || attr.OverrideRedirect || attr.Class == xproto.WindowClassInputOnly {
 			continue
 		}
-		out = append(out, Source{Kind: kind, Name: strings.ToValidUTF8(strings.TrimRight(string(name), "\x00"), ""), PID: pid, Minimized: attr.MapState != xproto.MapStateViewable, input: fmt.Sprintf("ximagesrc use-damage=false xid=%d", id)})
+		out = append(out, Source{
+			Kind:      kind,
+			Name:      strings.ToValidUTF8(strings.TrimRight(string(name), "\x00"), ""),
+			PID:       pid,
+			CapKind:   "x11_window",
+			Target:    fmt.Sprintf("%d", id),
+			Minimized: attr.MapState != xproto.MapStateViewable,
+		})
 	}
 	return out, nil
 }

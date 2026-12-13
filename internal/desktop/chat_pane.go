@@ -330,7 +330,7 @@ func (w *Window) renderConnectingState() {
 				ui.Text(func() string {
 					logs := w.snapshot.Get().ConnectLogs
 					if len(logs) > 0 {
-						last := logs[len(logs)-1]
+						last := logs[len(logs)-1].Line
 						switch {
 						case strings.Contains(last, "tsdns"), strings.Contains(last, "dns srv"):
 							return "正在解析服务器地址"

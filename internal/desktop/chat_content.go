@@ -129,20 +129,28 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 	renderChatText(strings.TrimSpace(text))
 }
 
-func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, error) {
+func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, error) {
 	if len(data) > myteamspeak.MaxImageBytes {
-		return nil, "", errors.New("图片超过 16 MiB")
+		return nil, "", image.Point{}, errors.New("图片超过 16 MiB")
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > (16<<20)/cfg.Height {
-		return nil, "", errors.New("图片格式无效或分辨率过大")
+		return nil, "", image.Point{}, errors.New("图片格式无效或分辨率过大")
 	}
 	bitmap, err := ui.DecodeBitmapScaled(data, side)
-	return bitmap, format, err
+	size := image.Pt(cfg.Width, cfg.Height)
+	if err == nil {
+		// MyGo applies EXIF orientation when decoding JPEGs.
+		if w, h := bitmap.Size(); (w > h && size.X < size.Y) || (h > w && size.Y < size.X) {
+			size.X, size.Y = size.Y, size.X
+		}
+	}
+	return bitmap, format, size, err
 }
 
 type chatImage struct {
 	name      string
+	size      image.Point
 	thumbnail *ui.Bitmap
 	original  []byte
 }
@@ -164,13 +172,13 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		const previewSide = 768
-		bitmap, _, err := decodeThumbnail(data, previewSide)
+		const previewSide = 600
+		bitmap, _, size, err := decodeThumbnail(data, previewSide)
 		if err != nil {
 			return nil, err
 		}
-		photo := &chatImage{name: name, thumbnail: bitmap}
-		if width, height := bitmap.Size(); max(width, height) == previewSide {
+		photo := &chatImage{name: name, size: size, thumbnail: bitmap}
+		if max(size.X, size.Y) > previewSide {
 			photo.original = data
 		}
 		return photo, nil
@@ -191,6 +199,13 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 					return
 				}
 				width, height := ui.ImageSize(photo.thumbnail)
+				pixels, file := int(width*height)*4, cap(photo.original)
+				w.chatThumbBytes += pixels
+				w.chatFileBytes += file
+				ui.OnCleanup(func() {
+					w.chatThumbBytes -= pixels
+					w.chatFileBytes -= file
+				})
 				scale := min(1, 300/width, 200/height)
 				ui.ButtonBase().Label("查看图片 "+name).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
 					ui.Image(photo.thumbnail).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))

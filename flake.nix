@@ -1,5 +1,5 @@
 {
-  description = "TeamSpeak client built with Go, MyGo, and Rust audio engine";
+  description = "TeamSpeak client built with Go, MyGo, and native Rust audio/video engines";
 
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";
@@ -27,59 +27,78 @@
         { pkgs, lib, ... }:
         let
           windows = pkgs.pkgsCross.mingw-msvcrt-x86_64;
-          mediaPlugins = with pkgs.gst_all_1; [
-            gstreamer
-            gst-plugins-base
-            gst-plugins-good
-            gst-plugins-bad
-            gst-plugins-ugly
-            gst-libav
-            gst-plugins-rs
-            pkgs.pipewire
-          ];
-          gstInstaller = pkgs.fetchurl {
-            url = "https://gstreamer.freedesktop.org/data/pkg/windows/1.26.10/msvc/gstreamer-1.0-msvc-x86_64-1.26.10.msi";
-            sha256 = "a863bf3faa49e9f33bd3cc42967b473482d4dc98655ed95cba1ac59f26fb0cfb";
+          windowsFFmpeg = windows.stdenv.mkDerivation {
+            pname = "ffmpeg-live-windows";
+            version = pkgs.ffmpeg.version;
+            src = pkgs.ffmpeg.src;
+            depsBuildBuild = [ pkgs.buildPackages.stdenv.cc ];
+            nativeBuildInputs = [
+              pkgs.nasm
+              windows.buildPackages.pkg-config
+              pkgs.perl
+            ];
+            buildInputs = [
+              windows.openh264
+              windows.dav1d
+              windows.nv-codec-headers-12
+              pkgs.amf-headers
+            ];
+            NIX_CFLAGS_COMPILE = "-I${pkgs.amf-headers}/include";
+            configureFlags = [
+              "--arch=x86_64"
+              "--target-os=mingw32"
+              "--cross-prefix=x86_64-w64-mingw32-"
+              "--host-cc=${pkgs.buildPackages.stdenv.cc}/bin/cc"
+              "--pkg-config=x86_64-w64-mingw32-pkg-config"
+              "--enable-cross-compile"
+              "--disable-static"
+              "--enable-shared"
+              "--disable-debug"
+              "--disable-everything"
+              "--disable-programs"
+              "--disable-doc"
+              "--disable-avdevice"
+              "--disable-avformat"
+              "--disable-avfilter"
+              "--disable-swresample"
+              "--disable-network"
+              "--enable-avcodec"
+              "--enable-avutil"
+              "--enable-swscale"
+              "--enable-d3d11va"
+              "--enable-dxva2"
+              "--enable-mediafoundation"
+              "--enable-nvenc"
+              "--enable-amf"
+              "--enable-libopenh264"
+              "--enable-libdav1d"
+              "--enable-decoder=h264,hevc,av1,libdav1d,libopenh264,mjpeg"
+              "--enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_mf,hevc_mf,libopenh264"
+              "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,h264_dxva2,hevc_dxva2"
+              "--enable-parser=h264,hevc,av1"
+              "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dump_extradata"
+            ];
+            postConfigure = ''
+              for bsf in dump_extradata h264_mp4toannexb hevc_mp4toannexb; do
+                grep -q "ff_''${bsf}_bsf" libavcodec/bsf_list.c || exit 1
+              done
+            '';
+            configurePlatforms = [ ];
+            enableParallelBuilding = true;
           };
-          windowsMedia =
-            pkgs.runCommand "gstreamer-live-windows"
-              {
-                nativeBuildInputs = [
-                  pkgs.msitools
-                  pkgs.binutils
-                ];
-              }
-              ''
-                mkdir tmp
-                msiextract -C tmp ${gstInstaller} >/dev/null
-                cd tmp/PFiles64/gstreamer/1.0/msvc_x86_64
-                mkdir -p "$out"/bin
-                cp --parents libexec/gstreamer-1.0/gst-plugin-scanner.exe bin/{gstapp-1.0-0,openh264-7}.dll "$out"
-                cp --parents lib/gstreamer-1.0/gst{app,coreelements,videobox,videoconvertscale,videorate,videoparsersbad,d3d11,d3d12,mediafoundation,wasapi2,opus,audioconvert,audioresample,volume,rtp,rtpmanager,rsrtp,x264,x265,openh264,nvcodec,amfcodec,qsv,libav,dav1d,svtav1,rav1e}.dll "$out"
-                # Follow PE imports to ship only the runtime needed by these plugins.
-                shopt -s nocaseglob
-                pending=( "$out"/{lib,libexec}/gstreamer-1.0/* "$out"/bin/* )
-                while (( ''${#pending[@]} )); do
-                  mapfile -t imports < <(objdump -p "''${pending[@]}" | awk '/DLL Name:/ {print $3}' | sort -fu)
-                  pending=()
-                  for dll in "''${imports[@]}"; do
-                    for file in bin/''${dll%.*}.[dD][lL][lL]; do
-                      if [[ -f $file && ! -e $out/$file ]]; then
-                        cp "$file" "$out/bin/"
-                        pending+=( "$file" )
-                      fi
-                    done
-                  done
-                done
-              '';
+          windowsMedia = pkgs.runCommand "ffmpeg-live-windows-dlls" { } ''
+            mkdir -p "$out"
+            for f in ${windowsFFmpeg}/bin/*.dll; do
+              cp -L "$f" "$out/"
+            done
+          '';
           linuxRuntimeLibs = with pkgs; [
             alsa-lib
             cairo
+            ffmpeg
             fontconfig
             gdk-pixbuf
             glib
-            gst_all_1.gstreamer
-            gst_all_1.gst-plugins-base
             gtk4
             harfbuzz
             libepoxy
@@ -87,6 +106,7 @@
             libopus
             libpulseaudio
             libsecret
+            libva
             libx11
             pango
             pipewire
@@ -122,12 +142,22 @@
                     export CXXFLAGS_x86_64_pc_windows_gnu=$CFLAGS_x86_64_pc_windows_gnu
                     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$CC_x86_64_pc_windows_gnu
                     export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${windows.windows.pthreads}/lib -L native=${windows.windows.mcfgthreads}/lib -C link-arg=-static"
-                    media="$PWD/resources/windows-amd64/gstreamer"
-                    mkdir -p resources/windows-amd64
-                    mkdir "$media"
-                    trap 'rm -rf "$media"' EXIT
-                    cp -R ${windowsMedia}/. "$media/"
-                    chmod -R u+w "$media"
+                    export LIVEENGINE_FFMPEG_DIR="${windowsFFmpeg}"
+                    res="$PWD/resources/windows-amd64"
+                    mkdir -p "$res"
+                    copied=()
+                    cleanup() {
+                      for f in "''${copied[@]}"; do
+                        rm -f "$f"
+                      done
+                    }
+                    trap cleanup EXIT
+                    for f in ${windowsMedia}/*.dll; do
+                      dst="$res/$(basename "$f")"
+                      cp "$f" "$dst"
+                      chmod u+w "$dst"
+                      copied+=( "$dst" )
+                    done
                     version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
                     go run "github.com/egoist/mygo/cmd/mygo@$version" build -platform windows/amd64
                     cd build/windows-amd64
@@ -163,7 +193,11 @@
 
             buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.alsa-lib
+              pkgs.ffmpeg.dev
               pkgs.libopus
+              pkgs.libva
+              pkgs.libx11
+              pkgs.pipewire.dev
             ];
 
             packages =
@@ -181,7 +215,6 @@
               ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin cmake;
 
             shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              export GST_PLUGIN_SYSTEM_PATH_1_0="${lib.makeSearchPath "lib/gstreamer-1.0" (map lib.getLib mediaPlugins)}''${GST_PLUGIN_SYSTEM_PATH_1_0:+:$GST_PLUGIN_SYSTEM_PATH_1_0}"
               export LD_LIBRARY_PATH="${lib.makeLibraryPath linuxRuntimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             '';
           };

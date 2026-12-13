@@ -64,6 +64,7 @@ type fakeService struct {
 	mu           sync.Mutex
 	snapshot     teamspeak.ServerSnapshot
 	listeners    map[uint64]func(teamspeak.ServerSnapshot)
+	onStreamLog  func()
 	nextListener uint64
 
 	channelImage []byte
@@ -105,6 +106,14 @@ func (f *fakeService) Snapshot() teamspeak.ServerSnapshot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.snapshot
+}
+
+func (f *fakeService) ConnectionLogs() []teamspeak.LogEntry { return f.Snapshot().ConnectLogs }
+
+func (f *fakeService) SetStreamLogCallback(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onStreamLog = fn
 }
 
 func (f *fakeService) OnChange(fn func(teamspeak.ServerSnapshot)) func() {
@@ -264,30 +273,12 @@ func (f *fakeService) SetAway(_ context.Context, away bool, message string) erro
 
 func newTestHarness(t *testing.T, svc Service, bookmarks *storage.ProfileStore) (*Window, *ui.Tester, func()) {
 	t.Helper()
-	var mu sync.Mutex
-	var queued []func()
-
-	win := NewWindow(svc, bookmarks, func(fn func()) {
-		mu.Lock()
-		queued = append(queued, fn)
-		mu.Unlock()
-	})
-
-	drain := func() {
-		mu.Lock()
-		pending := queued
-		queued = nil
-		mu.Unlock()
-		for _, fn := range pending {
-			fn()
-		}
-	}
-
-	tester := ui.NewTester(win.View, 1120, 720)
-	flush := func() {
-		drain()
-		tester.Frame()
-	}
+	var post func(func())
+	win := NewWindow(svc, bookmarks, func(fn func()) { post(fn) })
+	tester := ui.NewTester(func() {
+		post = ui.Current().Post
+		win.View()
+	}, 1120, 720)
 	t.Cleanup(func() {
 		if u := tester.Untracked(); len(u) > 0 {
 			t.Errorf("untracked signal reads: %v", u)
@@ -302,7 +293,7 @@ func newTestHarness(t *testing.T, svc Service, bookmarks *storage.ProfileStore) 
 		tester.Close()
 	})
 
-	return win, tester, flush
+	return win, tester, tester.Frame
 }
 
 func waitForUI(t *testing.T, flush func(), description string, ready func() bool) {
@@ -720,7 +711,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForUI(t, flush, "debug metrics", func() bool { return tester.HasText("120") })
-	for _, want := range []string{"40 ms", "120", "2 帧", "RNNoise", "AEC3", "-21 LUFS"} {
+	for _, want := range []string{"40 ms", "120", "2 帧", "RNNoise", "AEC3", "-21 LUFS", "进程常驻", "Go 堆已用", "媒体子进程", "GC 次数"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Errorf("missing Debug value %q", want)
 		}
@@ -1046,6 +1037,7 @@ func TestWindowBookmarkDeletionRequiresExplicitConfirmation(t *testing.T) {
 
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
 	win, tester, flush := newTestHarness(t, svc, bookmarks)
+	win.bookmarkIcons[initialBM[0].Address] = iconDefaultServer
 
 	win.requestDeleteBookmark(initialBM[0])
 	flush()
@@ -1068,6 +1060,38 @@ func TestWindowBookmarkDeletionRequiresExplicitConfirmation(t *testing.T) {
 	if len(win.profile.Peek().Bookmarks) != 0 {
 		t.Fatalf("expected bookmark deleted, got %+v", win.profile.Peek().Bookmarks)
 	}
+	if len(win.bookmarkIcons) != 0 {
+		t.Fatal("deleted bookmark retained its server icon")
+	}
+}
+
+func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusConnected})
+	w, tt, flush := newTestHarness(t, svc, nil)
+	audio := &fakeAudioSettingsService{stats: audioengine.Stats{RustHeapBytes: 3 << 20}}
+	w.SetAudioControls(audio, storage.NewAudioSettingsStore(t.TempDir()))
+	w.openConnectionLogs()
+	flush()
+	if svc.onStreamLog == nil {
+		t.Fatal("missing stream log subscription")
+	}
+	if err := tt.Click("内存"); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "audio heap", func() bool { return tt.HasText("3.0 MiB") })
+	if svc.onStreamLog != nil || audio.diagnostics {
+		t.Fatal("memory tab left another tab's subscription active")
+	}
+	audio.mu.Lock()
+	audio.stats.RustHeapBytes = 7 << 20
+	audio.mu.Unlock()
+	tt.Advance(time.Second)
+	waitForUI(t, flush, "updated audio heap", func() bool { return tt.HasText("7.0 MiB") })
+	tt.SetWindowHidden(true)
+	tt.Advance(2 * time.Second)
+	if tt.HasText("聊天原图文件") {
+		t.Fatal("memory panel remained mounted while hidden")
+	}
 }
 
 func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T) {
@@ -1076,8 +1100,8 @@ func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T)
 		Address:    "voice01.example.com",
 		Nickname:   "Alice",
 		Status:     ts.StatusConnecting,
-		ConnectLogs: []string{
-			`time=22:55:01.000 level=DEBUG msg="trying tsdns direct" domain=voice01.example.com`,
+		ConnectLogs: []teamspeak.LogEntry{
+			{ID: 1, Line: `time=22:55:01.000 level=DEBUG msg="trying tsdns direct" domain=voice01.example.com`},
 		},
 	})
 
@@ -1086,7 +1110,7 @@ func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T)
 	if _, ok := tester.Find("正在连接到 voice01.example.com"); !ok {
 		t.Fatalf("expected connecting progress header")
 	}
-	line := svc.Snapshot().ConnectLogs[0]
+	line := svc.Snapshot().ConnectLogs[0].Line
 	if _, ok := tester.Find(line); ok {
 		t.Fatal("unexpected raw log on connection screen")
 	}
@@ -1638,6 +1662,14 @@ func TestChatImageViewer(t *testing.T) {
 	flush()
 	if w.zoomImage.Peek() != nil {
 		t.Fatal("Escape kept the image viewer open")
+	}
+	if w.chatThumbBytes <= 0 || w.chatThumbBytes > 600*600*4 || w.chatFileBytes != cap(data.Bytes()) {
+		t.Fatalf("chat image buffers: %d pixel bytes, %d file bytes", w.chatThumbBytes, w.chatFileBytes)
+	}
+	svc.publish(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfChannelID: 8})
+	flush()
+	if w.chatThumbBytes != 0 || w.chatFileBytes != 0 {
+		t.Fatal("chat image still counted after leaving the channel")
 	}
 }
 

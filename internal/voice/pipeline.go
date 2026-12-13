@@ -348,11 +348,7 @@ func (p *Pipeline) StartAppAudio(appID string) error {
 	}
 
 	if err := p.engine.StartAppAudio(appID); err != nil {
-		if active, stateErr := p.engine.AppAudioActive(); stateErr == nil && !active {
-			p.mu.Lock()
-			p.appAudioID = ""
-			p.mu.Unlock()
-		}
+		p.stopInactiveAppAudioLocked()
 		return err
 	}
 
@@ -837,22 +833,33 @@ func (p *Pipeline) pruneSpeakers(now time.Time) {
 }
 
 func (p *Pipeline) syncAppAudioLiveness() {
-	p.mu.Lock()
-	if p.appAudioID == "" {
-		p.mu.Unlock()
+	// Detach waits for the speaker expiry loop while holding opMu.
+	if !p.opMu.TryLock() {
 		return
 	}
-	active, err := p.engine.AppAudioActive()
-	if err != nil || active {
-		p.mu.Unlock()
-		return
-	}
-	p.appAudioID = ""
-	cb := p.onAppAudioChange
-	p.mu.Unlock()
+	cb := p.stopInactiveAppAudioLocked()
+	p.opMu.Unlock()
 	if cb != nil {
 		cb("")
 	}
+}
+
+func (p *Pipeline) stopInactiveAppAudioLocked() func(string) {
+	if p.appAudioID == "" {
+		return nil
+	}
+	active, err := p.engine.AppAudioActive()
+	if err != nil || active {
+		return nil
+	}
+	if err := p.engine.StopAppAudio(); err != nil {
+		p.emitError(err)
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.appAudioID = ""
+	return p.onAppAudioChange
 }
 
 func (p *Pipeline) nextSpeakingSnapshotLocked() (func(map[ts.ClientID]bool), map[ts.ClientID]bool) {
@@ -894,7 +901,3 @@ func (p *Pipeline) PlayStream(id uint64, seq uint16, arrival int64, gain float64
 }
 
 func (p *Pipeline) EndStream(id uint64) { _ = p.engine.RemoveSpeaker(id) }
-
-func (p *Pipeline) OpenBroadcastAudio(ids []string, gains []float64) (audioengine.BroadcastAudio, error) {
-	return p.engine.OpenBroadcastAudio(ids, gains)
-}

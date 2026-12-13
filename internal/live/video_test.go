@@ -3,283 +3,400 @@ package live
 import (
 	"bytes"
 	"context"
-	"fmt"
+	"image"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"teamspeak-client/internal/audioengine"
-
-	"github.com/honeybbq/teamspeak-go/stream"
+	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
-	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
+
+	"teamspeak-client/internal/liveengine"
 )
 
-func TestWindowPublishesFirstFrameWhileIdle(t *testing.T) {
-	bgra := []byte{246, 249, 240, 255}
-	cfg := Config{
-		Settings: Settings{Codec: H264, Height: -1, SoftwareOnly: true}.Normalize(),
-		Source: Source{
-			Kind: stream.SourceWindow, input: "appsrc name=input is-live=true do-timestamp=true format=time",
-			feed: func(ctx context.Context, p *pipeline, fps int) error {
-				gst.set(p.input, "caps", fmt.Sprintf("video/x-raw,format=BGRA,width=321,height=181,framerate=%d/1,colorimetry=sRGB", fps))
-				if err := p.send(bytes.Repeat(bgra, 321*181)); err != nil {
-					return err
-				}
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		},
+func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == MediaWorkerArg {
+		RunMediaWorker()
+		return
 	}
-	opts, err := Probe(cfg.Settings)
-	if err != nil || len(opts[0].Encoders) == 0 {
-		t.Skip("H.264 encoder unavailable")
-	}
-	p, err := cfg.Source.start(t.Context(), cfg.FPS, cfg.spec(opts[0].Encoders[0]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.close()
-	img, err := p.frame(2*time.Second, nil)
-	if err != nil || img == nil {
-		t.Fatalf("no preview: %v", err)
-	}
-	if got := img.RGBAAt(100, 80); got.R != bgra[2] || got.G != bgra[1] || got.B != bgra[0] {
-		t.Fatalf("window preview changed the sRGB background: %v", got)
-	}
-	packet := gst.preroll(p.packets, uint64(2*time.Second))
-	if packet == 0 {
-		t.Fatalf("no RTP for a single window frame: %v", p.failure())
-	}
-	gst.sampleUnref(packet)
+	os.Exit(m.Run())
 }
 
-func TestPreviewPauseKeepsRTP(t *testing.T) {
-	if err := load(); err != nil {
-		t.Skip(err)
-	}
-	cfg := Config{Settings: Settings{Codec: H264, Height: 360, SoftwareOnly: true}.Normalize(), Source: Source{input: "videotestsrc is-live=true"}}
-	options, err := Probe(cfg.Settings)
-	if err != nil || len(options[0].Encoders) == 0 {
-		t.Skip("H.264 encoder unavailable")
-	}
+func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	p, err := cfg.video(ctx, nil)
+
+	// Clear cache to force a real subprocess probe.
+	probeCache.Lock()
+	probeCache.items = nil
+	probeCache.Unlock()
+
+	opts, err := ProbeContext(ctx, Settings{SoftwareOnly: true}.Normalize())
+	if err != nil {
+		t.Fatalf("subprocess probe failed: %v", err)
+	}
+	if len(opts[0].Decoders) == 0 {
+		t.Fatal("expected at least one H.264 decoder from worker probe")
+	}
+	active, _, lastCleanup := MediaStats()
+	if active != 0 {
+		t.Fatalf("expected 0 active workers after probe, got %d", active)
+	}
+	if lastCleanup.IsZero() {
+		t.Fatal("expected lastCleanup timestamp to be recorded after worker exit")
+	}
+}
+
+func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
+	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
+		t.Skipf("H.264 encoder/decoder unavailable: %v", err)
+	}
+	eng, err := getLocalEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.close()
-	var d Display
-	done := make(chan error, 2)
-	packets := make(chan uint32, 1)
-	go func() { done <- d.show(ctx, p, nil) }()
-	go func() {
-		done <- p.readPackets(ctx, func(data []byte) error {
-			var pkt rtp.Packet
-			if err := pkt.Unmarshal(data); err != nil {
-				return err
-			}
-			if pkt.Marker {
-				select {
-				case packets <- pkt.Timestamp:
-				default:
+
+	// Exact light background color from earlier Windows sRGB->Linear regression test:
+	// BGRA=(246, 249, 240, 255) -> RGB=(240, 249, 246). BT.709 limited-range Y should be ~225.
+	bgraPixel := []byte{246, 249, 240, 255}
+	w, h := 321, 181
+	bgra := bytes.Repeat(bgraPixel, w*h)
+
+	yuv, err := eng.ConvertBGRAToI420(w, h, w*4, bgra, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if yuv.Width%2 != 0 || yuv.Height%2 != 0 {
+		t.Fatalf("ConvertBGRAToI420 returned odd size %dx%d", yuv.Width, yuv.Height)
+	}
+
+	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
+		Codec:   H264,
+		Backend: opts[0].Encoders[0],
+		Width:   yuv.Width,
+		Height:  yuv.Height,
+		FPS:     30,
+		Kbps:    2000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
+		Codec:   H264,
+		Backend: opts[0].Decoders[0],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+
+	pktzr := newVideoPacketizer(H264)
+	reasm := newVideoReassembler(H264)
+	var decoded []liveengine.YUVFrame
+	var input encoderInput
+	for i := range 5 {
+		yuv.PTSUs = int64(i) * 33333
+		pkts, err := input.encode(enc, yuv, i == 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ep := range pkts {
+			for _, rp := range pktzr.packetize(ep.Data, ep.PTSUs) {
+				frames, _ := reasm.push(rp, time.Now())
+				for _, af := range frames {
+					out, err := dec.Decode(af.data, af.ptsUs)
+					if err != nil {
+						t.Fatal(err)
+					}
+					decoded = append(decoded, out...)
 				}
 			}
-			return nil
-		})
-	}()
-	defer func() { cancel(); <-done; <-done }()
-	for d.Image.Load() == nil && ctx.Err() == nil {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if d.Image.Load() == nil {
-		t.Fatal("no preview")
-	}
-	d.Paused.Store(true)
-	time.Sleep(100 * time.Millisecond)
-	still := d.Image.Load()
-	for range 8 {
-		select {
-		case <-packets:
-		case <-ctx.Done():
-			t.Fatal("RTP stopped while paused")
 		}
 	}
-	if d.Image.Load() != still {
-		t.Fatal("preview continued")
+	if len(decoded) == 0 {
+		t.Fatal("no decoded frames received after RTP round-trip")
 	}
-	d.Paused.Store(false)
-	for d.Image.Load() == still && ctx.Err() == nil {
-		time.Sleep(10 * time.Millisecond)
+	last := decoded[len(decoded)-1]
+	if last.Width != yuv.Width || last.Height != yuv.Height {
+		t.Fatalf("decoded size %dx%d, want %dx%d", last.Width, last.Height, yuv.Width, yuv.Height)
 	}
-	if d.Image.Load() == still {
-		t.Fatal("preview did not resume")
+	// Check center pixel Y luma (BT.709 limited range for RGB(240,249,246) is ~228; linear-darkened would be ~212).
+	centerY := last.Y[(last.Height/2)*last.YStride+(last.Width/2)]
+	if centerY < 220 || centerY > 235 {
+		t.Fatalf("unexpected decoded luma Y=%d for sRGB(240,249,246), want ~228", centerY)
 	}
 }
 
 func TestH264KeyframeOnRequest(t *testing.T) {
-	cfg := Config{Settings: Settings{Codec: H264, Height: 360, SoftwareOnly: true}.Normalize(), Source: Source{input: "videotestsrc is-live=true pattern=ball"}}
-	options, err := Probe(cfg.Settings)
-	if err != nil || len(options[0].Encoders) == 0 {
-		t.Skip("H.264 encoder unavailable")
+	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	if err != nil || len(opts[0].Encoders) == 0 {
+		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	p, err := cfg.video(ctx, nil)
+	eng, err := getLocalEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.close()
-	var depay codecs.H264Packet
-	frames := 0
+	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
+		Codec:   H264,
+		Backend: opts[0].Encoders[0],
+		Width:   320,
+		Height:  180,
+		FPS:     30,
+		Kbps:    1500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enc.Close()
+
+	bgra := make([]byte, 320*180*4)
 	keyframes := 0
-	var idr bool
-	var sps, pps int
-	err = p.readPackets(ctx, func(data []byte) error {
-		var pkt rtp.Packet
-		if err := pkt.Unmarshal(data); err != nil {
-			return err
+	for i := range 10 {
+		// Vary frame brightness slightly so encoder produces non-empty slices.
+		for j := 0; j < len(bgra); j += 4 {
+			bgra[j] = byte((i * 23) & 0xff)
+			bgra[j+1] = byte((i * 41) & 0xff)
+			bgra[j+2] = byte((i * 17) & 0xff)
+			bgra[j+3] = 255
 		}
-		payload, err := depay.Unmarshal(pkt.Payload)
+		force := i == 0 || i == 4
+		pkts, err := enc.EncodeBGRA(320, 180, 320*4, bgra, int64(i)*33333, force)
 		if err != nil {
-			return err
+			t.Fatal(err)
 		}
-		for nal := range bytes.SplitSeq(payload, []byte{0, 0, 0, 1}) {
-			if len(nal) == 0 {
-				continue
+		for _, p := range pkts {
+			var sps, pps, idr int
+			for nal := range bytes.SplitSeq(p.Data, []byte{0, 0, 1}) {
+				if len(nal) == 0 {
+					continue
+				}
+				switch nal[0] & 0x1f {
+				case 7:
+					sps++
+				case 8:
+					pps++
+				case 5:
+					idr++
+				}
 			}
-			switch nal[0] & 31 {
-			case 7:
-				sps++
-			case 8:
-				pps++
-			case 5:
-				idr = true
-			}
-		}
-		if pkt.Marker {
-			if idr {
-				if sps != 1 || pps != 1 {
-					t.Fatalf("IDR frame has %d SPS and %d PPS", sps, pps)
+			if idr > 0 {
+				if sps == 0 || pps == 0 {
+					t.Fatalf("frame %d IDR missing SPS/PPS (sps=%d pps=%d)", i, sps, pps)
 				}
 				keyframes++
-				idr = false
-			}
-			frames++
-			sps, pps = 0, 0
-			if frames == 3 && !p.forceKeyframe(false) {
-				t.Fatal("encoder rejected keyframe request")
-			}
-			if frames == 12 {
-				cancel()
 			}
 		}
-		return nil
+	}
+	if keyframes < 2 {
+		t.Fatalf("got %d keyframes with forced request, want >= 2", keyframes)
+	}
+}
+
+func TestVideoResyncAfterLostFragment(t *testing.T) {
+	r := newVideoReassembler(H264)
+	now := time.Now()
+	push := func(seq uint16, ts uint32, marker bool, payload ...byte) []assembledFrame {
+		frames, _ := r.push(&rtp.Packet{SequenceNumber: seq, Timestamp: ts, Marker: marker, Payload: payload}, now)
+		return frames
+	}
+	push(1, 1, false, 0x7c, 0x85, 0xba, 0xad)
+	push(3, 2, false, 0x67, 1)
+	now = now.Add(time.Second)
+	push(4, 2, false, 0x68, 2)
+	push(5, 2, false, 0x7c, 0x85, 3)
+	frames := push(6, 2, true, 0x7c, 0x45, 4)
+	if len(frames) != 1 || !bytes.HasSuffix(frames[0].data, []byte{0x65, 3, 4}) {
+		t.Fatalf("stale fragment after loss: %v", frames)
+	}
+}
+
+func TestVideoReordersSplitHeadersAcrossWrap(t *testing.T) {
+	r := newVideoReassembler(H264)
+	const ts = 0xfffffff0
+	push := func(seq uint16, timestamp uint32, nal, value byte) []assembledFrame {
+		frames, _ := r.push(&rtp.Packet{SequenceNumber: seq, Timestamp: timestamp, Marker: true, Payload: []byte{nal, value}}, time.Now())
+		return frames
+	}
+	push(65534, ts, 0x67, 1)
+	if frames := push(0, ts, 0x65, 3); len(frames) != 0 {
+		t.Fatal("released IDR before PPS")
+	}
+	frames := push(65535, ts, 0x68, 2)
+	want := []byte{0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3}
+	if len(frames) != 1 || !frames[0].keyframe || !bytes.Equal(frames[0].data, want) {
+		t.Fatalf("reassembled keyframe: %v", frames)
+	}
+	if frames := push(1, 8984, 0x41, 4); len(frames) != 1 || frames[0].ptsUs != 100000 {
+		t.Fatalf("timestamp after wrap: %v", frames)
+	}
+}
+
+func TestVideoDropsUnterminatedFrame(t *testing.T) {
+	r := newVideoReassembler(H264)
+	now := time.Now()
+	r.push(&rtp.Packet{SequenceNumber: 1, Payload: []byte{0x7c, 0x85, 1}}, now)
+	frames, pli := r.push(&rtp.Packet{SequenceNumber: 2, Payload: []byte{0x7c, 0x05, 2}}, now.Add(3*time.Second))
+	if !pli || len(frames) != 0 || r.depacketizer != nil {
+		t.Fatal("retained incomplete FU-A after timeout")
+	}
+}
+
+func TestVideoDynamicResize(t *testing.T) {
+	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
+		t.Skip("H.264 encoder/decoder unavailable")
+	}
+	eng, err := getLocalEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
+		Codec:   H264,
+		Backend: opts[0].Encoders[0],
+		Width:   322, Height: 182,
+		FPS:  30,
+		Kbps: 1500,
 	})
-	if err != context.Canceled || keyframes < 2 {
-		t.Fatalf("got %d keyframes in %d frames: %v", keyframes, frames, err)
-	}
-}
-
-func TestSVTAV1KeyframeOnRequest(t *testing.T) {
-	if err := load(); err != nil || !available("svtav1enc") || !available("rtpav1pay") || !available("videotestsrc") {
-		t.Skip("GStreamer SVT-AV1 unavailable")
-	}
-	cfg := Config{
-		Settings: Settings{Codec: AV1, Height: 360, FPS: 30, Kbps: 2000}.Normalize(),
-		Source:   Source{input: "videotestsrc is-live=true pattern=ball"},
-	}
-	p, err := startPipeline(cfg.spec("svtav1enc"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	frames := 0
-	var restarted bool
-	err = p.readPackets(ctx, func(data []byte) error {
-		var pkt rtp.Packet
-		if err := pkt.Unmarshal(data); err != nil {
-			return err
-		}
-		// The AV1 RTP N bit marks a new coded sequence. Check before the periodic keyframe.
-		if frames >= 5 && len(pkt.Payload) > 0 && pkt.Payload[0]&0x08 != 0 {
-			restarted = true
-		}
-		if pkt.Marker {
-			frames++
-			if frames == 5 && !p.forceKeyframe(true) {
-				t.Fatal("SVT-AV1 rejected keyframe request")
-			}
-			if frames == 20 {
-				cancel()
-			}
-		}
-		return nil
+	defer enc.Close()
+
+	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
+		Codec:   H264,
+		Backend: opts[0].Decoders[0],
 	})
-	if err != context.Canceled || !restarted {
-		t.Fatalf("no new AV1 sequence after keyframe request in %d frames: %v", frames, err)
-	}
-}
-
-func TestVideoPaddingOnResize(t *testing.T) {
-	if err := load(); err != nil {
-		t.Skip(err)
-	}
-	if !available("videotestsrc") || !available("videobox") {
-		t.Skip("GStreamer test source or videobox unavailable")
-	}
-	sizes := [][2]int{{321, 181}, {322, 182}, {321, 182}, {322, 181}, {320, 180}}
-	spec := "concat name=join" + alignVideo + " ! videoconvert ! video/x-raw,format=RGBA ! appsink name=frames sync=false max-buffers=1 wait-on-eos=false"
-	for _, size := range sizes {
-		spec += fmt.Sprintf(" videotestsrc pattern=white num-buffers=1 ! video/x-raw,format=I420,width=%d,height=%d ! join.", size[0], size[1])
-	}
-	p, err := startPipeline(spec)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.close()
-	for _, size := range sizes {
-		frame, err := p.frame(2*time.Second, nil)
-		if err != nil || frame == nil {
-			t.Fatalf("missing frame %v: %v", size, err)
+	defer dec.Close()
+
+	sizes := [][2]int{{321, 181}, {322, 182}, {321, 182}, {320, 180}, {160, 160}, {240, 320}}
+	for idx, sz := range sizes {
+		bgra := bytes.Repeat([]byte{200, 180, 160, 255}, sz[0]*sz[1])
+		f, err := eng.ConvertBGRAToI420(sz[0], sz[1], sz[0]*4, bgra, 0)
+		if err != nil {
+			t.Fatal(err)
 		}
-		w, h := size[0], size[1]
-		if frame.Rect.Dx() != w+w%2 || frame.Rect.Dy() != h+h%2 {
-			t.Fatalf("source %v became %v", size, frame.Rect)
+		f.PTSUs = int64(idx) * 33333
+		pkts, err := new(encoderInput).encode(enc, f, true)
+		if err != nil {
+			t.Fatalf("resize %v encode failed: %v", sz, err)
 		}
-		for y := 0; y < frame.Rect.Dy(); y++ {
-			for x := 0; x < frame.Rect.Dx(); x++ {
-				if white := frame.RGBAAt(x, y).R > 128; white != (x < w && y < h) {
-					t.Fatalf("source %v, incorrect padding at (%d, %d)", size, x, y)
-				}
-			}
+		if len(pkts) == 0 {
+			t.Fatalf("resize %v produced no packets", sz)
+		}
+		frames, err := dec.Decode(pkts[0].Data, pkts[0].PTSUs)
+		if err != nil {
+			t.Fatalf("resize %v decode failed: %v", sz, err)
+		}
+		if len(frames) == 0 {
+			t.Fatalf("resize %v produced no decoded frame", sz)
+		}
+		if frames[0].Width != f.Width || frames[0].Height != f.Height || frames[0].Width%2 != 0 || frames[0].Height%2 != 0 {
+			t.Fatalf("resize %v decoded incorrect frame %dx%d", sz, frames[0].Width, frames[0].Height)
 		}
 	}
 }
 
-func TestMediaErrorsKeepNativeDetails(t *testing.T) {
-	if err := load(); err != nil {
-		t.Skip(err)
+func TestYUVBinaryRoundTrip(t *testing.T) {
+	in := liveengine.YUVFrame{
+		Format:    "nv12",
+		Width:     4,
+		Height:    2,
+		Y:         []byte{10, 20, 30, 40, 50, 60, 70, 80},
+		U:         []byte{128, 129, 130, 131},
+		YStride:   4,
+		UStride:   4,
+		Matrix:    "bt709",
+		FullRange: false,
+		PTSUs:     1234567,
 	}
-	_, err := startPipeline("missingliveencoder ! fakesink")
-	if err == nil || !strings.Contains(err.Error(), "missingliveencoder") {
-		t.Fatalf("missing parser detail: %v", err)
+	var buf bytes.Buffer
+	if err := newIPCWriter(&buf).sendYUV(in); err != nil {
+		t.Fatal(err)
 	}
-	if !available("videotestsrc") {
-		t.Skip("GStreamer test source unavailable")
+	kind, raw, err := newIPCReader(&buf).recv()
+	if err != nil || kind != msgYUVFrame {
+		t.Fatalf("YUV IPC: %d %v", kind, err)
 	}
-	p, err := startPipeline("videotestsrc ! identity name=brokenencoder error-after=1 ! appsink name=frames")
+	out, ptsUs, err := decodeYUVPayload(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.close()
-	_, err = p.frame(2*time.Second, nil)
-	if err == nil || !strings.Contains(err.Error(), "brokenencoder") {
-		t.Fatalf("missing pipeline detail: %v", err)
+	if out.Format != ui.NV12 || out.Matrix != ui.BT709 || out.FullRange || ptsUs != in.PTSUs {
+		t.Fatalf("metadata mismatch: %+v pts=%d", out, ptsUs)
+	}
+	if !bytes.Equal(out.Planes[0], in.Y) || !bytes.Equal(out.Planes[1], in.U) {
+		t.Fatal("plane bytes mismatch")
+	}
+	in.UStride = 2
+	if err := newIPCWriter(&buf).sendYUV(in); err != nil {
+		t.Fatal(err)
+	}
+	_, raw, err = newIPCReader(&buf).recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = decodeYUVPayload(raw); err == nil {
+		t.Fatal("accepted truncated NV12 chroma stride")
+	}
+}
+
+func TestDisplayReusesOnlyReplacedFrames(t *testing.T) {
+	var wire bytes.Buffer
+	w := newIPCWriter(&wire)
+	for i := range 3 {
+		f := liveengine.YUVFrame{Width: 2, Height: 2, YStride: 2, UStride: 1, VStride: 1, Y: []byte{byte(i), 0, 0, 0}, U: []byte{128}, V: []byte{128}}
+		if err := w.sendYUV(f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader := newIPCReader(&wire)
+	var d Display
+	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	var first []byte
+	for i := range 3 {
+		_, buf, err := reader.recvFor(&d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = buf
+		} else if (&buf[0] == &first[0]) != (i == 2) {
+			t.Fatalf("unexpected buffer reuse at frame %d", i)
+		}
+		if err := d.queueFrame(buf); err != nil {
+			t.Fatal(err)
+		}
+		if !d.UpdateBitmap(bm) || d.shown.image.Planes[0][0] != byte(i) {
+			t.Fatal("frame was lost")
+		}
+	}
+	d.ClearFrames()
+	if d.shown != nil || d.spare.Load() != nil || d.pending.Load() != nil {
+		t.Fatal("display retained frame storage")
+	}
+}
+
+func TestOpusPacketizerClockFollowsSamples(t *testing.T) {
+	p := newOpusPacketizer()
+	var prev uint32
+	samples := []int{960, 480, 240, 960}
+	for i, n := range samples {
+		pkt := p.packetize([]byte{0xf8, 0xff, 0xfe}, n)
+		if pkt == nil {
+			t.Fatal("nil opus RTP packet")
+		}
+		if i > 0 && pkt.Timestamp-prev != uint32(samples[i-1]) {
+			t.Fatalf("packet %d timestamp delta = %d, want %d", i, pkt.Timestamp-prev, samples[i-1])
+		}
+		prev = pkt.Timestamp
 	}
 }
 
@@ -348,13 +465,11 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			settings := Settings{Codec: tc.codec}.Normalize()
+			var h264Enc []string
 			if tc.codec == HEVC {
-				opts, err := Probe(settings)
-				if err != nil || len(opts[0].Encoders) == 0 {
-					t.Skip("H.264 fallback encoder unavailable")
-				}
+				h264Enc = []string{"libopenh264"}
 			}
-			video, err := newVideoTrack(settings)
+			video, err := newVideoTrack(settings, h264Enc)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -377,7 +492,7 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 			viewer.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { got <- track })
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			offer, err := log.offer(sender, &peerVideo{video, ctx, cancel}, audio)
+			offer, err := log.offer(sender, &peerVideo{videoTrack: video}, audio)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -464,53 +579,4 @@ func h264Viewer(t *testing.T, profile string) *webrtc.PeerConnection {
 		}
 	}
 	return pc
-}
-
-type testAudioProvider struct{}
-
-func (testAudioProvider) OpenBroadcastAudio([]string, []float64) (audioengine.BroadcastAudio, error) {
-	return nil, nil
-}
-
-func TestOpusClockFollowsSamples(t *testing.T) {
-	if err := load(); err != nil || !available("opusenc") || !available("rtpopuspay") {
-		t.Skip("GStreamer Opus unavailable")
-	}
-	mix := AudioMix{Provider: testAudioProvider{}, IDs: []string{"test"}, Volume: 1}
-	p, _, err := mix.open(128)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer p.close()
-	// Push a burst so the wall clock cannot accidentally match the media clock.
-	pcm := make([]byte, 2*audioengine.FrameBytes)
-	const frames = 10
-	for range frames {
-		if err := p.send(pcm); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	var previous uint32
-	count := 0
-	err = p.readPackets(ctx, func(data []byte) error {
-		var packet rtp.Packet
-		if err := packet.Unmarshal(data); err != nil {
-			return err
-		}
-		// The first interval includes the Opus encoder's pre-skip.
-		if delta := packet.Timestamp - previous; count >= 2 && delta != audioengine.FrameSamples {
-			return fmt.Errorf("packet %d advanced by %d samples", count, delta)
-		}
-		previous = packet.Timestamp
-		count++
-		if count == frames {
-			cancel()
-		}
-		return nil
-	})
-	if count != frames || err != context.Canceled {
-		t.Fatalf("Opus packets %d/%d: %v", count, frames, err)
-	}
 }

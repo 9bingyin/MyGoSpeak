@@ -2,80 +2,16 @@ package live
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"time"
 
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/webrtc/v4"
-	"golang.org/x/sync/errgroup"
 )
-
-func (c Config) video(ctx context.Context, log DebugLog) (*pipeline, error) {
-	opts, err := Probe(c.Settings)
-	if err != nil {
-		return nil, err
-	}
-	i := slices.Index(Codecs, c.Codec)
-	if i < 0 {
-		return nil, errors.New("未知视频格式")
-	}
-	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
-	p, err := c.startVideo(ctx, encoders, log)
-	if err != nil && ctx.Err() == nil && c.Source.fallback != "" {
-		c.Source.input, c.Source.fallback = c.Source.fallback, ""
-		return c.startVideo(ctx, encoders, log)
-	}
-	return p, err
-}
-
-func (c Config) startVideo(ctx context.Context, encoders []string, log DebugLog) (*pipeline, error) {
-	log.printf("capture source=%v input=%s", c.Source.Kind, c.Source.input)
-	for _, name := range encoders {
-		log.printf("encoder=%s codec=%s height=%d fps=%d kbps=%d", name, c.Codec, c.Height, c.FPS, c.Kbps)
-		p, err := c.Source.start(ctx, c.FPS, c.spec(name))
-		if err != nil {
-			log.failure(name, err)
-			continue
-		}
-		// Some drivers advertise an encoder but reject the device or preset on the first frame.
-		for until := time.Now().Add(5 * time.Second); ctx.Err() == nil && time.Now().Before(until); {
-			sample := gst.preroll(p.packets, uint64(100*time.Millisecond))
-			if sample != 0 {
-				gst.sampleUnref(sample)
-				p.logCapture(log)
-				return p, nil
-			}
-			if err = p.failure(); err != nil {
-				break
-			}
-		}
-		if err == nil && ctx.Err() == nil {
-			// The preview branch is independent of the encoder. A silent capture
-			// source won't start working by cycling through more encoders.
-			p.logCapture(log)
-			frame := gst.preroll(p.frames, 0)
-			if frame == 0 {
-				p.close()
-				log.printf("capture timeout: no preview frame or encoded packet after 5s")
-				return nil, errors.New("未收到采集画面，请确认共享来源可见且已授权")
-			}
-			gst.sampleUnref(frame)
-			err = errors.New("no encoded packet after 5s despite receiving preview frames")
-		}
-		log.failure(name, err)
-		if p.capture != nil && p.capture.Err() != nil {
-			p.close()
-			return nil, context.Cause(p.capture)
-		}
-		p.close()
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-	}
-	return nil, fmt.Errorf("无法采集或编码 %s，请检查来源权限和视频设置", c.Codec)
-}
 
 type Events struct {
 	Started func()
@@ -83,34 +19,45 @@ type Events struct {
 }
 
 func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
-	defer func() { d.Debug.failure("publish", result) }()
+	defer func() {
+		d.pending.Store(nil)
+		d.Debug.failure("publish", result)
+	}()
+	c.Settings = c.Settings.Normalize()
+
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	group, run := errgroup.WithContext(ctx)
-	if c.Source.open != nil {
-		input, release, err := c.Source.open(run)
+
+	opts, err := ProbeContext(ctx, c.Settings)
+	if err != nil {
+		return err
+	}
+	i := slices.Index(Codecs, c.Codec)
+	if i < 0 {
+		return errors.New("未知视频格式")
+	}
+	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
+	if len(encoders) == 0 {
+		return fmt.Errorf("未找到可用的 %s 视频编码器", c.Codec)
+	}
+	var fallbackEncoders []string
+	if c.Codec != H264 {
+		fallbackEncoders = prefer(opts[0].Encoders, c.Backends[0].Encoder)
+	}
+
+	var extraFD *os.File
+	target := c.Source.Target
+	if c.Source.openFD != nil {
+		fd, t, err := c.Source.openFD(ctx)
 		if err != nil {
 			return err
 		}
-		defer release()
-		c.Source.input = input
+		defer fd.Close()
+		extraFD = fd
+		target = t
 	}
-	video, err := c.video(run, d.Debug)
-	if err != nil {
-		return err
-	}
-	defer video.close()
-	audio, mix, err := c.Audio.open(c.AudioKbps)
-	if err != nil {
-		return err
-	}
-	if audio != nil {
-		defer audio.close()
-	}
-	if mix != nil {
-		defer mix.Close()
-	}
-	videoTrack, err := newVideoTrack(c.Settings)
+
+	videoTrack, err := newVideoTrack(c.Settings, fallbackEncoders)
 	if err != nil {
 		return err
 	}
@@ -119,34 +66,138 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	if err != nil {
 		return err
 	}
+
+	preview, writer, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer preview.Close()
+	wp, err := startWorker(extraFD, "publish-"+c.Codec, writer)
+	_ = writer.Close()
+	if err != nil {
+		return err
+	}
+	var previewDone chan struct{}
+	defer func() {
+		wp.close()
+		if previewDone != nil {
+			<-previewDone
+		}
+		if result != nil && !errors.Is(result, context.Canceled) {
+			if detail := wp.stderrTail(); detail != "" {
+				d.Debug.printf("publish stderr: %s", detail)
+			}
+		}
+	}()
+
+	stopWorker := context.AfterFunc(ctx, wp.close)
+	defer stopWorker()
+
+	req := publishStartReq{
+		Settings:         c.Settings,
+		Encoders:         encoders,
+		FallbackEncoders: fallbackEncoders,
+		CapKind:          c.Source.CapKind,
+		Target:           target,
+		HasExtraFD:       extraFD != nil,
+		PreviewFD:        wp.previewFD,
+		Audio:            c.Audio,
+		ExcludePID:       uint32(os.Getpid()),
+	}
+	d.Debug.printf("capture source=%v kind=%s target=%s codec=%s height=%d fps=%d kbps=%d",
+		c.Source.Kind, req.CapKind, req.Target, c.Codec, c.Height, c.FPS, c.Kbps)
+
+	if err := wp.in.sendJSON(msgPublishStart, req); err != nil {
+		return err
+	}
+
+	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New("媒体进程启动超时，请检查采集设备和编码器")) })
+	defer startup.Stop()
+	var ready publishReadyResp
+	for {
+		kind, payload, err := wp.out.recv()
+		if err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			return wp.exitError("媒体进程意外退出", err)
+		}
+		switch kind {
+		case msgLog:
+			d.Debug.printf("%s", string(payload))
+		case msgError:
+			return errors.New(string(payload))
+		case msgPublishReady:
+			if err := json.Unmarshal(payload, &ready); err != nil {
+				return err
+			}
+			goto published
+		}
+	}
+
+published:
+	if !startup.Stop() {
+		<-ctx.Done()
+		return context.Cause(ctx)
+	}
+	previewDone = make(chan struct{})
+	go func() {
+		defer close(previewDone)
+		in := newIPCReader(preview)
+		for {
+			kind, payload, err := in.recvFor(d)
+			if err != nil {
+				return
+			}
+			if kind == msgYUVFrame && !d.Paused.Load() {
+				d.Debug.failure("preview frame", d.queueFrame(payload))
+			}
+		}
+	}()
+	d.Debug.printf("ready encoder=%s backend=%s color=%s %dx%d",
+		ready.Encoder, ready.BackendInfo, ready.ColorInfo, ready.Width, ready.Height)
+
+	videoTrack.setCallbacks(
+		func(active bool) {
+			_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{SetFallback: &active})
+		},
+		func(trackIdx int) {
+			d.Debug.printf("force keyframe track=%d", trackIdx)
+			_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{ForceKeyframe: &trackIdx})
+		},
+	)
+
 	access := stream.AccessibilityPublic
 	if c.Private {
 		access = stream.AccessibilityPrivate
 	}
 	bitrate := c.Kbps * 1000
-	d.Debug.printf("publish source=%v audio=%t access=%v", c.Source.Kind, audio != nil, access)
-	pub, err := s.Publish(run, stream.PublishOptions{Name: c.Source.Name, Source: &c.Source.Kind, ViewerLimit: c.Limit, Accessibility: &access, Bitrate: &bitrate, Audio: audio != nil})
+	hasAudio := c.Audio.Enabled()
+	d.Debug.printf("publish source=%v audio=%t access=%v", c.Source.Kind, hasAudio, access)
+	pub, err := s.Publish(ctx, stream.PublishOptions{
+		Name:          c.Source.Name,
+		Source:        &c.Source.Kind,
+		ViewerLimit:   c.Limit,
+		Accessibility: &access,
+		Bitrate:       &bitrate,
+		Audio:         hasAudio,
+	})
 	if err != nil {
 		return err
 	}
-	defer func() {
-		timeout, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		d.Debug.failure("stop", pub.Stop(timeout, stream.StopOptions{}))
-	}()
 	d.Debug.printf("published stream=%s", pub.ID())
-	pub.OnEnded(func(ev stream.EndedEvent) {
+	offEnded := pub.OnEnded(func(ev stream.EndedEvent) {
 		d.Debug.printf("stream=%s ended: %+v", pub.ID(), ev)
 		stop(context.Canceled)
 	})
 	slots := make(chan struct{}, max(1, c.Limit))
-	pub.OnRequest(func(r *stream.JoinRequest) {
+	offRequest := pub.OnRequest(func(r *stream.JoinRequest) {
 		go func() {
 			log := d.Debug.peer(r.StreamID(), r.Viewer().ClientID)
 			log.printf("watch requested")
-			request, cancel := context.WithCancel(run)
+			request, cancel := context.WithCancel(ctx)
 			defer cancel()
-			r.OnClosed(func(stream.RequestState) { cancel() })
+			defer r.OnClosed(func(stream.RequestState) { cancel() })()
 			deny := func(reason string) { log.failure("deny", r.Deny(request, stream.DenyOptions{Reason: reason})) }
 			if c.Limit > 0 {
 				select {
@@ -161,7 +212,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 				deny("未获批准")
 				return
 			}
-			if err := log.serve(request, r, &peerVideo{videoTrack, request, cancel}, audioTrack); err != nil {
+			if err := log.serve(request, r, &peerVideo{videoTrack: videoTrack}, audioTrack); err != nil {
 				log.failure("serve", err)
 				if request.Err() == nil && r.State() == stream.RequestPending {
 					deny("无法建立连接")
@@ -169,36 +220,74 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 			}
 		}()
 	})
-	group.Go(func() error { return videoTrack.sendVideo(run, video, videoTrack.TrackLocalStaticRTP, d.Debug) })
-	if videoTrack.h264 != nil {
-		group.Go(func() error { return videoTrack.runFallback(run, video.raw, c.Settings, d.Debug) })
-	}
-	group.Go(func() error { return d.show(run, video, nil) })
-	if audio != nil {
-		group.Go(func() error {
-			return audio.readPackets(run, d.Debug.rtpWriter(audioTrack))
-		})
-	}
-	if mix != nil {
-		group.Go(func() error {
-			tick := time.NewTicker(20 * time.Millisecond)
-			defer tick.Stop()
-			for {
-				select {
-				case <-run.Done():
-					return run.Err()
-				case <-tick.C:
-					data, err := mix.ReadPCM()
-					if err != nil {
-						return err
-					}
-					if err := audio.send(data); err != nil {
-						return err
-					}
+	defer func() {
+		timeout, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		d.Debug.failure("stop", pub.Stop(timeout, stream.StopOptions{}))
+		offRequest()
+		offEnded()
+	}()
+
+	pauseDone := make(chan struct{})
+	defer close(pauseDone)
+	go func() {
+		lastPaused := d.Paused.Load()
+		_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &lastPaused})
+		tick := time.NewTicker(100 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pauseDone:
+				return
+			case <-tick.C:
+				if p := d.Paused.Load(); p != lastPaused {
+					lastPaused = p
+					_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &lastPaused})
 				}
 			}
-		})
+		}
+	}()
+
+	if events.Started != nil {
+		events.Started()
 	}
-	events.Started()
-	return group.Wait()
+
+	opusPkt := newOpusPacketizer()
+	writeAudio := d.Debug.rtpPacketWriter(audioTrack)
+	const stallTimeout = 8 * time.Second
+	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New("媒体进程超时，未收到编码画面")) })
+	defer watchdog.Stop()
+
+	for {
+		kind, payload, err := wp.out.recv()
+		if err != nil {
+			if ctx.Err() != nil {
+				return context.Cause(ctx)
+			}
+			return wp.exitError("媒体进程中断", err)
+		}
+		switch kind {
+		case msgEncodedVideo:
+			trackIdx, _, ptsUs, data, err := decodeVideoPayload(payload)
+			if err != nil {
+				return err
+			}
+			if trackIdx == 0 {
+				watchdog.Reset(stallTimeout)
+			}
+			videoTrack.writeEncoded(trackIdx, data, ptsUs, d.Debug)
+		case msgEncodedAudio:
+			samples, opusData, err := decodeAudioPayload(payload)
+			if err != nil {
+				return err
+			}
+			writeAudio(opusPkt.packetize(opusData, samples))
+		case msgLog:
+			d.Debug.printf("%s", string(payload))
+		case msgError:
+			return errors.New(string(payload))
+		}
+	}
 }

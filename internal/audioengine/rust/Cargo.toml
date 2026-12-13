@@ -17,6 +17,7 @@ opus2 = { version = "0.4", default-features = false, features = ["backend-libopu
 ringbuf = "0.4"
 rubato = { version = "0.16", default-features = false }
 sonora = "0.3"
+stats_alloc = "0.1.10"
 thiserror = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
