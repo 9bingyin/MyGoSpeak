@@ -16,13 +16,15 @@ const mediaStreamID = "stream-p2p-av"
 // second encoder, fed from the same capture only while they are watching.
 type videoTrack struct {
 	*webrtc.TrackLocalStaticRTP
-	codecs   []string
-	h264     *webrtc.TrackLocalStaticRTP
-	encoders []string
-	keyframe atomic.Uint64
-	viewers  atomic.Int32
-	wake     chan struct{}
-	failed   chan struct{}
+	codecs     []string
+	h264       *webrtc.TrackLocalStaticRTP
+	encoders   []string
+	keyframe   atomic.Uint64
+	frames     atomic.Uint64
+	h264Frames atomic.Uint64
+	viewers    atomic.Int32
+	wake       chan struct{}
+	failed     chan struct{}
 }
 
 func newVideoTrack(s Settings) (*videoTrack, error) {
@@ -112,12 +114,19 @@ func (t *videoTrack) sendVideo(ctx context.Context, p *pipeline, track *webrtc.T
 	var served uint64
 	var last time.Time
 	write := log.rtpWriter(track)
+	frames := &t.frames
+	if track == t.h264 {
+		frames = &t.h264Frames
+	}
 	return p.readPackets(ctx, func(packet []byte) error {
 		// Only the pipeline owner touches GStreamer. Coalesce requests from all viewers.
 		if requested := t.keyframe.Load(); requested != served && time.Since(last) >= 300*time.Millisecond {
 			served, last = requested, time.Now()
 			ok := p.forceKeyframe(track.Codec().MimeType != webrtc.MimeTypeH264)
 			log.printf("force keyframe codec=%s accepted=%t", track.Codec().MimeType, ok)
+		}
+		if log != nil && len(packet) >= 12 && packet[1]&0x80 != 0 { // RTP marker ends a video frame.
+			frames.Add(1)
 		}
 		return write(packet)
 	})

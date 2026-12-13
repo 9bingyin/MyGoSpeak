@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use capture::CapturePipeline;
 use codec::MAX_OPUS_FRAME_BYTES;
 use denoise::NoiseMode;
-use device::{run_controller, run_mixer_worker, Command, MixerEvent, SharedState};
+use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
 use mygo::{AudioApp, Buffer, Device, Engine, Error, Stats};
@@ -407,8 +407,8 @@ impl Engine for NativeAudioEngine {
 mod latency_tests {
     use std::time::Instant;
 
-    use crate::aec::{WebRtcProcessor, AEC_FRAME_SAMPLES};
-    use crate::codec::{VoiceDecoder, VoiceEncoder, MAX_OPUS_FRAME_BYTES};
+    use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
+    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
     use crate::denoise::{Denoiser, NoiseMode};
     use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
     use crate::error::AudioError;

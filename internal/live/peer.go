@@ -16,12 +16,11 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-const h264Format = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id="
-
 func videoCodec(codec string) webrtc.RTPCodecCapability {
 	c := webrtc.RTPCodecCapability{MimeType: "video/" + codec, ClockRate: 90000, RTCPFeedback: []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}}}
 	if codec == H264 {
-		c.SDPFmtpLine = h264Format + "42e01f"
+		// TS6's InternalDecoderFactory only accepts Constrained High (640c1f/640c29).
+		c.SDPFmtpLine = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f"
 	}
 	return c
 }
@@ -58,28 +57,19 @@ func (log DebugLog) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (log DebugLog) connection(codecs []string, direction webrtc.RTPTransceiverDirection) (*webrtc.PeerConnection, error) {
+func (log DebugLog) connection(codecs []string) (*webrtc.PeerConnection, error) {
 	var engine webrtc.MediaEngine
 	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opus, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
 	}
-	registerVideo := func(codec webrtc.RTPCodecCapability, pt webrtc.PayloadType) error {
-		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: codec, PayloadType: pt}, webrtc.RTPCodecTypeVideo); err != nil {
-			return err
-		}
-		rtx := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", pt)}
-		return engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: rtx, PayloadType: pt + 1}, webrtc.RTPCodecTypeVideo)
-	}
-	for i, c := range codecs {
-		if err := registerVideo(videoCodec(c), webrtc.PayloadType(96+2*i)); err != nil {
+	for i, codec := range codecs {
+		pt := webrtc.PayloadType(96 + i*2)
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: videoCodec(codec), PayloadType: pt}, webrtc.RTPCodecTypeVideo); err != nil {
 			return nil, err
 		}
-		if c == H264 && direction == webrtc.RTPTransceiverDirectionRecvonly {
-			high := videoCodec(H264)
-			high.SDPFmtpLine = h264Format + "640c1f"
-			if err := registerVideo(high, 102); err != nil {
-				return nil, err
-			}
+		rtx := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", pt)}
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: rtx, PayloadType: pt + 1}, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
 		}
 	}
 	var settings webrtc.SettingEngine
@@ -215,6 +205,7 @@ func (log DebugLog) closePeer(p *stream.Peer) {
 
 func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 	var lastReport time.Time
+	var lastFrames, lastH264 uint64
 	track := sender.Track()
 	video, _ := track.(*peerVideo)
 	for {
@@ -225,10 +216,29 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 		for _, packet := range packets {
 			switch feedback := packet.(type) {
 			case *rtcp.ReceiverReport:
-				if log != nil && len(feedback.Reports) != 0 && time.Since(lastReport) >= 5*time.Second {
-					log.printf("%s RTCP receiver report: %+v", track.Kind(), feedback.Reports)
-					lastReport = time.Now()
+				if log == nil || len(feedback.Reports) == 0 || time.Since(lastReport) < 5*time.Second {
+					continue
 				}
+				now := time.Now()
+				detail := ""
+				if video != nil {
+					frames, h264 := video.frames.Load(), video.h264Frames.Load()
+					if !lastReport.IsZero() {
+						seconds := now.Sub(lastReport).Seconds()
+						detail = fmt.Sprintf(" %s=%.1ffps", video.codecs[0], float64(frames-lastFrames)/seconds)
+						if video.viewers.Load() > 0 {
+							detail += fmt.Sprintf(" H264=%.1ffps", float64(h264-lastH264)/seconds)
+						}
+					}
+					lastFrames, lastH264 = frames, h264
+					ice := sender.Transport().ICETransport()
+					if stats, ok := ice.GetSelectedCandidatePairStats(); ok && stats.CurrentRoundTripTime > 0 {
+						detail += fmt.Sprintf(" iceRTT=%.2fms", stats.CurrentRoundTripTime*1000)
+					}
+					detail += fmt.Sprintf(" remoteJitter=%.2fms", float64(feedback.Reports[0].Jitter)/90)
+				}
+				log.printf("%s RTCP receiver report%s: %+v", track.Kind(), detail, feedback.Reports)
+				lastReport = now
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				if video != nil {
 					video.keyframe.Add(1)
@@ -252,7 +262,7 @@ func (log DebugLog) offer(pc *webrtc.PeerConnection, video *peerVideo, audio *we
 func (log DebugLog) serve(ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	pc, err := log.connection(video.codecs, webrtc.RTPTransceiverDirectionSendonly)
+	pc, err := log.connection(video.codecs)
 	if err != nil {
 		return err
 	}
@@ -300,7 +310,7 @@ func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	pc, err := log.connection(codecs, webrtc.RTPTransceiverDirectionRecvonly)
+	pc, err := log.connection(codecs)
 	if err != nil {
 		return err
 	}

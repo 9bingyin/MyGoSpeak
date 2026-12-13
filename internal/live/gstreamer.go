@@ -17,12 +17,20 @@ import (
 // Load the desktop runtime on first use. No video libraries or devices are
 // initialized by a voice-only session.
 var gst struct {
+	hasCaps      func(uintptr) int32
+	newEOS       func() uintptr
+	sendEvent    func(uintptr, uintptr) int32
 	forceKeyUnit func(uint64, int32, uint32) uintptr
 	pushEvent    func(uintptr, uintptr) int32
 	preroll      func(uintptr, uint64) uintptr
 	staticPad    func(uintptr, string) uintptr
 	addProbe     func(uintptr, uint32, uintptr, uintptr, uintptr) uintptr
 	probeEvent   func(uintptr) uintptr
+	probeQuery   func(uintptr) uintptr
+	queryStruct  func(uintptr) uintptr
+	hasName      func(uintptr, string) int32
+	parseLatency func(uintptr, *int32, *uint64, *uint64)
+	setLatency   func(uintptr, int32, uint64, uint64)
 	eventNamed   func(uintptr, string) int32
 	eventCaps    func(uintptr, *uintptr)
 	initCheck    func(uintptr, uintptr, **gError) int32
@@ -60,8 +68,12 @@ var load = sync.OnceValue(func() error {
 	}{
 		{"glib-2.0", map[string]any{"g_error_free": &gst.freeError, "g_free": &gst.free}},
 		{"gstreamer-1.0", map[string]any{
+			"gst_pad_has_current_caps": &gst.hasCaps,
+			"gst_event_new_eos":        &gst.newEOS, "gst_element_send_event": &gst.sendEvent,
 			"gst_pad_push_event":         &gst.pushEvent,
 			"gst_element_get_static_pad": &gst.staticPad, "gst_pad_add_probe": &gst.addProbe,
+			"gst_pad_probe_info_get_query": &gst.probeQuery, "gst_query_get_structure": &gst.queryStruct, "gst_structure_has_name": &gst.hasName,
+			"gst_query_parse_latency": &gst.parseLatency, "gst_query_set_latency": &gst.setLatency,
 			"gst_pad_probe_info_get_event": &gst.probeEvent, "gst_event_has_name": &gst.eventNamed, "gst_event_parse_caps": &gst.eventCaps,
 			"gst_init_check": &gst.initCheck, "gst_parse_launch": &gst.parse, "gst_element_factory_find": &gst.find,
 			"gst_bin_get_by_name": &gst.lookup, "gst_element_set_state": &gst.state, "gst_util_set_object_arg": &gst.set,
@@ -129,6 +141,22 @@ func available(name string) bool {
 
 type pipeline struct{ root, bus, frames, gate, packets, input, raw uintptr }
 
+// PipeWire publishes caps before it reports a live stream. VA encoders query
+// latency during caps negotiation and otherwise buffer four extra frames.
+var portalLatency = purego.NewCallback(func(_ uintptr, info uintptr, _ uintptr) uintptr {
+	const probeOK = 1
+	query := gst.probeQuery(info)
+	if st := gst.queryStruct(query); st != 0 && gst.hasName(st, "GstQueryLatency") != 0 {
+		var live int32
+		var minLatency, maxLatency uint64
+		gst.parseLatency(query, &live, &minLatency, &maxLatency)
+		if live == 0 {
+			gst.setLatency(query, 1, minLatency, maxLatency)
+		}
+	}
+	return probeOK
+})
+
 // The 4:2:0 encoder needs even dimensions. Adjust only the border on caps
 // changes, including when a shared window is resized during a broadcast.
 var padVideo = purego.NewCallback(func(_ uintptr, info uintptr, box uintptr) uintptr {
@@ -165,6 +193,13 @@ func startPipeline(spec string) (*pipeline, error) {
 		// Keep the pipeline clock running when the compositor stops sending frames.
 		// Older PipeWire plugins ignore this optional property.
 		gst.set(portal, "provide-clock", "false")
+		// Recycle PipeWire buffers on the capture thread. Returning them from
+		// downstream queues can deadlock keepalive in PipeWire 1.6 (issue #5507).
+		gst.set(portal, "use-bufferpool", "false")
+		const queryUpstream, pull = 1 << 10, 1 << 13
+		pad := gst.staticPad(portal, "src")
+		gst.addProbe(pad, queryUpstream|pull, portalLatency, 0, 0)
+		gst.unref(pad)
 		gst.unref(portal)
 	}
 	if box := gst.lookup(root, "alignment"); box != 0 {
@@ -186,6 +221,16 @@ func startPipeline(spec string) (*pipeline, error) {
 }
 
 func (p *pipeline) close() {
+	if svt := gst.lookup(p.root, "svt"); svt != 0 {
+		// SVT needs EOS to drain, but sending it after failed initialization can crash.
+		pad := gst.staticPad(svt, "src")
+		if gst.hasCaps(pad) != 0 {
+			gst.set(p.packets, "drop", "true")
+			gst.sendEvent(svt, gst.newEOS())
+		}
+		gst.unref(pad)
+		gst.unref(svt)
+	}
 	gst.state(p.root, 1)
 	for _, handle := range []uintptr{p.raw, p.input, p.packets, p.frames, p.gate, p.bus, p.root} {
 		if handle != 0 {

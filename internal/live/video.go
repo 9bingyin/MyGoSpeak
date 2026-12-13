@@ -171,7 +171,9 @@ func encoder(name string, s Settings) string {
 	case "av1enc":
 		return fmt.Sprintf("av1enc usage-profile=realtime cpu-used=8 lag-in-frames=0 target-bitrate=%d keyframe-max-dist=%d", s.Kbps, s.FPS)
 	case "svtav1enc":
-		return fmt.Sprintf("svtav1enc preset=12 target-bitrate=%d intra-period-length=%d", s.Kbps, s.FPS)
+		// Capped CRF keeps forced keyframes enabled. SVT's low-delay mode can
+		// block GStreamer's packet drain after the first frame.
+		return fmt.Sprintf("svtav1enc name=svt preset=9 crf=35 intra-period-length=%d parameters-string=hierarchical-levels=2:enable-tf=0:lookahead=0:mbr=%d", s.FPS-1, s.Kbps)
 	case "rav1enc":
 		return fmt.Sprintf("rav1enc speed-preset=10 low-latency=true rdo-lookahead-frames=1 bitrate=%d max-key-frame-interval=%d", s.Kbps*1000, s.FPS)
 	}
@@ -194,8 +196,14 @@ func (c Config) spec(name string) string {
 	if c.Height > 0 {
 		scale = fmt.Sprintf(",height=%d", c.Height)
 	}
-	input := fmt.Sprintf("%s ! videorate ! video/x-raw,framerate=%d/1 ! tee name=split", c.Source.input, c.FPS)
-	preview := fmt.Sprintf(" split. ! queue max-size-buffers=1 leaky=downstream ! valve name=preview ! videorate drop-only=true ! video/x-raw,framerate=%d/1 ! videoscale ! video/x-raw,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1", min(15, c.FPS))
+	rate := fmt.Sprintf("video/x-raw,framerate=%d/1", c.FPS)
+	dropOnly := strings.HasPrefix(c.Source.input, "pipewiresrc ")
+	if dropOnly {
+		// PipeWire repeats idle frames. Accept slower sources without waiting to duplicate frames.
+		rate += fmt.Sprintf(";video/x-raw,framerate=[1/1,%d/1]", c.FPS)
+	}
+	input := fmt.Sprintf("%s ! videorate drop-only=%t ! %s ! tee name=split", c.Source.input, dropOnly, rate)
+	preview := fmt.Sprintf(" split. ! queue max-size-buffers=1 leaky=downstream ! valve name=preview ! videorate drop-only=true ! video/x-raw,framerate=[1/1,%d/1] ! videoscale ! video/x-raw,width=[1,1280],height=[1,720],pixel-aspect-ratio=1/1", min(15, c.FPS))
 	output := " split. ! queue max-size-buffers=3 leaky=downstream ! videoconvertscale ! video/x-raw,format=I420" + scale + ",pixel-aspect-ratio=1/1" + alignVideo
 	if c.Codec != H264 {
 		// Keep at most one raw buffer available for peers negotiating H.264.

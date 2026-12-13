@@ -1,13 +1,13 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use capture_system_or_process_audio::{
-    discover_query, request, ByteOrder, Cancellation, CaptureManager, CaptureTarget, Channel,
-    DiscoveryQuery, DitherMode, Format, Layout, OutputConverterConfig, PartialReason, SampleType,
-    Stop,
+    ByteOrder, Cancellation, CaptureManager, CaptureTarget, Channel, DiscoveryQuery, DitherMode,
+    Format, Layout, OutputConverterConfig, PartialReason, SampleType, Stop, discover_query,
+    request,
 };
 use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
