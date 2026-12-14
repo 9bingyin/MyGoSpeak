@@ -3,6 +3,7 @@ package teamspeak
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -40,12 +41,67 @@ func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 	return cli, nil
 }
 
-func (s *Session) MemberConnection(ctx context.Context, target MemberTarget) (ts.ClientConnectionInfo, error) {
+type ConnectionInfo struct {
+	ts.ClientConnectionInfo
+	IncomingLoss, OutgoingLoss *float64
+}
+
+func (s *Session) MemberConnection(ctx context.Context, target MemberTarget) (ConnectionInfo, error) {
 	cli, err := s.memberClient(target)
 	if err != nil {
-		return ts.ClientConnectionInfo{}, err
+		return ConnectionInfo{}, err
 	}
-	return cli.GetClientConnectionInfo(ctx, target.ID)
+	return connectionInfo(ctx, cli, target.Session, target.ID)
+}
+
+func (s *Session) PacketLoss(ctx context.Context, gen, connection uint64) (incoming, outgoing *float64, err error) {
+	cli, err := s.activeConnectedClient(gen)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := connectionInfo(ctx, cli, connection, cli.ClientID())
+	return info.IncomingLoss, info.OutgoingLoss, err
+}
+
+func connectionInfo(ctx context.Context, cli *tsclient.Client, session uint64, id ts.ClientID) (ConnectionInfo, error) {
+	if cli.Session() != session {
+		return ConnectionInfo{}, ErrStaleSession
+	}
+	// Keep field presence from the same response: the SDK decodes absent loss as zero.
+	var row map[string]string
+	commands := ts.NewCommands(ts.ExecutorFunc(func(ctx context.Context, req ts.Request) ([]map[string]string, error) {
+		rows, err := cli.Send(ctx, req)
+		if len(rows) > 0 {
+			row = rows[0]
+		}
+		return rows, err
+	}))
+	info, err := commands.GetClientConnectionInfo(ctx, id)
+	if err != nil {
+		return ConnectionInfo{}, err
+	}
+	// The server omits our own ping. Use the samples we report to it.
+	if id == cli.ClientID() {
+		if rtt, ok := cli.RoundTrip(); ok {
+			info.Ping, info.PingDeviation = rtt.Mean, rtt.Deviation
+		}
+	}
+	if cli.Session() != session {
+		return ConnectionInfo{}, ErrStaleSession
+	}
+	return ConnectionInfo{
+		ClientConnectionInfo: info,
+		IncomingLoss:         lossRatio(row["connection_server2client_packetloss_total"]),
+		OutgoingLoss:         lossRatio(row["connection_client2server_packetloss_total"]),
+	}, nil
+}
+
+func lossRatio(value string) *float64 {
+	ratio, err := strconv.ParseFloat(value, 64)
+	if err == nil && ratio >= 0 && ratio <= 1 {
+		return &ratio
+	}
+	return nil
 }
 
 func (s *Session) ActOnMember(ctx context.Context, target MemberTarget, action MemberAction, message string, duration time.Duration) error {

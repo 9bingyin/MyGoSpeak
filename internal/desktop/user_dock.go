@@ -9,6 +9,8 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 )
 
+const dockIconSize = 18
+
 func (w *Window) renderUserDock() {
 	ui.Column().Style(
 		s.Width(s.Fill),
@@ -52,7 +54,6 @@ func (w *Window) renderVoiceControls() {
 			ui.Text("正在重连…").Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Warning))
 		}, w.renderVoiceConnection)
 
-		shareActive := func() bool { return w.appAudio.activeID.Get() != "" }
 		shareTip := func() string {
 			id := w.appAudio.activeID.Get()
 			if id == "" {
@@ -67,7 +68,7 @@ func (w *Window) renderVoiceControls() {
 			}
 			return "正在共享：" + name
 		}
-		shareBtn := ui.ButtonBase().
+		shareBtn := ui.ButtonBase().Group().
 			Label("共享应用音频").
 			Tooltip(shareTip).
 			OnClick(w.toggleAppAudioPopover).
@@ -78,38 +79,26 @@ func (w *Window) renderVoiceControls() {
 				s.Align(s.Center),
 				s.Justify(s.Center),
 				s.NoShrink(true),
-				s.Hover(s.Background(colorRowSelectFill)),
 				s.Dynamic(func() s.Attr {
-					if !shareActive() {
-						return s.Attr{}
+					if w.appAudio.activeID.Get() == "" {
+						return s.Of(s.TextColor(s.Palette.TextMuted), s.Hover(s.TextColor(s.Palette.Text), s.Background(colorRowSelectFill)))
 					}
 					if w.outgoingMuted() {
-						return s.Background(colorWarningSurface)
+						return s.Of(s.TextColor(s.Palette.Warning), s.Background(colorWarningSurface))
 					}
-					return s.Background(colorActiveChannelFill)
+					return s.Of(s.TextColor(s.Palette.Accent), s.Background(colorActiveChannelFill))
 				}),
-			).
-			Children(func() {
-				ui.Icon(iconMusic).Style(
-					s.FontSize(14),
-					s.TextColor(func() s.Color {
-						if !shareActive() {
-							return s.Palette.TextMuted
-						}
-						if w.outgoingMuted() {
-							return s.Palette.Warning
-						}
-						return s.Palette.Accent
-					}),
-				)
-			})
+			)
+		shareBtn.Children(func() {
+			ui.Icon(iconMusic).Style(dockIconMotion(shareBtn, 1.5, -7))
+		})
 
 		ui.Popover(shareBtn, w.appAudio.open, func(panel ui.Element) {
 			panel.Style(panelMotion)
 			w.renderAppAudioPopover()
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 
-		ui.ButtonBase().
+		hangup := ui.ButtonBase().
 			Group().Label("断开连接").
 			Tooltip("断开连接").
 			OnClick(w.disconnect).
@@ -121,22 +110,47 @@ func (w *Window) renderVoiceControls() {
 				s.Justify(s.Center),
 				s.NoShrink(true),
 				s.Hover(s.Background(colorMutedPillBg)),
-			).
-			Children(func() {
-				ui.Icon(iconPhoneOff).Style(
-					s.FontSize(16), s.TextColor(s.Palette.TextMuted), controlMotion,
-					s.GroupHover(s.TextColor(colorMutedIcon), s.Rotate(-12)), s.GroupPressed(s.Scale(0.9)),
-				)
-			})
+			)
+		hangup.Children(func() {
+			ui.Icon(iconPhoneOff).Style(
+				s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(colorMutedIcon)),
+				dockIconMotion(hangup, 3, -8),
+			)
+		})
 	})
 	w.renderStreamButtons()
+}
+
+func dockIconMotion(button ui.Element, rise, tilt float32) s.Attr {
+	y, turn := ui.NewAnimated(0, quickMotion), ui.NewAnimated(0, quickMotion)
+	button.OnHover(func(in bool) {
+		if !in {
+			y.Set(0)
+			turn.Set(0)
+			return
+		}
+		y.Play([]ui.Keyframe{
+			{},
+			{At: 160 * time.Millisecond, Value: -rise, Ease: ui.EaseOut},
+			{At: 350 * time.Millisecond, Value: rise * 0.25, Ease: ui.EaseInOut},
+			{At: 470 * time.Millisecond, Ease: ui.EaseOut},
+		})
+		turn.Play([]ui.Keyframe{
+			{},
+			{At: 100 * time.Millisecond, Value: tilt, Ease: ui.EaseOut},
+			{At: 230 * time.Millisecond, Value: -tilt * 0.65, Ease: ui.EaseInOut},
+			{At: 340 * time.Millisecond, Value: tilt * 0.25, Ease: ui.EaseInOut},
+			{At: 450 * time.Millisecond, Ease: ui.EaseOut},
+		})
+	})
+	return s.Of(s.FontSize(dockIconSize), controlMotion, s.GroupPressed(s.Scale(0.9)), ui.LivePose(ui.AnimatedPose{Y: y, Rotate: turn}))
 }
 
 var (
 	dockStatusMotion = dockTextMotion(-12)
 	dockNameMotion   = dockTextMotion(12)
 	settingsGear     = s.Of(
-		s.FontSize(16), s.NoShrink(true),
+		s.FontSize(dockIconSize), s.NoShrink(true),
 		ui.Animate(&ui.Transition{
 			Animation: ui.Animation{Duration: 360 * time.Millisecond, Ease: ui.CubicBezier(0.22, 0.7, 0.25, 1)},
 			Pose:      true, Colors: true,
@@ -339,7 +353,7 @@ func (w *Window) renderDockAFKControl() {
 			).
 			Children(func() {
 				ui.Icon(iconAFK).Style(
-					s.FontSize(16), controlMotion, s.TextColor(s.Palette.TextMuted),
+					s.FontSize(dockIconSize), controlMotion, s.TextColor(s.Palette.TextMuted),
 					s.GroupHover(s.TextColor(s.Palette.Text), s.Y(-1.5), s.Rotate(-10)),
 					s.GroupPressed(s.Y(0), s.Rotate(0), s.Scale(0.9)),
 					s.When(w.away, s.TextColor(s.Palette.Warning), s.GroupHover(s.TextColor(s.Palette.Warning))),
@@ -644,7 +658,7 @@ func renderVoiceIcon(muted *ui.Signal[bool], normal, off *ui.SVG) {
 	})
 
 	ui.Box().Style(
-		s.Width(16), s.Height(16), s.FontSize(16),
+		s.Width(dockIconSize), s.Height(dockIconSize), s.FontSize(dockIconSize),
 		s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(s.Palette.Text)),
 		s.When(muted, s.TextColor(colorMutedIcon), s.GroupHover(s.TextColor(colorMutedIcon))),
 		controlMotion, s.GroupPressed(s.Scale(0.9)),

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -16,15 +17,15 @@ type voiceQuality struct {
 	color s.Color
 }
 
-func latencyQuality(oneWay time.Duration) voiceQuality {
+func latencyQuality(ping time.Duration) voiceQuality {
 	switch {
-	case oneWay < 100*time.Millisecond:
+	case ping < 100*time.Millisecond:
 		return voiceQuality{"极佳", 5, s.LightDark(s.Hex("#15803d"), s.Hex("#43c980"))}
-	case oneWay < 150*time.Millisecond:
+	case ping < 150*time.Millisecond:
 		return voiceQuality{"良好", 4, s.LightDark(s.Hex("#0f766e"), s.Hex("#2dd4bf"))}
-	case oneWay < 300*time.Millisecond:
+	case ping < 300*time.Millisecond:
 		return voiceQuality{"一般", 3, s.LightDark(s.Hex("#936100"), s.Hex("#facc15"))}
-	case oneWay <= 400*time.Millisecond:
+	case ping <= 400*time.Millisecond:
 		return voiceQuality{"较差", 2, s.LightDark(s.Hex("#c2410c"), s.Hex("#fb923c"))}
 	default:
 		return voiceQuality{"极差", 1, colorMutedIcon}
@@ -37,21 +38,24 @@ type voiceEncryption struct {
 }
 
 func voiceEncryptionPolicy(mode *ts.CodecEncryptionMode, unencrypted *bool) voiceEncryption {
-	unknown := voiceEncryption{label: "未知"}
 	if mode == nil {
-		return unknown
+		return voiceEncryption{}
 	}
+	var enabled bool
 	switch *mode {
 	case ts.CodecEncryptionModeForcedOn:
-		return voiceEncryption{"服务器强制开启", true}
+		enabled = true
 	case ts.CodecEncryptionModeForcedOff:
-		return voiceEncryption{"服务器强制关闭", false}
+		enabled = false
 	case ts.CodecEncryptionModePerChannel:
-		if unencrypted != nil {
-			return voiceEncryption{ternaryString(*unencrypted, "关闭", "开启"), !*unencrypted}
+		if unencrypted == nil {
+			return voiceEncryption{}
 		}
+		enabled = !*unencrypted
+	default:
+		return voiceEncryption{}
 	}
-	return unknown
+	return voiceEncryption{ternaryString(enabled, "安全连接", "非安全连接"), enabled}
 }
 
 func (w *Window) renderVoiceConnection() {
@@ -64,7 +68,10 @@ func (w *Window) renderVoiceConnection() {
 			rtt.Set(nil)
 		}
 	}
-	ui.Watch(func() uint64 { return w.snapshot.Get().ConnectionID }, func(_, _ uint64) {
+	ui.Watch(func() [2]uint64 {
+		snap := w.snapshot.Get()
+		return [2]uint64{snap.SessionGen, snap.ConnectionID}
+	}, func(_, _ [2]uint64) {
 		open.Set(false)
 		var cancel, tick func()
 		tick = func() {
@@ -76,14 +83,14 @@ func (w *Window) renderVoiceConnection() {
 	})
 	quality := ui.NewMemo(func() voiceQuality {
 		if sample := rtt.Get(); sample != nil {
-			return latencyQuality(sample.Mean / 2)
+			return latencyQuality(sample.Mean)
 		}
 		return voiceQuality{"等待采样", 0, s.Palette.TextMuted}
 	})
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f ms", float64(d)/float64(time.Millisecond)) }
 	tip := func() string {
 		if sample := rtt.Get(); sample != nil {
-			return "单向估算 " + ms(sample.Mean/2) + " · " + quality.Get().label
+			return "Ping " + ms(sample.Mean) + " · " + quality.Get().label
 		}
 		return "等待延迟采样"
 	}
@@ -128,28 +135,76 @@ func (w *Window) renderVoiceConnection() {
 			ui.Text(func() string { return quality.Get().label }).Style(s.FontSize(12), s.TextColor(func() s.Color { return quality.Get().color }))
 		})
 		ui.Show(func() bool { return rtt.Get() != nil }, func() {
-			metricRow("单向网络延迟（估算）", func() string { return ms(rtt.Get().Mean / 2) })
-			metricRow("平均往返延迟", func() string { return ms(rtt.Get().Mean) })
+			metricRow("Ping", func() string { return ms(rtt.Get().Mean) })
 			metricRow("延迟标准差", func() string { return ms(rtt.Get().Deviation) })
 		})
+		w.renderVoicePacketLoss()
 		w.renderVoiceEncryption()
 	}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 12})
 }
 
+func formatPacketLoss(ratio *float64) string {
+	if ratio == nil {
+		return "—"
+	}
+	return fmt.Sprintf("%.1f%%", *ratio*100)
+}
+
+func (w *Window) renderVoicePacketLoss() {
+	snap := w.snapshot.Peek()
+	gen, connection := snap.SessionGen, snap.ConnectionID
+	ctx, cancel := context.WithCancel(w.mediaCtx)
+	ui.OnCleanup(cancel)
+	in, out := ui.NewSignal("—"), ui.NewSignal("—")
+	status := ui.NewSignal("")
+	go func() {
+		for ctx.Err() == nil {
+			incoming, outgoing, err := w.service.PacketLoss(ctx, gen, connection)
+			w.dispatch(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				in.Set(formatPacketLoss(incoming))
+				out.Set(formatPacketLoss(outgoing))
+				if err != nil {
+					status.Set(err.Error())
+				}
+			})
+			if err != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
+		}
+	}()
+	ui.Column().Tooltip(status.Get).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		metricRow("丢包率（输入）", in.Get)
+		metricRow("丢包率（输出）", out.Get)
+	})
+}
+
 func (w *Window) renderVoiceEncryption() {
-	policy := ui.NewMemo(func() voiceEncryption {
+	ui.DynamicOn(func() voiceEncryption {
 		snap := w.snapshot.Get()
 		ch, _ := snap.View.Channel(snap.SelfChannelID)
 		return voiceEncryptionPolicy(snap.View.Server.CodecEncryptionMode, ch.IsUnencrypted)
+	}, func(status voiceEncryption) {
+		if status.label == "" {
+			return
+		}
+		icon, bg, fg := iconInfo, colorRowSelectFill, s.Palette.TextMuted
+		if status.enabled {
+			icon, bg, fg = iconLock, colorOnlineGreen.Alpha(0.1), s.LightDark(s.Hex("#15803d"), s.Hex("#43c980"))
+		}
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(6, 8), s.Gap(6), s.Radius(6), s.Align(s.Center),
+			s.FontSize(12), s.Background(bg), s.TextColor(fg),
+		).Children(func() {
+			ui.Icon(icon)
+			ui.Text(status.label)
+		})
 	})
-	enabled := func() bool { return policy.Get().enabled }
-	ui.Row().Style(
-		s.Width(s.Fill), s.Padding(6, 8), s.Gap(6), s.Radius(6), s.Align(s.Center),
-		s.FontSize(12), s.Background(colorRowSelectFill), s.TextColor(s.Palette.TextMuted),
-		s.When(enabled, s.Background(colorOnlineGreen.Alpha(0.1)), s.TextColor(s.LightDark(s.Hex("#15803d"), s.Hex("#43c980")))),
-	).Children(func() {
-		ui.Show(enabled, func() { ui.Icon(iconLock) }, func() { ui.Icon(iconInfo) })
-		ui.Text(func() string { return "频道加密策略：" + policy.Get().label })
-	})
-	ui.Text(ternaryString(w.audioService != nil, "语音上行已加密（客户端至服务器）", "语音引擎不可用")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 }

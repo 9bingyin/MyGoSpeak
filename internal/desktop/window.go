@@ -68,12 +68,13 @@ type Service interface {
 	DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error)
 	PublishProfile(context.Context, teamspeak.MemberTarget, myteamspeak.VoiceProfile) error
 	UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error
-	MemberConnection(context.Context, teamspeak.MemberTarget) (ts.ClientConnectionInfo, error)
+	MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error)
 	ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error
 	Snapshot() teamspeak.ServerSnapshot
 	ConnectionLogs() []teamspeak.LogEntry
 	SetStreamLogCallback(func())
 	RoundTrip() (tsclient.RoundTripEstimate, bool)
+	PacketLoss(ctx context.Context, gen, connection uint64) (incoming, outgoing *float64, err error)
 	Connect(ctx context.Context, params teamspeak.ConnectParams) error
 	Reconnect(ctx context.Context) error
 	SetClientInfo(info string)

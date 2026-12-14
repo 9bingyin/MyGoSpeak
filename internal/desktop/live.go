@@ -16,11 +16,6 @@ import (
 	"teamspeak-client/internal/live"
 )
 
-var (
-	iconCamera      = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>`))
-	iconShareScreen = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-4 0h8M8 13c0-3 2-4.5 6-4.5h2m-3-3 3 3-3 3"/></svg>`))
-)
-
 type videoState struct {
 	settings   *ui.Signal[live.Settings]
 	picker     *ui.Signal[*sourcePicker]
@@ -192,7 +187,7 @@ func (w *Window) renderLiveDialogs() {
 
 func (w *Window) renderStreamButtons() {
 	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 10, 10, 10), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colorHairline)).Children(func() {
-		button := func(camera bool, label string, icon *ui.SVG) {
+		button := func(camera bool, label string, idle, sharing *ui.SVG, rise, tilt float32) {
 			active := func() bool {
 				session := w.video.current.Get()
 				return session != nil && session.publishing && session.camera == camera
@@ -214,18 +209,32 @@ func (w *Window) renderStreamButtons() {
 				}
 				return label
 			}
-			ui.ButtonBase().Label(label).Tooltip(tip).Disabled(disabled).OnClick(func() {
+			btn := ui.ButtonBase().Group().Label(label).Tooltip(tip).Disabled(disabled).OnClick(func() {
 				if active() {
 					w.stopLive()
 					return
 				}
 				w.video.picker.Set(newSourcePicker(camera, w.video.settings.Peek()))
-			}).Style(controlMotion, s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center), s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)), s.When(disabled, s.Opacity(0.45)), s.When(active, s.Background(colorOnlineGreen.Alpha(0.16)))).Children(func() {
-				ui.Icon(icon).Style(s.FontSize(18), s.TextColor(s.Palette.Text), s.When(active, s.TextColor(colorOnlineGreen)))
+			}).Style(
+				controlMotion, s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
+				s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)),
+				s.When(disabled, s.Opacity(0.45)), s.When(active, s.Background(colorOnlineGreen.Alpha(0.16))),
+			)
+			btn.Children(func() {
+				ui.Icon(func() *ui.SVG {
+					if active() {
+						return sharing
+					}
+					return idle
+				}).ContentTransition(ui.ContentTransition{Animation: quickMotion}).Style(
+					s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(s.Palette.Text)),
+					s.When(active, s.TextColor(colorOnlineGreen), s.GroupHover(s.TextColor(colorOnlineGreen))),
+					dockIconMotion(btn, rise, tilt),
+				)
 			})
 		}
-		button(true, "开启摄像头", iconCamera)
-		button(false, "共享屏幕", iconShareScreen)
+		button(true, "开启摄像头", iconCameraOff, iconCamera, 1, 12)
+		button(false, "共享屏幕", iconShareScreen, iconScreenStop, 2, -3)
 	})
 }
 

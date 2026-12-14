@@ -249,7 +249,7 @@ func (w *Window) renderMemberPrompt() {
 func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
-	sample := ui.NewSignal[*ts.ClientConnectionInfo](nil)
+	sample := ui.NewSignal[*teamspeak.ConnectionInfo](nil)
 	type history struct {
 		bars  [30]float32
 		count int
@@ -269,11 +269,20 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					return
 				}
 
-				for i, value := range []float32{info.ServerToClientLoss.Total, info.ClientToServerLoss.Total, float32(info.Ping.Seconds())} {
-					h := &series[i]
+				add := func(index int, value float64) {
+					h := &series[index]
 					copy(h.bars[:], h.bars[1:])
-					h.bars[len(h.bars)-1] = value
+					h.bars[len(h.bars)-1] = float32(value)
 					h.count = min(h.count+1, len(h.bars))
+				}
+				if info.IncomingLoss != nil {
+					add(0, *info.IncomingLoss)
+				}
+				if info.OutgoingLoss != nil {
+					add(1, *info.OutgoingLoss)
+				}
+				if info.Ping > 0 {
+					add(2, info.Ping.Seconds())
 				}
 
 				sample.Set(&info)
@@ -310,10 +319,13 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					ui.Effect(func() { sample.Get(); graph.Repaint() })
 				})
 			}
-			metric(0, "数据包丢失（输入）", func() string { return fmt.Sprintf("%.1f%%", sample.Get().ServerToClientLoss.Total*100) })
-			metric(1, "数据包丢失（输出）", func() string { return fmt.Sprintf("%.1f%%", sample.Get().ClientToServerLoss.Total*100) })
+			metric(0, "数据包丢失（输入）", func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
+			metric(1, "数据包丢失（输出）", func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
 			metric(2, "Ping", func() string {
 				v := sample.Get()
+				if v.Ping == 0 {
+					return "—"
+				}
 				return fmt.Sprintf("%.1f ± %.1f ms", v.Ping.Seconds()*1000, v.PingDeviation.Seconds()*1000)
 			})
 			ui.Divider()
@@ -342,7 +354,10 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 
 func memberBytes(traffic ts.ConnectionTrafficByClass) string {
 	bytes := traffic.Control.Bytes + traffic.Speech.Bytes + traffic.Keepalive.Bytes
-	return fmt.Sprintf("%.2f MiB", float64(bytes)/(1<<20))
+	if bytes == 0 {
+		return "—"
+	}
+	return bufferSize(bytes)
 }
 
 func memberTime(d time.Duration) string {

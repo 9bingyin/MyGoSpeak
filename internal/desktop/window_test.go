@@ -56,8 +56,8 @@ func (f *fakeService) PublishProfile(context.Context, teamspeak.MemberTarget, my
 	return nil
 }
 func (f *fakeService) UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error { return nil }
-func (f *fakeService) MemberConnection(context.Context, teamspeak.MemberTarget) (ts.ClientConnectionInfo, error) {
-	return ts.ClientConnectionInfo{}, nil
+func (f *fakeService) MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
+	return teamspeak.ConnectionInfo{}, nil
 }
 func (f *fakeService) ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error {
 	return nil
@@ -97,6 +97,10 @@ func newFakeService(initial teamspeak.ServerSnapshot) *fakeService {
 		muteCh:       make(chan struct{}, 4),
 		awayCh:       make(chan awayRecord, 8),
 	}
+}
+
+func (f *fakeService) PacketLoss(context.Context, uint64, uint64) (*float64, *float64, error) {
+	return new(0.012), new(0.0), nil
 }
 
 func (f *fakeService) RoundTrip() (tsclient.RoundTripEstimate, bool) {
@@ -1525,12 +1529,12 @@ func TestVoiceEncryptionPolicy(t *testing.T) {
 		plain *bool
 		want  voiceEncryption
 	}{
-		{nil, new(false), voiceEncryption{"未知", false}},
-		{&perChannel, nil, voiceEncryption{"未知", false}},
-		{&perChannel, new(true), voiceEncryption{"关闭", false}},
-		{&perChannel, new(false), voiceEncryption{"开启", true}},
-		{new(ts.CodecEncryptionModeForcedOn), new(true), voiceEncryption{"服务器强制开启", true}},
-		{new(ts.CodecEncryptionModeForcedOff), new(false), voiceEncryption{"服务器强制关闭", false}},
+		{nil, new(false), voiceEncryption{}},
+		{&perChannel, nil, voiceEncryption{}},
+		{&perChannel, new(true), voiceEncryption{"非安全连接", false}},
+		{&perChannel, new(false), voiceEncryption{"安全连接", true}},
+		{new(ts.CodecEncryptionModeForcedOn), new(true), voiceEncryption{"安全连接", true}},
+		{new(ts.CodecEncryptionModeForcedOff), new(false), voiceEncryption{"非安全连接", false}},
 	} {
 		if got := voiceEncryptionPolicy(tc.mode, tc.plain); got != tc.want {
 			t.Errorf("policy: got %+v, want %+v", got, tc.want)
@@ -1543,17 +1547,7 @@ func TestWindowVoiceDetails(t *testing.T) {
 	snap.View.Server.CodecEncryptionMode = new(ts.CodecEncryptionModeForcedOn)
 	svc := newFakeService(snap)
 	svc.rtt = 320 * time.Millisecond
-	w, tt, flush := newTestHarness(t, svc, nil)
-	if err := tt.Click("语音详情"); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := tt.Find("语音上行已加密（客户端至服务器）"); ok {
-		t.Error("claimed encrypted transmission without an audio engine")
-	}
-	if err := tt.Click("语音详情"); err != nil {
-		t.Fatal(err)
-	}
-	w.SetAudioControls(&fakeAudioSettingsService{settings: storage.DefaultAudioSettings()}, nil)
+	_, tt, flush := newTestHarness(t, svc, nil)
 	if err := tt.Hover("语音已连接"); err != nil {
 		t.Fatal(err)
 	}
@@ -1564,10 +1558,20 @@ func TestWindowVoiceDetails(t *testing.T) {
 	if err := tt.Click("语音详情"); err != nil {
 		t.Fatal(err)
 	}
-	for _, label := range []string{"一般", "160.0 ms", "320.0 ms", "频道加密策略：服务器强制开启", "语音上行已加密（客户端至服务器）"} {
-		if _, ok := tt.Find(label); !ok {
+	waitForUI(t, flush, "packet loss", func() bool { return tt.HasExactText("1.2%") })
+	for _, label := range []string{"较差", "320.0 ms", "丢包率（输入）", "丢包率（输出）", "0.0%", "安全连接"} {
+		if !tt.HasExactText(label) {
 			t.Errorf("missing %q in voice details", label)
 		}
+	}
+	if tt.HasText("160.0 ms") || tt.HasText("估算") || tt.HasText("频道加密策略") || tt.HasText("语音上行") || tt.HasText("语音引擎") {
+		t.Errorf("unexpected details: %v", tt.Texts())
+	}
+	snap.View.Server.CodecEncryptionMode = new(ts.CodecEncryptionModeForcedOff)
+	svc.publish(snap)
+	flush()
+	if !tt.HasExactText("非安全连接") || tt.HasExactText("安全连接") {
+		t.Error("voice security did not update")
 	}
 	svc.mu.Lock()
 	svc.rtt = 0
