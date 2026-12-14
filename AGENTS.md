@@ -16,6 +16,12 @@
 - 只持久化手动闭麦和扬声器静音，不把自动闭麦当成用户偏好。语音上行使用会话加密，不自动降级成明文。
 - 持久化数据读取失败时，不用默认值覆盖原文件。不要手改 MyGo 生成的 `*_native.go` 或 `mygo.rs`。
 
+## 构建
+
+- 在 `nix develop`（或 `direnv`）环境内执行构建；未全局安装 `mygo` 时，用 `go run "github.com/egoist/mygo/cmd/mygo@$(go list -m -f '{{.Version}}' github.com/egoist/mygo)"` 调用与 `go.mod` 一致的版本。
+- 当前平台开发运行用 `mygo dev`，构建发布包用 `mygo build`（产物输出到 `build/`）；Linux 上交叉构建 Windows x64 安装包与便携 ZIP 用 `nix run .#windows`。
+- 修改原生 Go 接口后先运行 `mygo native check` 重新生成 FFI 文件，单独构建宿主原生库用 `mygo native build -target host ./internal/audioengine` 或 `./internal/liveengine`。
+
 ## 验证
 
 - 优先加强现有测试，只为实际回归风险增加用例。临时故障注入用仓库外的 `go test -overlay`。
