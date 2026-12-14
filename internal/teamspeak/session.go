@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/stream"
+	"github.com/honeybbq/teamspeak-go/versions"
 )
 
 var (
@@ -49,6 +51,7 @@ type Session struct {
 	syncedSession        uint64
 	hasLastParams        bool
 	lastParams           ConnectParams
+	clientInfo           string
 	bookmarkID           string
 	serverUID            string
 	address              string
@@ -191,6 +194,14 @@ func (s *Session) notify() {
 	}
 }
 
+// SetClientInfo sets the application metadata for future connections.
+// An empty value also hides the platform.
+func (s *Session) SetClientInfo(info string) {
+	s.mu.Lock()
+	s.clientInfo = info
+	s.mu.Unlock()
+}
+
 func (s *Session) cancelInFlightConnect() {
 	s.mu.Lock()
 	cancel := s.connectCancel
@@ -233,6 +244,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.syncedSession = 0
 	s.hasLastParams = true
 	s.lastParams = params
+	info := s.clientInfo
 	s.bookmarkID = params.BookmarkID
 	s.address = address
 	s.nickname = nickname
@@ -260,11 +272,31 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		return err
 	}
 
+	// TeamSpeak signs platform and version together. Only metadata can carry our own version.
+	version := versions.Windows_3_X_X_5680278000
+	var reconnect tsclient.ReconnectOptions
+	if info != "" {
+		switch runtime.GOOS {
+		case "linux":
+			version = versions.Linux_3_X_X_5680278000
+		case "darwin":
+			version = versions.OSX_3_X_X_5680278000
+		}
+		// The SDK reuses clientinit on retries, so decline new retries after opt-out.
+		reconnect.ShouldRetry = func(err error, attempt int) bool {
+			s.mu.RLock()
+			shared := s.clientInfo == info
+			s.mu.RUnlock()
+			return shared && tsclient.DefaultShouldRetry(err, attempt)
+		}
+	}
 	logger := s.newConnectLogger(gen)
 	opts := []tsclient.Option{
 		tsclient.WithLogger(logger),
 		tsclient.WithTrace(s.serverTrace(gen)),
-		tsclient.WithReconnect(tsclient.ReconnectOptions{}),
+		tsclient.WithVersion(version),
+		tsclient.WithMetaData(info),
+		tsclient.WithReconnect(reconnect),
 	}
 	if params.ServerPassword != "" {
 		opts = append(opts, tsclient.WithServerPassword(params.ServerPassword))

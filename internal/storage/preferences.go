@@ -23,6 +23,7 @@ type Preferences struct {
 	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
 	MicrophoneMuted    bool                    `json:"microphone_muted"`
 	SpeakerMuted       bool                    `json:"speaker_muted"`
+	ShareClientInfo    bool                    `json:"share_client_info,omitempty"`
 	DisabledSounds     []string                `json:"disabled_sounds,omitempty"`
 }
 

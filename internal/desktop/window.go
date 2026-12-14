@@ -76,6 +76,7 @@ type Service interface {
 	RoundTrip() (tsclient.RoundTripEstimate, bool)
 	Connect(ctx context.Context, params teamspeak.ConnectParams) error
 	Reconnect(ctx context.Context) error
+	SetClientInfo(info string)
 	Disconnect(ctx context.Context) error
 	MoveToChannel(ctx context.Context, sessionGen uint64, channelID ts.ChannelID, password string) error
 	SendMessage(ctx context.Context, sessionGen uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error
@@ -303,6 +304,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		settings: settingsState{
 			open:             ui.NewSignal(false),
 			activeTab:        ui.NewSignal(settingsTabVoice),
+			shareClientInfo:  ui.NewSignal(false),
 			debugSection:     ui.NewSignal(debugMetrics),
 			searchQuery:      ui.NewSignal(""),
 			inputDB:          ui.NewSignal(gainDB(defaults.InputVolume)),
@@ -337,6 +339,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			w.showProfile(local, true)
 		}
 	}
+	w.applyClientInfo()
 	w.applySnapshot(service.Snapshot())
 	w.unsubscribe = service.OnChange(func(snap teamspeak.ServerSnapshot) {
 		w.dispatch(func() {
@@ -843,6 +846,7 @@ func (w *Window) loadPreferences() {
 		return
 	}
 	w.preferencesLoaded = true
+	w.settings.shareClientInfo.Set(prefs.ShareClientInfo)
 	w.video.settings.Set(prefs.Video.Normalize())
 	if prefs.Theme == 1 || prefs.Theme == 2 {
 		w.themeMode.Set(prefs.Theme)
@@ -873,6 +877,7 @@ func (w *Window) watchPreferences() {
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
 			MicrophoneMuted:    w.manualMicMuted.Get(),
 			SpeakerMuted:       w.speakerMuted.Get(),
+			ShareClientInfo:    w.settings.shareClientInfo.Get(),
 			DisabledSounds:     w.sounds.disabled.Keys(),
 		}
 	}, func(next, prev storage.Preferences) {

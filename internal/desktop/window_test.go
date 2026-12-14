@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
@@ -70,6 +71,7 @@ type fakeService struct {
 	onStreamLog  func()
 	nextListener uint64
 
+	clientInfo   string
 	channelImage []byte
 	connectCalls []teamspeak.ConnectParams
 	sentMessages []sentRecord
@@ -144,6 +146,8 @@ func (f *fakeService) publish(snap teamspeak.ServerSnapshot) {
 		fn(snap)
 	}
 }
+
+func (f *fakeService) SetClientInfo(info string) { f.clientInfo = info }
 
 func (f *fakeService) Connect(_ context.Context, params teamspeak.ConnectParams) error {
 	f.mu.Lock()
@@ -299,6 +303,49 @@ func TestWindowPreservesUnreadablePreferences(t *testing.T) {
 	flush()
 	if data, err := os.ReadFile(path); err != nil || string(data) != "{broken" {
 		t.Fatalf("preferences after theme change: %q, %v", data, err)
+	}
+}
+
+func TestWindowClientInfoPrivacy(t *testing.T) {
+	const toggle = "共享真实系统和客户端版本"
+	store := storage.NewProfileStore(t.TempDir(), nil)
+	version := mygo.App.Version()
+	mygo.App.SetVersion("1.2.3")
+	defer mygo.App.SetVersion(version)
+
+	t.Run("enable", func(t *testing.T) {
+		svc := newFakeService(teamspeak.ServerSnapshot{})
+		w, tester, flush := newTestHarness(t, svc, store)
+		w.showSettings(settingsTabAccount)
+		flush()
+		if err := tester.Click("隐私"); err != nil {
+			t.Fatal(err)
+		}
+		if tester.Checked(toggle) || svc.clientInfo != "" {
+			t.Fatal("client info sharing must be off by default")
+		}
+		if err := tester.Click(toggle); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+		if !tester.Checked(toggle) || svc.clientInfo != "MyGoSpeak 1.2.3" {
+			t.Fatalf("shared client info = %q", svc.clientInfo)
+		}
+	})
+
+	svc := newFakeService(teamspeak.ServerSnapshot{})
+	w, tester, flush := newTestHarness(t, svc, store)
+	w.showSettings(settingsTabPrivacy)
+	flush()
+	if !tester.Checked(toggle) || svc.clientInfo != "MyGoSpeak 1.2.3" {
+		t.Fatal("client info sharing did not survive restart")
+	}
+	if err := tester.Click(toggle); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if prefs, err := store.LoadPreferences(); err != nil || prefs.ShareClientInfo || svc.clientInfo != "" {
+		t.Fatalf("opt-out: saved=%t, info=%q, err=%v", prefs.ShareClientInfo, svc.clientInfo, err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -17,6 +18,7 @@ import (
 const (
 	settingsTabAccount    = "account"
 	settingsTabIdentity   = "identity"
+	settingsTabPrivacy    = "privacy"
 	settingsTabVoice      = "voice"
 	settingsTabVideo      = "video"
 	settingsTabSounds     = "sounds"
@@ -30,6 +32,7 @@ type settingsState struct {
 	debugSection     *ui.Signal[int]
 	activeTab        *ui.Signal[string]
 	searchQuery      *ui.Signal[string]
+	shareClientInfo  *ui.Signal[bool]
 	inputDB          *ui.Signal[float64]
 	outputDB         *ui.Signal[float64]
 	noiseSuppression *ui.Signal[string]
@@ -57,6 +60,7 @@ type settingsNavItem struct {
 var settingsNavItems = []settingsNavItem{
 	{id: settingsTabAccount, group: "用户", label: "账户", icon: iconAccount, keywords: "myteamspeak 账号 登录 同步 书签"},
 	{id: settingsTabIdentity, group: "用户", label: "身份", icon: iconIdentity, keywords: "安全级别 默认 昵称 唯一标识符 导入 identity"},
+	{id: settingsTabPrivacy, group: "用户", label: "隐私", icon: iconLock, keywords: "共享 真实 系统 平台 客户端 版本 隐藏 上报 privacy platform version"},
 	{
 		id:       settingsTabVoice,
 		group:    "音频与体验",
@@ -245,6 +249,10 @@ func (w *Window) renderSettingsContent() {
 							w.renderAccountTab()
 						case settingsTabIdentity:
 							w.renderIdentityTab()
+						case settingsTabPrivacy:
+							renderSettingsSwitchRow("共享系统和客户端版本",
+								"允许服务器和其他用户读取系统类型和 MyGoSpeak 版本。关闭时只显示 Windows / 3.?.?。下次手动连接时生效。",
+								w.settings.shareClientInfo, "共享真实系统和客户端版本", w.applyClientInfo)
 						case settingsTabVideo:
 							w.renderVideoSettings()
 						case settingsTabSounds:
@@ -387,6 +395,14 @@ func (w *Window) renderMicMonitor() {
 			})
 		}()
 	})
+}
+
+func (w *Window) applyClientInfo() {
+	if !w.settings.shareClientInfo.Peek() {
+		w.service.SetClientInfo("")
+		return
+	}
+	w.service.SetClientInfo(AppName + " " + cmp.Or(mygo.App.Version(), "dev"))
 }
 
 func (w *Window) renderSettingsAppearanceTab() {
