@@ -6,7 +6,7 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/audioengine"
+	"mygospeak/internal/audioengine"
 )
 
 var ErrInvalidVolume = errors.New("invalid application audio volume")
@@ -73,7 +73,7 @@ func (p *Pipeline) SetAppAudioVolume(volume float64) error {
 		return err
 	}
 	p.mu.Lock()
-	p.settings.AppAudioVolume = volume
+	p.settings.AppAudioVolume = volume * 100
 	p.mu.Unlock()
 	return nil
 }
@@ -83,7 +83,7 @@ func (p *Pipeline) AppAudioState() (string, float64) {
 	p.syncAppAudioLiveness()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.appAudioID, p.settings.AppAudioVolume
+	return p.appAudioID, p.settings.AppAudioLinearGain()
 }
 
 func (p *Pipeline) syncAppAudioLiveness() {

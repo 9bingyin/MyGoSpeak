@@ -11,7 +11,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 type voiceQuality struct {

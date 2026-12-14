@@ -9,7 +9,7 @@ import (
 	"io"
 	"sync"
 
-	"teamspeak-client/internal/liveengine"
+	"mygospeak/internal/liveengine"
 )
 
 const (

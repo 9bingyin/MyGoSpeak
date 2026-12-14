@@ -14,10 +14,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type memberPrompt struct {

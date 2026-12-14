@@ -1,5 +1,5 @@
 {
-  description = "TeamSpeak client built with Go, MyGo, and native Rust audio/video engines";
+  description = "MyGoSpeak — TeamSpeak client built with Go, MyGo, and native Rust audio/video engines";
 
   inputs = {
     nixpkgs.url = "https://channels.nixos.org/nixpkgs-unstable/nixexprs.tar.zst";

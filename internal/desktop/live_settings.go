@@ -8,8 +8,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/internal/live"
-	"teamspeak-client/locales"
+	"mygospeak/internal/live"
+	"mygospeak/locales"
 )
 
 func codecLabel(name string) string {

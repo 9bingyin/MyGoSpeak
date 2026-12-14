@@ -9,7 +9,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"golang.org/x/sys/windows"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 // Win32 retains callback trampolines for the life of the process. Register
@@ -25,12 +25,12 @@ var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uin
 		return 1
 	}
 	var cloaked uint32
-	windows.DwmGetWindowAttribute(hwnd, windows.DWMWA_CLOAKED, unsafe.Pointer(&cloaked), uint32(unsafe.Sizeof(cloaked)))
+	_ = windows.DwmGetWindowAttribute(hwnd, windows.DWMWA_CLOAKED, unsafe.Pointer(&cloaked), uint32(unsafe.Sizeof(cloaked)))
 	if cloaked != 0 {
 		return 1
 	}
 	var pid uint32
-	windows.GetWindowThreadProcessId(hwnd, &pid)
+	_, _ = windows.GetWindowThreadProcessId(hwnd, &pid)
 	if pid == 0 || pid == uint32(os.Getpid()) {
 		return 1
 	}
@@ -74,7 +74,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 			return nil, err
 		}
 	} else {
-		user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0)
+		_, _, _ = user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0)
 	}
 	return windowsFound, nil
 }

@@ -5,8 +5,8 @@ import (
 	"log"
 	"slices"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
 )
 
 func (p *Pipeline) saveSpeakerLevels() {

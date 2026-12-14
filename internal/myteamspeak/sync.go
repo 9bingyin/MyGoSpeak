@@ -14,8 +14,8 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/locales"
+	"mygospeak/internal/storage"
+	"mygospeak/locales"
 )
 
 const (
@@ -162,7 +162,7 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 				if err != nil {
 					return nil, err
 				}
-				snap.Profile.Identities = append(snap.Profile.Identities, storage.Identity{ID: id, Key: key.Export(), Name: content.str(2), Nickname: content.str(3), Default: content.num(5) != 0})
+				snap.Identities = append(snap.Identities, storage.Identity{ID: id, Key: key.Export(), Name: content.str(2), Nickname: content.str(3), Default: content.num(5) != 0})
 			}
 		}
 	}
@@ -202,8 +202,8 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 			address = net.JoinHostPort(strings.Trim(address, "[]"), strconv.FormatUint(port, 10))
 		}
 		ref := data.str(6)
-		if _, ok := snap.Profile.Identity(ref); !ok {
-			for _, identity := range snap.Profile.Identities {
+		if _, ok := snap.Identity(ref); !ok {
+			for _, identity := range snap.Identities {
 				if identity.Name == ref {
 					ref = identity.ID
 					break
@@ -229,7 +229,7 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 		}
 		slices.Reverse(path)
 		bm.Folder = strings.Join(path, " / ")
-		snap.Profile.Bookmarks = append(snap.Profile.Bookmarks, bm)
+		snap.Bookmarks = append(snap.Bookmarks, bm)
 	}
 	return snap, nil
 }
@@ -363,10 +363,10 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		}
 	}
 	for _, i := range next.Identities {
-		if slices.Contains(base.Profile.Identities, i) {
+		if slices.Contains(base.Identities, i) {
 			continue
 		}
-		if slices.Contains(latest.Profile.Identities, i) {
+		if slices.Contains(latest.Identities, i) {
 			submitted.Items[i.ID] = latest.Items[i.ID]
 			continue
 		}
@@ -385,7 +385,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		}
 	}
 	previous := make(map[string]storage.Bookmark)
-	for _, b := range base.Profile.Bookmarks {
+	for _, b := range base.Bookmarks {
 		previous[b.ID] = b
 	}
 
@@ -399,7 +399,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		if host, port, err := net.SplitHostPort(b.Address); err == nil && port == "9987" {
 			remote.Address = host
 		}
-		if slices.Contains(latest.Profile.Bookmarks, remote) {
+		if slices.Contains(latest.Bookmarks, remote) {
 			submitted.Items[b.ID] = latest.Items[b.ID]
 			continue
 		}

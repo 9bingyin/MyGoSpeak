@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/desktop"
+	"mygospeak/internal/live"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/internal/voice"
+)
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == live.MediaWorkerArg {
+		live.RunMediaWorker()
+		return
+	}
+
+	appDirName := "mygospeak"
+	if mygo.IsDev() {
+		appDirName = "mygospeak-dev"
+	}
+	dirs, err := storage.ResolveAppDirs(appDirName)
+	if err != nil {
+		log.Fatalf("resolve XDG paths: %v", err)
+	}
+	logsDir := filepath.Join(dirs.State, "logs")
+	for _, dir := range []string{dirs.Config, dirs.Data, dirs.State, dirs.Cache, logsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			log.Fatalf("create XDG directory %s: %v", dir, err)
+		}
+	}
+	mygo.App.SetPath(mygo.PathUserData, dirs.State)
+	mygo.App.SetPath(mygo.PathCache, dirs.Cache)
+	mygo.App.SetPath(mygo.PathLogs, logsDir)
+
+	mygo.App.WhenReady(func() {
+		profiles := storage.NewProfileStoreWithDirs(dirs, mygo.Secrets)
+		configStore := storage.NewConfigStore(dirs.ConfigPath())
+		stateStore := storage.NewStateStore(dirs.State)
+
+		cfg, cfgErr := configStore.Load()
+		if cfgErr != nil {
+			log.Printf("load config: %v", cfgErr)
+		} else if cfg.Language == storage.LanguageSystem {
+			mygo.App.SetLocale("")
+		} else {
+			mygo.App.SetLocale(cfg.Language)
+		}
+
+		var voiceCtrl teamspeak.VoiceController
+		var audioPipeline *voice.Pipeline
+		engine, err := audioengine.NewEngine()
+		if err != nil {
+			log.Printf("audio engine unavailable (continuing without voice): %v", err)
+		} else {
+			audioPipeline = voice.NewPipeline(engine, stateStore)
+			if cfgErr == nil {
+				if applyErr := audioPipeline.ApplySettings(cfg.Audio); applyErr != nil {
+					log.Printf("apply saved audio settings: %v", applyErr)
+				}
+			}
+			voiceCtrl = audioPipeline
+		}
+
+		session := teamspeak.NewSession(voiceCtrl)
+
+		var win *mygo.Window
+		view := desktop.NewWindow(session, desktop.Stores{
+			Profiles: profiles,
+			Config:   configStore,
+			State:    stateStore,
+			Secrets:  mygo.Secrets,
+		}, func(fn func()) {
+			if win != nil {
+				win.Update(fn)
+			}
+		})
+		if audioPipeline != nil {
+			view.SetAudioControls(audioPipeline)
+		}
+
+		opts := mygo.WindowOptions{
+			Title:     desktop.AppName,
+			StateKey:  "main",
+			Width:     1200,
+			Height:    780,
+			MinWidth:  800,
+			MinHeight: 540,
+			// Windows can only switch materials on a window created with one.
+			Vibrancy:    mygo.VibrancyGlass,
+			Transparent: runtime.GOOS == "linux",
+			Content:     ui.View(view.View),
+		}
+		if runtime.GOOS == "windows" {
+			opts.TitleBarStyle = mygo.TitleBarHidden
+			opts.TitleBarHeight = desktop.TopBarHeight
+		}
+		win = mygo.NewWindow(opts)
+		view.RestoreAccount()
+
+		mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+			view.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = session.Disconnect(ctx)
+			if audioPipeline != nil {
+				_ = audioPipeline.Close()
+			}
+		})
+	})
+
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}

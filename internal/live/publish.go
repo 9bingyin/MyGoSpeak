@@ -12,7 +12,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/webrtc/v4"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 type Events struct {
@@ -27,7 +27,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		d.publishStatus.Store(nil)
 		d.Debug.failure("publish", result)
 	}()
-	c.Settings = c.Settings.Normalized()
+	c.Settings = c.Normalized()
 
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -56,7 +56,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		if err != nil {
 			return err
 		}
-		defer fd.Close()
+		defer func() { _ = fd.Close() }()
 		extraFD = fd
 		target = t
 	}
@@ -75,7 +75,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	if err != nil {
 		return err
 	}
-	defer preview.Close()
+	defer func() { _ = preview.Close() }()
 	wp, err := d.manager.startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
 	_ = writer.Close()
 	if err != nil {

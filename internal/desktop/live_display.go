@@ -1,7 +1,7 @@
 package desktop
 
 import (
-	"teamspeak-client/internal/live"
+	"mygospeak/internal/live"
 
 	"github.com/egoist/mygo/ui"
 )

@@ -19,7 +19,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/honeybbq/teamspeak-go/versions"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 var (

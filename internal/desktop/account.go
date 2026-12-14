@@ -13,10 +13,10 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/identity"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 func (w *Window) defaultNickname() string {

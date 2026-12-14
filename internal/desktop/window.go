@@ -17,12 +17,12 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/live"
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/live"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 const (
@@ -100,8 +100,8 @@ type AudioService interface {
 	SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain)
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
-	Settings() storage.AudioSettings
-	ApplySettings(settings storage.AudioSettings) error
+	Settings() storage.AudioConfig
+	ApplySettings(settings storage.AudioConfig) error
 	MonitorMicrophone(context.Context, func(float64)) error
 	SetDiagnostics(bool) error
 	Stats() (audioengine.Stats, error)
@@ -154,6 +154,14 @@ type deleteBookmarkState struct {
 	bookmarkName *ui.Signal[string]
 }
 
+// Stores groups the persistence stores used by Window.
+type Stores struct {
+	Profiles *storage.ProfileStore
+	Config   *storage.ConfigStore
+	State    *storage.StateStore
+	Secrets  SessionSecrets
+}
+
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
 	audio         audioController
@@ -162,6 +170,8 @@ type Window struct {
 	memberPrompt  *ui.Signal[*memberPrompt]
 	service       SessionService
 	store         *storage.ProfileStore
+	configStore   *storage.ConfigStore
+	stateStore    *storage.StateStore
 	profile       *ui.Signal[storage.Profile]
 	account       accountController
 	mediaCtx      context.Context
@@ -188,13 +198,16 @@ type Window struct {
 	quickAddress      *ui.Signal[string]
 	quickNickname     *ui.Signal[string]
 
+	language              *ui.Signal[string]
 	themeMode             *ui.Signal[int]
 	lightTheme, darkTheme *ui.Signal[int]
 	themeAccent           *ui.Signal[int]
 	liquidGlass           *ui.Signal[bool]
 	glassEnabled          func() bool
-	preferencesLoaded     bool
-	flushPreferences      func()
+	configLoaded          bool
+	stateLoaded           bool
+	flushConfig           func()
+	flushState            func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
 	selectedTreeKey *ui.Signal[treeNodeKey]
@@ -228,18 +241,24 @@ type Window struct {
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
-func NewWindow(service SessionService, store *storage.ProfileStore, dispatch func(func()), secrets sessionSecrets) *Window {
+func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Window {
 	if dispatch == nil {
 		dispatch = func(fn func()) { fn() }
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	defaults := storage.DefaultAudioSettings()
+	defaults := storage.DefaultAudioConfig()
+	initialLang := ""
+	if mygo.App.IsReady() {
+		initialLang = configLanguageToTag(mygo.App.ChosenLocale())
+	}
 	w := &Window{
-		service: service,
-		store:   store,
-		profile: ui.NewSignalFunc(storage.Profile{}, nil),
+		service:     service,
+		store:       stores.Profiles,
+		configStore: stores.Config,
+		stateStore:  stores.State,
+		profile:     ui.NewSignalFunc(storage.Profile{}, nil),
 
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
 		downloadSlots:     make(chan struct{}, 3),
@@ -254,6 +273,7 @@ func NewWindow(service SessionService, store *storage.ProfileStore, dispatch fun
 		quickAddress:      ui.NewSignal(""),
 		quickNickname:     ui.NewSignal("TeamSpeakUser"),
 
+		language:        ui.NewSignal(initialLang),
 		themeMode:       ui.NewSignal(0),
 		lightTheme:      ui.NewSignal(0),
 		darkTheme:       ui.NewSignal(0),
@@ -303,8 +323,8 @@ func NewWindow(service SessionService, store *storage.ProfileStore, dispatch fun
 			shareClientInfo:  ui.NewSignal(false),
 			debugSection:     ui.NewSignal(debugConnection),
 			searchQuery:      ui.NewSignal(""),
-			inputDB:          ui.NewSignal(gainDB(defaults.InputVolume)),
-			outputDB:         ui.NewSignal(gainDB(defaults.OutputVolume)),
+			inputDB:          ui.NewSignal(defaults.InputGainDB),
+			outputDB:         ui.NewSignal(defaults.OutputGainDB),
 			noiseSuppression: ui.NewSignal(defaults.NoiseSuppression),
 			micLeveling:      ui.NewSignal(defaults.MicLeveling),
 			echoCancellation: ui.NewSignal(defaults.EchoCancellation),
@@ -313,7 +333,7 @@ func NewWindow(service SessionService, store *storage.ProfileStore, dispatch fun
 		},
 	}
 
-	w.account = newAccountController(w, secrets)
+	w.account = newAccountController(w, stores.Secrets)
 	w.audio = newAudioController(&w.settings, w.dispatch, w.notifyError, w.snapshot.Peek)
 	w.live = newLiveController(w)
 	w.sounds = soundEffects{
@@ -321,9 +341,14 @@ func NewWindow(service SessionService, store *storage.ProfileStore, dispatch fun
 		play: w.playSound, speak: w.speakSound,
 	}
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
-	if store != nil {
-		w.loadPreferences()
-		local, err := store.Load()
+	if w.configStore != nil {
+		w.loadConfig()
+	}
+	if w.stateStore != nil {
+		w.loadState()
+	}
+	if w.store != nil {
+		local, err := w.store.Load()
 		if err != nil {
 			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadProfileFailed(errorText(err)), Type: "error"})
 		} else {
@@ -342,8 +367,11 @@ func NewWindow(service SessionService, store *storage.ProfileStore, dispatch fun
 
 // Close cancels in-flight UI tasks, drops future updates, and unsubscribes from service updates.
 func (w *Window) Close() {
-	if w.flushPreferences != nil {
-		w.flushPreferences()
+	if w.flushConfig != nil {
+		w.flushConfig()
+	}
+	if w.flushState != nil {
+		w.flushState()
 	}
 	w.closed.Store(true)
 	w.sounds.stopSpeech()
@@ -408,8 +436,11 @@ func (w *Window) View() {
 		}, func(theme, _ mygo.ThemeSource) { win.SetWindowButtonsTheme(theme) })
 	}
 	w.watchVoiceProfile()
-	if w.preferencesLoaded {
-		w.watchPreferences()
+	if w.configLoaded {
+		w.watchConfig()
+	}
+	if w.stateLoaded {
+		w.watchState()
 	}
 	if pending := w.pendingToasts; len(pending) != 0 {
 		w.pendingToasts = nil
@@ -823,72 +854,181 @@ func (w *Window) showSettings(tab string) {
 	w.settings.open.Set(true)
 }
 
-func (w *Window) loadPreferences() {
-	prefs, err := w.store.LoadPreferences()
+func configLanguageToTag(lang string) string {
+	lang = strings.TrimSpace(lang)
+	if lang == "" || strings.EqualFold(lang, storage.LanguageSystem) || !slices.Contains(locales.Catalog.Languages(), lang) {
+		return ""
+	}
+	return lang
+}
+
+func tagToConfigLanguage(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return storage.LanguageSystem
+	}
+	return tag
+}
+
+func liveFromConfig(c storage.LiveConfig) live.Settings {
+	codec := live.H264
+	switch c.Codec {
+	case storage.CodecH265:
+		codec = live.HEVC
+	case storage.CodecAV1:
+		codec = live.AV1
+	}
+	return live.Settings{
+		SoftwareOnly:    c.SoftwareOnly,
+		DisableOpenH264: c.DisableOpenH264,
+		Backends: [3]struct{ Encoder, Decoder string }{
+			{Encoder: c.Backends.H264.Encoder, Decoder: c.Backends.H264.Decoder},
+			{Encoder: c.Backends.H265.Encoder, Decoder: c.Backends.H265.Decoder},
+			{Encoder: c.Backends.AV1.Encoder, Decoder: c.Backends.AV1.Decoder},
+		},
+		Codec:     codec,
+		Height:    c.Height,
+		FPS:       c.FPS,
+		Kbps:      c.BitrateKbps,
+		AudioKbps: c.AudioBitrateKbps,
+		Limit:     c.ViewerLimit,
+	}.Normalized()
+}
+
+func liveToConfig(s live.Settings) storage.LiveConfig {
+	s = s.Normalized()
+	codec := storage.CodecH264
+	switch s.Codec {
+	case live.HEVC:
+		codec = storage.CodecH265
+	case live.AV1:
+		codec = storage.CodecAV1
+	}
+	return storage.LiveConfig{
+		Codec:            codec,
+		Height:           s.Height,
+		FPS:              s.FPS,
+		BitrateKbps:      s.Kbps,
+		AudioBitrateKbps: s.AudioKbps,
+		ViewerLimit:      s.Limit,
+		SoftwareOnly:     s.SoftwareOnly,
+		DisableOpenH264:  s.DisableOpenH264,
+		Backends: storage.LiveBackends{
+			H264: storage.CodecBackend{Encoder: s.Backends[0].Encoder, Decoder: s.Backends[0].Decoder},
+			H265: storage.CodecBackend{Encoder: s.Backends[1].Encoder, Decoder: s.Backends[1].Decoder},
+			AV1:  storage.CodecBackend{Encoder: s.Backends[2].Encoder, Decoder: s.Backends[2].Decoder},
+		},
+	}
+}
+
+func (w *Window) loadConfig() {
+	cfg, err := w.configStore.Load()
 	if err != nil {
 		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(errorText(err)), Type: "error"})
 		return
 	}
-	w.preferencesLoaded = true
-	w.settings.shareClientInfo.Set(prefs.ShareClientInfo)
-	w.live.settings.Set(live.Settings(prefs.Live).Normalized())
-	if prefs.Theme == 1 || prefs.Theme == 2 {
-		w.themeMode.Set(prefs.Theme)
-	}
-	w.lightTheme.Set(themeIndex(lightThemes, prefs.LightTheme))
-	w.darkTheme.Set(themeIndex(darkThemes, prefs.DarkTheme))
-	w.themeAccent.Set(max(0, slices.Index(accentNames[:], prefs.ThemeAccent)))
-	w.liquidGlass.Set(prefs.LiquidGlass)
-	if prefs.SidebarWidth > 0 {
-		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
-	}
-	w.memberVolumes.Set(prefs.MemberVolumes)
-	w.sounds.volume.Set(max(0, min(150, prefs.SoundVolume)))
-	w.sounds.disabled.Replace(prefs.DisabledSounds...)
-	w.sounds.spoken.Replace(prefs.SpokenSounds...)
-	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
-	// Apply manual mute before the first connection can start capturing audio.
-	if prefs.MicrophoneMuted || prefs.SpeakerMuted {
-		if err := w.service.SetMuteState(w.ctx, prefs.MicrophoneMuted, prefs.SpeakerMuted); err != nil {
-			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.RestoreMuteFailed(errorText(err)), Type: "error"})
-		}
-	}
+	w.configLoaded = true
+	w.language.Set(configLanguageToTag(cfg.Language))
+	w.settings.shareClientInfo.Set(cfg.Privacy.ShareClientInfo)
+	w.live.settings.Set(liveFromConfig(cfg.Live))
+	w.themeMode.Set(themeModeFromConfig(cfg.Appearance.Mode))
+	w.lightTheme.Set(themeIndex(lightThemes, cfg.Appearance.LightTheme))
+	w.darkTheme.Set(themeIndex(darkThemes, cfg.Appearance.DarkTheme))
+	w.themeAccent.Set(accentIndex(cfg.Appearance.Accent))
+	w.liquidGlass.Set(cfg.Appearance.LiquidGlass)
+	w.audio.syncConfig(cfg.Audio)
+	w.sounds.volume.Set(cfg.Sounds.Volume)
+	w.sounds.disabled.Replace(cfg.Sounds.Disabled...)
+	w.sounds.spoken.Replace(cfg.Sounds.Spoken...)
 }
 
-func (w *Window) watchPreferences() {
+func (w *Window) watchConfig() {
 	c := ui.Current()
 	first := true
-	ui.WatchFunc(func() storage.Preferences {
-		return storage.Preferences{
-			MemberVolumes:      w.memberVolumes.Get(),
-			Live:               storage.LiveSettings(w.live.settings.Get()),
-			Theme:              w.themeMode.Get(),
-			LightTheme:         lightThemes[w.lightTheme.Get()].name,
-			DarkTheme:          darkThemes[w.darkTheme.Get()].name,
-			ThemeAccent:        accentNames[w.themeAccent.Get()],
-			LiquidGlass:        w.liquidGlass.Get(),
-			SidebarWidth:       w.sidebarWidth.Get(),
-			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
-			MicrophoneMuted:    w.manualMicMuted.Get(),
-			SpeakerMuted:       w.speakerMuted.Get(),
-			ShareClientInfo:    w.settings.shareClientInfo.Get(),
-			SoundVolume:        w.sounds.volume.Get(),
-			DisabledSounds:     w.sounds.disabled.Keys(),
-			SpokenSounds:       w.sounds.spoken.Keys(),
+	ui.WatchFunc(func() storage.Config {
+		return storage.Config{
+			Language: tagToConfigLanguage(w.language.Get()),
+			Privacy: storage.PrivacyConfig{
+				ShareClientInfo: w.settings.shareClientInfo.Get(),
+			},
+			Appearance: storage.AppearanceConfig{
+				Mode:        themeModeToConfig(w.themeMode.Get()),
+				LightTheme:  lightThemes[w.lightTheme.Get()].key,
+				DarkTheme:   darkThemes[w.darkTheme.Get()].key,
+				Accent:      strings.ToLower(accentNames[w.themeAccent.Get()]),
+				LiquidGlass: w.liquidGlass.Get(),
+			},
+			Audio: w.audio.appliedAudio.Get(),
+			Sounds: storage.SoundsConfig{
+				Volume:   w.sounds.volume.Get(),
+				Disabled: w.sounds.disabled.Keys(),
+				Spoken:   w.sounds.spoken.Keys(),
+			},
+			Live: liveToConfig(w.live.settings.Get()),
 		}
-	}, func(next, prev storage.Preferences) {
+	}, func(next, prev storage.Config) {
 		if first {
 			first = false
 			return
 		}
 		save := func() {
-			w.flushPreferences = nil
-			w.notifyError(locales.SavePrefsFailed(), w.store.SavePreferences(next))
+			w.flushConfig = nil
+			w.notifyError(locales.SavePrefsFailed(), w.configStore.Save(next))
 		}
-		if next.SidebarWidth != prev.SidebarWidth || next.SoundVolume != prev.SoundVolume || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
+		if next.Sounds.Volume != prev.Sounds.Volume {
 			cancel := c.After(200*time.Millisecond, save)
 			ui.OnCleanup(cancel)
-			w.flushPreferences = save
+			w.flushConfig = save
+			return
+		}
+		save()
+	}, nil)
+}
+
+func (w *Window) loadState() {
+	st, err := w.stateStore.Load()
+	if err != nil {
+		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(errorText(err)), Type: "error"})
+		return
+	}
+	w.stateLoaded = true
+	if st.SidebarWidth > 0 {
+		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, st.SidebarWidth)))
+	}
+	w.bookmarksExpanded.Set(!st.BookmarksCollapsed)
+	w.memberVolumes.Set(st.MemberVolumes)
+	// Apply manual mute before the first connection can start capturing audio.
+	if st.MicrophoneMuted || st.SpeakerMuted {
+		if err := w.service.SetMuteState(w.ctx, st.MicrophoneMuted, st.SpeakerMuted); err != nil {
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.RestoreMuteFailed(errorText(err)), Type: "error"})
+		}
+	}
+}
+
+func (w *Window) watchState() {
+	c := ui.Current()
+	first := true
+	ui.WatchFunc(func() storage.State {
+		return storage.State{
+			SidebarWidth:       w.sidebarWidth.Get(),
+			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
+			MicrophoneMuted:    w.manualMicMuted.Get(),
+			SpeakerMuted:       w.speakerMuted.Get(),
+			MemberVolumes:      w.memberVolumes.Get(),
+		}
+	}, func(next, prev storage.State) {
+		if first {
+			first = false
+			return
+		}
+		save := func() {
+			w.flushState = nil
+			w.notifyError(locales.SavePrefsFailed(), w.stateStore.Save(next))
+		}
+		if next.SidebarWidth != prev.SidebarWidth || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
+			cancel := c.After(200*time.Millisecond, save)
+			ui.OnCleanup(cancel)
+			w.flushState = save
 			return
 		}
 		save()

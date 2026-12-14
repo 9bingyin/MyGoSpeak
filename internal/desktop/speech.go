@@ -7,8 +7,8 @@ import (
 
 	"github.com/egoist/mygo/i18n"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/locales"
 )
 
 type speechRequest struct {

@@ -13,7 +13,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/file/classic"
 	"github.com/honeybbq/teamspeak-go/file/s3"
 
-	"teamspeak-client/internal/myteamspeak"
+	"mygospeak/internal/myteamspeak"
 )
 
 // Artwork identifies an icon or a particular revision of a member's avatar.

@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 var processDetailLabel = locales.AnonymousMemory

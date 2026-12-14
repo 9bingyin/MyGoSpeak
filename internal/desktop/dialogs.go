@@ -7,8 +7,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/locales"
+	"mygospeak/internal/storage"
+	"mygospeak/locales"
 )
 
 func (w *Window) renderConnectModal() {

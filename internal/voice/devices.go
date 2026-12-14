@@ -10,19 +10,19 @@ import (
 
 	"github.com/egoist/mygo/native"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
 )
 
 // Settings returns the currently applied audio settings.
-func (p *Pipeline) Settings() storage.AudioSettings {
+func (p *Pipeline) Settings() storage.AudioConfig {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.settings
 }
 
 // ApplySettings restores earlier changes if a later device or DSP update fails.
-func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
+func (p *Pipeline) ApplySettings(next storage.AudioConfig) error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
@@ -48,20 +48,20 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 		return nil
 	}
 	input := func(id string) error {
-		return switchDevice(&applied.InputDeviceID, id, &p.captureRunning, p.engine.StartCapture)
+		return switchDevice(&applied.InputDevice, id, &p.captureRunning, p.engine.StartCapture)
 	}
 	output := func(id string) error {
-		return switchDevice(&applied.OutputDeviceID, id, &p.playbackRunning, p.engine.StartPlayback)
+		return switchDevice(&applied.OutputDevice, id, &p.playbackRunning, p.engine.StartPlayback)
 	}
-	err := input(next.InputDeviceID)
+	err := input(next.InputDevice)
 	if err == nil {
-		err = output(next.OutputDeviceID)
+		err = output(next.OutputDevice)
 	}
 	if err == nil {
 		err = p.applyDSP(&applied, next, false)
 	}
 	if err != nil && applied != prev {
-		err = combineErrors(err, p.applyDSP(&applied, prev, false), input(prev.InputDeviceID), output(prev.OutputDeviceID))
+		err = combineErrors(err, p.applyDSP(&applied, prev, false), input(prev.InputDevice), output(prev.OutputDevice))
 	}
 	p.mu.Lock()
 	p.settings = applied
@@ -89,16 +89,29 @@ func combineErrors(errs ...error) error {
 	return errors.Join(errs...)
 }
 
-func (p *Pipeline) applyDSP(current *storage.AudioSettings, next storage.AudioSettings, force bool) error {
+func engineNoiseMode(mode string) audioengine.NoiseMode {
+	switch mode {
+	case storage.NoiseDeepFilterNet3:
+		return audioengine.NoiseDeepFilterNet3
+	case storage.NoiseWebRTC:
+		return audioengine.NoiseWebRTC
+	case storage.NoiseOff:
+		return audioengine.NoiseOff
+	default:
+		return audioengine.NoiseRNNoise
+	}
+}
+
+func (p *Pipeline) applyDSP(current *storage.AudioConfig, next storage.AudioConfig, force bool) error {
 	return combineErrors(
-		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, func(mode string) error { return p.engine.SetNoiseSuppression(audioengine.NoiseMode(mode)) }, force),
+		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, func(mode string) error { return p.engine.SetNoiseSuppression(engineNoiseMode(mode)) }, force),
 		setAudioValue(&current.MicLeveling, next.MicLeveling, p.engine.SetMicLeveling, force),
 		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation, force),
 		setAudioValue(&current.AutoLeveling, next.AutoLeveling, p.engine.SetAutoLeveling, force),
-		setAudioValue(&current.InputVolume, next.InputVolume, p.engine.SetInputVolume, force),
-		setAudioValue(&current.OutputVolume, next.OutputVolume, p.engine.SetOutputVolume, force),
+		setAudioValue(&current.InputGainDB, next.InputGainDB, func(db float64) error { return p.engine.SetInputVolume(storage.LinearGain(db)) }, force),
+		setAudioValue(&current.OutputGainDB, next.OutputGainDB, func(db float64) error { return p.engine.SetOutputVolume(storage.LinearGain(db)) }, force),
 		setAudioValue(&current.TargetLUFS, next.TargetLUFS, p.engine.SetTargetLUFS, force),
-		setAudioValue(&current.AppAudioVolume, next.AppAudioVolume, p.engine.SetAppAudioVolume, force),
+		setAudioValue(&current.AppAudioVolume, next.AppAudioVolume, func(v float64) error { return p.engine.SetAppAudioVolume(v / 100.0) }, force),
 	)
 }
 
@@ -179,10 +192,10 @@ func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) e
 func (p *Pipeline) startMonitorLocked(offline bool) error {
 	if offline {
 		s := p.Settings()
-		if err := p.engine.StartPlayback(s.OutputDeviceID); err != nil {
+		if err := p.engine.StartPlayback(s.OutputDevice); err != nil {
 			return err
 		}
-		if err := p.engine.StartCapture(s.InputDeviceID); err != nil {
+		if err := p.engine.StartCapture(s.InputDevice); err != nil {
 			return combineErrors(err, p.engine.StopPlayback())
 		}
 		p.captureRunning, p.playbackRunning = true, true
@@ -217,16 +230,16 @@ func (p *Pipeline) stopMonitorLocked() {
 	}
 }
 
-func (p *Pipeline) startMissingDevicesLocked(s storage.AudioSettings, report bool) {
+func (p *Pipeline) startMissingDevicesLocked(s storage.AudioConfig, report bool) {
 	if !p.playbackRunning {
-		err := p.engine.StartPlayback(s.OutputDeviceID)
+		err := p.engine.StartPlayback(s.OutputDevice)
 		p.playbackRunning = err == nil
 		if report {
 			p.emitError(err)
 		}
 	}
 	if !p.captureRunning {
-		err := p.engine.StartCapture(s.InputDeviceID)
+		err := p.engine.StartCapture(s.InputDevice)
 		p.captureRunning = err == nil
 		if report {
 			p.emitError(err)

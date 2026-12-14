@@ -13,8 +13,8 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
 )
 
 type recordedOpusWrite struct {
@@ -33,7 +33,7 @@ type fakeAudioEngine struct {
 	opusWriteCh      chan recordedOpusWrite
 	resetCount       int
 	resetCh          chan struct{}
-	noiseSuppression string
+	noiseSuppression audioengine.NoiseMode
 	echoCancellation bool
 	autoLeveling     bool
 	targetLUFS       float64
@@ -103,7 +103,7 @@ func (f *fakeAudioEngine) SetInputMuted(muted bool) error {
 }
 func (f *fakeAudioEngine) SetNoiseSuppression(mode audioengine.NoiseMode) error {
 	f.mu.Lock()
-	f.noiseSuppression = string(mode)
+	f.noiseSuppression = mode
 	f.mu.Unlock()
 	return nil
 }
@@ -327,13 +327,13 @@ func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {
 func TestSpeakerLevelsSurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	eng := newFakeAudioEngine()
-	p := NewPipeline(eng, storage.NewAudioSettingsStore(dir))
+	p := NewPipeline(eng, storage.NewStateStore(dir))
 	p.Attach(newFakeTransport(42))
 	want := audioengine.SpeakerLevel{LevelKey: 1<<63 + 7, GainDB: 6.25, LearnedAt: time.Now().UTC()}
 	eng.levels = []audioengine.SpeakerLevel{want}
 	p.Detach()
 	restarted := newFakeAudioEngine()
-	NewPipeline(restarted, storage.NewAudioSettingsStore(dir))
+	NewPipeline(restarted, storage.NewStateStore(dir))
 	if len(restarted.levels) != 1 || restarted.levels[0] != want {
 		t.Fatalf("restored levels: %+v", restarted.levels)
 	}
@@ -438,8 +438,8 @@ func TestRetrySelectedDeviceAfterFailedAttach(t *testing.T) {
 	eng := newFakeAudioEngine()
 	p := NewPipeline(eng, nil)
 	s := p.Settings()
-	s.InputDeviceID = "mic"
-	s.OutputDeviceID = "headset"
+	s.InputDevice = "mic"
+	s.OutputDevice = "headset"
 	s.TargetLUFS = -23
 	if err := p.ApplySettings(s); err != nil {
 		t.Fatal(err)
@@ -451,7 +451,7 @@ func TestRetrySelectedDeviceAfterFailedAttach(t *testing.T) {
 	input := eng.inputDeviceID
 	eng.startPlaybackErr = nil
 	eng.mu.Unlock()
-	if input != s.InputDeviceID {
+	if input != s.InputDevice {
 		t.Fatal("output failure prevented microphone capture")
 	}
 	if err := p.ApplySettings(s); err != nil {
@@ -459,7 +459,7 @@ func TestRetrySelectedDeviceAfterFailedAttach(t *testing.T) {
 	}
 	eng.mu.Lock()
 	defer eng.mu.Unlock()
-	if eng.outputDeviceID != s.OutputDeviceID || eng.targetLUFS != s.TargetLUFS {
+	if eng.outputDeviceID != s.OutputDevice || eng.targetLUFS != s.TargetLUFS {
 		t.Fatalf("active output %q, target %v", eng.outputDeviceID, eng.targetLUFS)
 	}
 }
@@ -477,22 +477,22 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	eng.startPlaybackErr = busy
 	eng.mu.Unlock()
 
-	want := storage.AudioSettings{
-		InputDeviceID:    "usb-mic",
-		OutputDeviceID:   "headset",
+	want := storage.AudioConfig{
+		InputDevice:      "usb-mic",
+		OutputDevice:     "headset",
 		NoiseSuppression: storage.NoiseOff,
 		AutoLeveling:     true,
 	}
 	if err := p.ApplySettings(want); err != busy {
 		t.Fatalf("expected original playback failure, got %v", err)
 	}
-	if got := p.Settings(); got.InputDeviceID == "usb-mic" {
-		t.Fatalf("expected failed ApplySettings not to commit InputDeviceID, got %+v", got)
+	if got := p.Settings(); got.InputDevice == "usb-mic" {
+		t.Fatalf("expected failed ApplySettings not to commit InputDevice, got %+v", got)
 	}
 
 	// Retry after error clears must actually attempt StartCapture("usb-mic").
 	eng.mu.Lock()
-	if eng.inputDeviceID != "" || eng.inputVolume != 1 || eng.noiseSuppression != storage.NoiseRNNoise {
+	if eng.inputDeviceID != "" || eng.inputVolume != 1 || eng.noiseSuppression != audioengine.NoiseRNNoise {
 		t.Errorf("failed update left input %q, volume %v, denoise %s", eng.inputDeviceID, eng.inputVolume, eng.noiseSuppression)
 	}
 	eng.startPlaybackErr = nil

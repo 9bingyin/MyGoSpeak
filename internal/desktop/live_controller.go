@@ -10,9 +10,9 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/live"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/live"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type liveController struct {

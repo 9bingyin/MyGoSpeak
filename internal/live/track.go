@@ -96,7 +96,7 @@ type peerVideo struct {
 
 func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
 	t := v.videoTrack
-	codec, err := t.TrackLocalStaticRTP.Bind(peer)
+	codec, err := t.Bind(peer)
 	fallback := err != nil && t.h264 != nil
 	if fallback {
 		codec, err = t.h264.Bind(peer)

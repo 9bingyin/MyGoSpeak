@@ -15,8 +15,8 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 // Discord application sounds from 0b0t-org/discord-application-sounds, fda3dd9.

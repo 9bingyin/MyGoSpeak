@@ -14,8 +14,8 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"golang.org/x/sys/unix"
 
-	"teamspeak-client/internal/liveengine"
-	"teamspeak-client/locales"
+	"mygospeak/internal/liveengine"
+	"mygospeak/locales"
 )
 
 func Sources(kind stream.Source) ([]Source, error) {

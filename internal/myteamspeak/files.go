@@ -11,7 +11,7 @@ import (
 	"net/url"
 	"strings"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 const MaxImageBytes = 16 << 20
@@ -91,7 +91,7 @@ func (a *Account) DownloadImage(ctx context.Context, serverUID string, file Chat
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New(locales.DownloadCode(resp.StatusCode))
 	}
@@ -121,7 +121,7 @@ func (a *Account) UploadImage(ctx context.Context, serverUID, user, name string,
 	if err != nil {
 		return ChatFile{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode/100 != 2 {
 		return ChatFile{}, errors.New(locales.UploadCode(resp.StatusCode))
 	}

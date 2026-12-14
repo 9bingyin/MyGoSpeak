@@ -23,12 +23,12 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/live"
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/live"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 func TestErrorTextTranslatesOnlyDomainErrors(t *testing.T) {
@@ -46,7 +46,7 @@ func TestErrorTextTranslatesOnlyDomainErrors(t *testing.T) {
 
 func TestAccountOfflineRetryCanBeClosedWithoutMountedWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		w := NewWindow(newFakeSessionService(teamspeak.ServerSnapshot{}), nil, nil, nil)
+		w := NewWindow(newFakeSessionService(teamspeak.ServerSnapshot{}), Stores{}, nil)
 		w.account.loadAccount(&myteamspeak.Account{}, myteamspeak.ErrUnavailable, false)
 		if status := w.account.status.Peek(); status == nil || status() != locales.OfflineRetry() {
 			t.Fatal("offline retry status was not shown")
@@ -299,10 +299,23 @@ func (f *fakeSessionService) SetAway(_ context.Context, away bool, message strin
 	return nil
 }
 
+func newTestStores(dir string) Stores {
+	return Stores{
+		Profiles: storage.NewProfileStore(dir, nil),
+		Config:   storage.NewConfigStore(filepath.Join(dir, "config.json")),
+		State:    storage.NewStateStore(dir),
+	}
+}
+
 func newTestHarness(t *testing.T, svc SessionService, bookmarks *storage.ProfileStore) (*Window, *ui.Tester, func()) {
 	t.Helper()
+	return newTestHarnessWithStores(t, svc, Stores{Profiles: bookmarks})
+}
+
+func newTestHarnessWithStores(t *testing.T, svc SessionService, stores Stores) (*Window, *ui.Tester, func()) {
+	t.Helper()
 	var post func(func())
-	win := NewWindow(svc, bookmarks, func(fn func()) { post(fn) }, nil)
+	win := NewWindow(svc, stores, func(fn func()) { post(fn) })
 	win.sounds.play = func(string) {}
 	tester := ui.NewTester(func() {
 		post = ui.Current().Post
@@ -337,30 +350,67 @@ func waitForUI(t *testing.T, flush func(), description string, ready func() bool
 	t.Fatalf("timed out waiting for %s", description)
 }
 
-func TestWindowPreservesUnreadablePreferences(t *testing.T) {
+func TestWindowPreservesUnreadableConfigAndState(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "preferences.json")
-	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
+	cfgPath := filepath.Join(dir, "config.json")
+	statePath := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(cfgPath, []byte("{broken"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w, _, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+	if err := os.WriteFile(statePath, []byte("{broken-state"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, _, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
 	w.themeMode.Set(1)
+	w.bookmarksExpanded.Set(false)
 	flush()
-	if data, err := os.ReadFile(path); err != nil || string(data) != "{broken" {
-		t.Fatalf("preferences after theme change: %q, %v", data, err)
+	if data, err := os.ReadFile(cfgPath); err != nil || string(data) != "{broken" {
+		t.Fatalf("config after theme change: %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(statePath); err != nil || string(data) != "{broken-state" {
+		t.Fatalf("state after toggle: %q, %v", data, err)
+	}
+}
+
+func TestWindowReadOnlySymlinkConfigAllowsRuntimeTweaks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "nix-config.json")
+	raw := []byte("{\"appearance\":{\"mode\":\"dark\",\"dark_theme\":\"mocha\"}}\n")
+	if err := os.WriteFile(target, raw, 0444); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "config.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	if w.themeMode.Peek() != 1 || darkThemes[w.darkTheme.Peek()].key != "mocha" {
+		t.Fatalf("symlink config not loaded: mode=%d dark=%q", w.themeMode.Peek(), darkThemes[w.darkTheme.Peek()].key)
+	}
+	// Runtime adjustment works in memory without clobbering symlink or showing save error toast.
+	w.themeMode.Set(2)
+	flush()
+	if w.themeMode.Peek() != 2 {
+		t.Fatal("runtime theme tweak did not take effect")
+	}
+	if tester.HasText(locales.SavePrefsFailed()) {
+		t.Fatal("read-only config must not show save error toast")
+	}
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was overwritten: info=%v err=%v", info, err)
 	}
 }
 
 func TestWindowClientInfoPrivacy(t *testing.T) {
 	const toggle = "共享真实系统和客户端版本"
-	store := storage.NewProfileStore(t.TempDir(), nil)
+	dir := t.TempDir()
 	version := mygo.App.Version()
 	mygo.App.SetVersion("1.2.3")
 	defer mygo.App.SetVersion(version)
 
 	t.Run("enable", func(t *testing.T) {
 		svc := newFakeSessionService(teamspeak.ServerSnapshot{})
-		w, tester, flush := newTestHarness(t, svc, store)
+		w, tester, flush := newTestHarnessWithStores(t, svc, newTestStores(dir))
 		w.showSettings(settingsTabAccount)
 		flush()
 		if err := tester.Click("隐私"); err != nil {
@@ -379,7 +429,8 @@ func TestWindowClientInfoPrivacy(t *testing.T) {
 	})
 
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{})
-	w, tester, flush := newTestHarness(t, svc, store)
+	stores := newTestStores(dir)
+	w, tester, flush := newTestHarnessWithStores(t, svc, stores)
 	w.showSettings(settingsTabPrivacy)
 	flush()
 	if !tester.Checked(toggle) || svc.clientInfo != "MyGoSpeak 1.2.3" {
@@ -389,8 +440,8 @@ func TestWindowClientInfoPrivacy(t *testing.T) {
 		t.Fatal(err)
 	}
 	flush()
-	if prefs, err := store.LoadPreferences(); err != nil || prefs.ShareClientInfo || svc.clientInfo != "" {
-		t.Fatalf("opt-out: saved=%t, info=%q, err=%v", prefs.ShareClientInfo, svc.clientInfo, err)
+	if cfg, err := stores.Config.Load(); err != nil || cfg.Privacy.ShareClientInfo || svc.clientInfo != "" {
+		t.Fatalf("opt-out: saved=%t, info=%q, err=%v", cfg.Privacy.ShareClientInfo, svc.clientInfo, err)
 	}
 }
 
@@ -453,7 +504,7 @@ func TestWindowLanguage(t *testing.T) {
 func TestWindowThemeFollowsSystem(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("choose", func(t *testing.T) {
-		w, tester, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+		w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
 		tester.Resize(1120, 900)
 		tester.SetDark(true)
 		w.showSettings(settingsTabAppearance)
@@ -469,7 +520,7 @@ func TestWindowThemeFollowsSystem(t *testing.T) {
 			flush()
 		}
 	})
-	w, tester, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
 	w.showSettings(settingsTabAppearance)
 	flush()
 	if !tester.Checked("启用液态玻璃") {
@@ -517,7 +568,7 @@ func TestWindowPreferencesSurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("save", func(t *testing.T) {
 		svc := newFakeSessionService(teamspeak.ServerSnapshot{})
-		w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
+		w, _, flush := newTestHarnessWithStores(t, svc, newTestStores(dir))
 		w.themeMode.Set(1)
 		w.bookmarksExpanded.Set(false)
 		svc.publish(teamspeak.ServerSnapshot{MicrophoneMuted: true, SpeakerMuted: true, Away: true})
@@ -526,7 +577,7 @@ func TestWindowPreferencesSurviveRestart(t *testing.T) {
 		flush()
 	})
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{})
-	w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
+	w, _, flush := newTestHarnessWithStores(t, svc, newTestStores(dir))
 	flush()
 	if w.themeMode.Peek() != 1 || w.bookmarksExpanded.Peek() || w.sidebarWidth.Peek() != 410 {
 		t.Fatal("window preferences did not survive restart")
@@ -554,7 +605,7 @@ func TestSpeakerMuteSupersedesPendingUnmute(t *testing.T) {
 		if err := svc.SetMuteState(t.Context(), true, false); err != nil {
 			t.Fatal(err)
 		}
-		w := NewWindow(svc, nil, func(func()) {}, nil)
+		w := NewWindow(svc, Stores{}, func(func()) {})
 		defer w.Close()
 		w.setMicrophoneMuted(false)
 		synctest.Wait()
@@ -572,8 +623,8 @@ func TestSpeakerMuteSupersedesPendingUnmute(t *testing.T) {
 }
 
 func TestWindowSpeakerMuteDoesNotPersistAsManualMute(t *testing.T) {
-	store := storage.NewProfileStore(t.TempDir(), nil)
-	w, tt, flush := newTestHarness(t, teamspeak.NewSession(nil), store)
+	stores := newTestStores(t.TempDir())
+	w, tt, flush := newTestHarnessWithStores(t, teamspeak.NewSession(nil), stores)
 	if err := tt.Click("静音"); err != nil {
 		t.Fatal(err)
 	}
@@ -581,12 +632,12 @@ func TestWindowSpeakerMuteDoesNotPersistAsManualMute(t *testing.T) {
 	if _, ok := tt.Find("取消闭麦"); !ok || !w.outgoingMuted() {
 		t.Fatal("speaker mute did not mute the microphone")
 	}
-	prefs, err := store.LoadPreferences()
+	st, err := stores.State.Load()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !prefs.SpeakerMuted || prefs.MicrophoneMuted {
-		t.Fatalf("saved speaker=%v, manual mic=%v", prefs.SpeakerMuted, prefs.MicrophoneMuted)
+	if !st.SpeakerMuted || st.MicrophoneMuted {
+		t.Fatalf("saved speaker=%v, manual mic=%v", st.SpeakerMuted, st.MicrophoneMuted)
 	}
 	if err := tt.Click("取消闭麦"); err != nil {
 		t.Fatal(err)
@@ -731,7 +782,7 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 
 type fakeAudioService struct {
 	mu             sync.Mutex
-	settings       storage.AudioSettings
+	settings       storage.AudioConfig
 	stats          audioengine.Stats
 	diagnostics    bool
 	inputs         []audioengine.Device
@@ -744,7 +795,7 @@ type fakeAudioService struct {
 	applyBlockCh   chan struct{}
 	applyStarted   chan struct{}
 
-	appliedCh    chan storage.AudioSettings
+	appliedCh    chan storage.AudioConfig
 	audioApps    []audioengine.AudioApp
 	audioAppsErr error
 	appAudioID   string
@@ -788,13 +839,13 @@ func (f *fakeAudioService) OutputDevices() ([]audioengine.Device, error) {
 	return []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}}, nil
 }
 
-func (f *fakeAudioService) Settings() storage.AudioSettings {
+func (f *fakeAudioService) Settings() storage.AudioConfig {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.settings
 }
 
-func (f *fakeAudioService) ApplySettings(s storage.AudioSettings) error {
+func (f *fakeAudioService) ApplySettings(s storage.AudioConfig) error {
 	f.mu.Lock()
 	started := f.applyStarted
 	block := f.applyBlockCh
@@ -910,10 +961,11 @@ func TestNotificationSounds(t *testing.T) {
 			t.Fatalf("decode %s: %v", effect.id, err)
 		}
 	}
-	store := storage.NewProfileStore(t.TempDir(), nil)
+	dir := t.TempDir()
+	stores := newTestStores(dir)
 	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfID: 1}
 	svc := newFakeSessionService(snap)
-	w, tester, flush := newTestHarness(t, svc, store)
+	w, tester, flush := newTestHarnessWithStores(t, svc, stores)
 	var played []string
 	w.sounds.play = func(id string) { played = append(played, id) }
 	w.showSettings(settingsTabSounds)
@@ -926,7 +978,7 @@ func TestNotificationSounds(t *testing.T) {
 	}
 	tester.Key(0, ui.KeyHome)
 	tester.Advance(300 * time.Millisecond)
-	restored, tt, render := newTestHarness(t, newFakeSessionService(snap), store)
+	restored, tt, render := newTestHarnessWithStores(t, newFakeSessionService(snap), newTestStores(dir))
 	restored.showSettings(settingsTabSounds)
 	render()
 	if !tt.HasExactText("0%") {
@@ -975,11 +1027,11 @@ func TestNotificationSounds(t *testing.T) {
 	if !slices.Equal(played, []string{"mute", "message1", "unmute"}) {
 		t.Fatalf("unexpected sounds: %v", played)
 	}
-	prefs, err := store.LoadPreferences()
-	if err != nil || !slices.Equal(prefs.DisabledSounds, []string{"mute"}) {
-		t.Fatalf("disabled sounds: %v, %v", prefs.DisabledSounds, err)
+	cfg, err := stores.Config.Load()
+	if err != nil || !slices.Equal(cfg.Sounds.Disabled, []string{"mute"}) {
+		t.Fatalf("disabled sounds: %v, %v", cfg.Sounds.Disabled, err)
 	}
-	restarted, _, _ := newTestHarness(t, newFakeSessionService(snap), store)
+	restarted, _, _ := newTestHarnessWithStores(t, newFakeSessionService(snap), newTestStores(dir))
 	restarted.sounds.speak = w.sounds.speak
 	snap.View.Server.Name = "测试服"
 	restarted.sounds.onSnapshot(teamspeak.ServerSnapshot{}, snap, true)
@@ -1007,19 +1059,19 @@ func TestChannelSpeech(t *testing.T) {
 func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Alice"})
 	audioSvc := &fakeAudioService{
-		settings: storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioConfig(),
 		stats: audioengine.Stats{
 			JitterBufferMs:  40,
 			PacketsReceived: 120,
 			FramesFEC:       2,
 		},
 
-		appliedCh: make(chan storage.AudioSettings, 4),
+		appliedCh: make(chan storage.AudioConfig, 4),
 	}
-	audioStore := storage.NewAudioSettingsStore(t.TempDir())
+	stores := newTestStores(t.TempDir())
 
-	win, tester, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, audioStore)
+	win, tester, flush := newTestHarnessWithStores(t, svc, stores)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	if err := tester.Click("音频设置"); err != nil {
@@ -1115,12 +1167,13 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 
 	win.audio.audioApplyWG.Wait()
-	saved, err := audioStore.Load()
+	flush()
+	saved, err := stores.Config.Load()
 	if err != nil {
-		t.Fatalf("load persisted audio settings: %v", err)
+		t.Fatalf("load persisted config: %v", err)
 	}
-	if saved.NoiseSuppression != storage.NoiseOff || saved.TargetLUFS != -21 {
-		t.Fatalf("expected persisted NoiseSuppression=off, got %+v", saved)
+	if saved.Audio.NoiseSuppression != storage.NoiseOff || saved.Audio.TargetLUFS != -21 {
+		t.Fatalf("expected persisted NoiseSuppression=off, got %+v", saved.Audio)
 	}
 
 	if _, ok := tester.Find("快捷键"); ok {
@@ -1153,7 +1206,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
 	audioSvc := &fakeAudioService{
-		settings: storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioConfig(),
 		inputs: []audioengine.Device{
 			{ID: "id-1", Name: "Mic"},
 			{ID: "id-2", Name: "Mic"},
@@ -1161,11 +1214,11 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 		},
 		outputs: []audioengine.Device{{ID: "spk-1", Name: "Headset", IsDefault: true}},
 
-		appliedCh: make(chan storage.AudioSettings, 4),
+		appliedCh: make(chan storage.AudioConfig, 4),
 	}
 
 	win, tester, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, nil)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	if err := tester.Click("音频设置"); err != nil {
@@ -1185,8 +1238,8 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 		}
 		select {
 		case got := <-audioSvc.appliedCh:
-			if got.InputDeviceID != option.id {
-				t.Fatalf("%q selected %q, want %q", option.label, got.InputDeviceID, option.id)
+			if got.InputDevice != option.id {
+				t.Fatalf("%q selected %q, want %q", option.label, got.InputDevice, option.id)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("timed out applying %q", option.label)
@@ -1216,7 +1269,7 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 	release := sync.OnceFunc(func() { close(blockCh) })
 	defer release()
 	audioSvc := &fakeAudioService{
-		settings: storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioConfig(),
 		inputSnapshots: [][]audioengine.Device{
 			{{ID: "mic-1", Name: "PD200X", IsDefault: true}},
 			{
@@ -1228,11 +1281,11 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 		outputs:      []audioengine.Device{{ID: "spk-1", Name: "Fosi SK02", IsDefault: true}},
 		applyBlockCh: blockCh,
 		applyStarted: make(chan struct{}, 4),
-		appliedCh:    make(chan storage.AudioSettings, 8),
+		appliedCh:    make(chan storage.AudioConfig, 8),
 	}
 
 	win, tester, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, nil)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	if err := tester.Click("选择麦克风"); err != nil {
@@ -1283,7 +1336,7 @@ func TestWindowDeviceRefreshDoesNotClobberInFlightVolumeAndStaleErrorDoesNotReve
 
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputVolume != linearGain(-6) {
+		if got.InputGainDB != -6 {
 			t.Fatalf("expected newer volume -6 dB applied after stale error, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
@@ -1427,7 +1480,7 @@ func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected})
 	w, tt, flush := newTestHarness(t, svc, nil)
 	audio := &fakeAudioService{stats: audioengine.Stats{RustHeapBytes: 3 << 20}}
-	w.SetAudioControls(audio, storage.NewAudioSettingsStore(t.TempDir()))
+	w.SetAudioControls(audio)
 	w.openConnectionLogs()
 	flush()
 	if svc.onStreamLog == nil {
@@ -1551,7 +1604,7 @@ func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T)
 func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Alice"})
 	audioSvc := &fakeAudioService{
-		settings: storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioConfig(),
 		audioApps: []audioengine.AudioApp{
 			{ID: "app:netease", Name: "网易云音乐", Active: true},
 			{ID: "app:firefox", Name: "Firefox", Active: false},
@@ -1559,11 +1612,11 @@ func TestWindowAppAudioPopoverStartVolumeAndStop(t *testing.T) {
 		appLoadedCh:  make(chan struct{}, 4),
 		appStartedCh: make(chan string, 4),
 		appStoppedCh: make(chan struct{}, 4),
-		appliedCh:    make(chan storage.AudioSettings, 4),
+		appliedCh:    make(chan storage.AudioConfig, 4),
 	}
 
 	win, tester, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, nil)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	if err := tester.Click("共享应用音频"); err != nil {
@@ -1634,7 +1687,7 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 	})
 	blockCh := make(chan struct{})
 	audioSvc := &fakeAudioService{
-		settings:     storage.DefaultAudioSettings(),
+		settings:     storage.DefaultAudioConfig(),
 		audioApps:    []audioengine.AudioApp{{ID: "app:netease", Name: "网易云音乐", Active: true}},
 		startBlockCh: blockCh,
 		appStartedCh: make(chan string, 4),
@@ -1642,7 +1695,7 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 	}
 
 	win, _, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, nil)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	// Start sharing, then disconnect before StartAppAudio finishes.
@@ -1854,7 +1907,7 @@ func TestWindowVoiceDetails(t *testing.T) {
 func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
 	audioSvc := &fakeAudioService{
-		settings: storage.DefaultAudioSettings(),
+		settings: storage.DefaultAudioConfig(),
 		inputs: []audioengine.Device{
 			{ID: "mic-1", Name: "PD200X Podcast Mic", IsDefault: true},
 			{ID: "mic-2", Name: "Studio USB Mic"},
@@ -1863,12 +1916,11 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 			{ID: "spk-1", Name: "Fosi Audio SK02", IsDefault: true},
 			{ID: "spk-2", Name: "ADAM Audio D3V"},
 		},
-		appliedCh: make(chan storage.AudioSettings, 8),
+		appliedCh: make(chan storage.AudioConfig, 8),
 	}
-	audioStore := storage.NewAudioSettingsStore(t.TempDir())
 
 	win, tester, flush := newTestHarness(t, svc, nil)
-	win.SetAudioControls(audioSvc, audioStore)
+	win.SetAudioControls(audioSvc)
 	flush()
 
 	if err := tester.Click("选择麦克风"); err != nil {
@@ -1899,8 +1951,8 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	}
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputDeviceID != "mic-2" {
-			t.Fatalf("expected InputDeviceID=mic-2, got %+v", got)
+		if got.InputDevice != "mic-2" {
+			t.Fatalf("expected InputDevice=mic-2, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for input device ApplySettings")
@@ -1918,8 +1970,8 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	tester.ClickAt(ui.Point{X: inSlider.X + inSlider.W - 1, Y: inSlider.Y + inSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.InputVolume != 10 {
-			t.Fatalf("expected InputVolume +20 dB from slider UI click, got %+v", got)
+		if got.InputGainDB != 20 {
+			t.Fatalf("expected InputGainDB +20 dB from slider UI click, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for input volume ApplySettings")
@@ -1958,8 +2010,8 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	}
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.OutputDeviceID != "spk-2" {
-			t.Fatalf("expected OutputDeviceID=spk-2, got %+v", got)
+		if got.OutputDevice != "spk-2" {
+			t.Fatalf("expected OutputDevice=spk-2, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for output device ApplySettings")
@@ -1972,8 +2024,8 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	tester.ClickAt(ui.Point{X: outSlider.X + outSlider.W*0.70, Y: outSlider.Y + outSlider.H/2})
 	select {
 	case got := <-audioSvc.appliedCh:
-		if got.OutputVolume < 0.55 || got.OutputVolume > 0.95 {
-			t.Fatalf("expected OutputVolume near 0.75 from slider UI click, got %+v", got)
+		if got.OutputLinearGain() < 0.55 || got.OutputLinearGain() > 0.95 {
+			t.Fatalf("expected OutputLinearGain near 0.75 from slider UI click, got %+v", got)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for output volume ApplySettings")
@@ -2156,7 +2208,9 @@ func TestChatImageDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.SetClipboardData(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, img.Bytes()))))
-	tt.Focus("发送消息")
+	if err := tt.Focus("发送消息"); err != nil {
+		t.Fatal(err)
+	}
 	tt.Command("paste")
 	wait := func() {
 		t.Helper()

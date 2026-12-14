@@ -9,13 +9,14 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
-type sessionSecrets interface {
+// SessionSecrets persists account session credentials in the OS keychain.
+type SessionSecrets interface {
 	storage.SecretStore
 	Delete(string) error
 }
@@ -23,7 +24,7 @@ type sessionSecrets interface {
 type accountController struct {
 	ctx                 context.Context
 	store               *storage.ProfileStore
-	secrets             sessionSecrets
+	secrets             SessionSecrets
 	dispatch            func(func())
 	notifyError         func(string, error)
 	service             SessionService
@@ -46,7 +47,7 @@ type accountController struct {
 	cancelUpgrade       context.CancelFunc
 }
 
-func newAccountController(w *Window, secrets sessionSecrets) accountController {
+func newAccountController(w *Window, secrets SessionSecrets) accountController {
 	return accountController{
 		ctx: w.ctx, store: w.store, secrets: secrets, service: w.service, dispatch: w.dispatch, notifyError: w.notifyError,
 		profile: w.profile, showProfile: w.showProfile, closeProfileDialogs: w.closeProfileDialogs, connectOpen: w.connectForm.open.Peek,
@@ -299,7 +300,7 @@ func (a *accountController) syncAccount() {
 			}
 			a.base.Set(updated)
 			a.status.Set(nil)
-			if !updated.Profile.Equal(current) {
+			if !updated.Equal(current) {
 				a.showProfile(updated.Profile, false)
 			}
 		})

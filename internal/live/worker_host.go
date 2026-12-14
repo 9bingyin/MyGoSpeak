@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"teamspeak-client/internal/liveengine"
+	"mygospeak/internal/liveengine"
 )
 
 const MediaWorkerArg = "--media-worker"
@@ -123,7 +123,7 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 	if err != nil {
 		return err
 	}
-	defer cap.Close()
+	defer func() { _ = cap.Close() }()
 	deadline := time.Now().Add(4 * time.Second)
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.FPS)))
 	defer ticker.Stop()
@@ -223,7 +223,7 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 	if err != nil {
 		return err
 	}
-	defer cap.Close()
+	defer func() { _ = cap.Close() }()
 	backend, _ := cap.BackendInfo()
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.Settings.FPS)))
 	defer ticker.Stop()
@@ -361,7 +361,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			return
 		}
 		liveAudio = la
-		defer liveAudio.Close()
+		defer func() { _ = liveAudio.Close() }()
 		sendLog("live audio opened system=%t apps=%d bitrate=%dkbps", req.Audio.System, len(req.Audio.IDs), req.Settings.AudioKbps)
 	}
 
@@ -379,7 +379,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		out.sendError(errors.New("invalid preview pipe"))
 		return
 	}
-	defer preview.Close()
+	defer func() { _ = preview.Close() }()
 	previewSender := newLatestFrameSender(newIPCWriter(preview), time.Second/PreviewFPS)
 	defer previewSender.close()
 
@@ -593,7 +593,7 @@ func probeDirect(s Settings) ([3]Options, error) {
 	if err != nil {
 		return [3]Options{}, err
 	}
-	defer eng.Close()
+	defer func() { _ = eng.Close() }()
 	inv, err := eng.ProbeCodecs(s.SoftwareOnly, s.DisableOpenH264)
 	if err != nil {
 		return [3]Options{}, err

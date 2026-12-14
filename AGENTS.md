@@ -1,29 +1,29 @@
 # MyGoSpeak 开发约定
 
-- 用简体中文沟通。先看当前 diff，保留已有修改。只改任务需要的代码，不顺手重构无关模块。
-- 优先删除重复状态和无用分支，复用现有接口。不要为单个调用点引入通用框架。
-
 ## 错误处理
 
-- Go 优先直接返回调用结果或 `return err`；Rust 优先用 `?` 和透明转换。不要为了补充操作名逐层包装错误。
-- 仅在多个独立操作都失败时合并错误。回滚成功时返回原错误；清理失败也要完成必要的资源释放和状态更新。
-- 自身校验失败才创建领域错误。取消、超时、重试和会话过期要分开判断，不用模糊的错误替换真实原因。
-- IPC、FFI 必须转换时保留底层原因。UI 只加一次中文操作说明。不要把签名 URL 写入日志或界面。
+- Go 直接返回调用结果或 `return err`，Rust 用 `?` 透明转换，不为补充操作名逐层包装错误。
+- 仅在多个独立操作都失败时合并错误；回滚成功返回原错误，清理失败也要完成资源释放和状态更新。
+- 仅自身校验失败时创建领域错误；取消、超时、重试和会话过期分开判断，不用模糊错误覆盖真实原因。
+- IPC/FFI 必须转换时保留底层原因；UI 只加一次中文说明；不把签名 URL 写入日志或界面。
 
 ## 运行时约束
 
-- MyGo 界面更新回到 UI 线程。耗时操作放到后台，按用户操作顺序记录意图，不让过期结果覆盖新状态。
-- 只持久化手动闭麦和扬声器静音，不把自动闭麦当成用户偏好。语音上行使用会话加密，不自动降级成明文。
-- 持久化数据读取失败时，不用默认值覆盖原文件。不要手改 MyGo 生成的 `*_native.go` 或 `mygo.rs`。
+- 依赖与 UI：优先使用依赖库的原生能力；界面优先使用 MyGo 原生组件与 API，不自行重造已有功能。
+- UI 线程：MyGo 界面更新回到 UI 线程；耗时操作放后台，按操作顺序记录意图，不让过期回调覆盖新状态。
+- 持久化与语音：只持久化手动闭麦和扬声器静音，不持久化自动闭麦；语音上行必须加密，不降级明文；读取配置/状态/档案失败时不覆盖原文件。
+- 生成文件：不要手改 MyGo 生成的 `*_native.go` 和 `mygo.rs`。
 
 ## 构建
 
-- 在 `nix develop`（或 `direnv`）环境内执行构建；未全局安装 `mygo` 时，用 `go run "github.com/egoist/mygo/cmd/mygo@$(go list -m -f '{{.Version}}' github.com/egoist/mygo)"` 调用与 `go.mod` 一致的版本。
-- 当前平台开发运行用 `mygo dev`，构建发布包用 `mygo build`（产物输出到 `build/`）；Linux 上交叉构建 Windows x64 安装包与便携 ZIP 用 `nix run .#windows`。
-- 修改原生 Go 接口后先运行 `mygo native check` 重新生成 FFI 文件，单独构建宿主原生库用 `mygo native build -target host ./internal/audioengine` 或 `./internal/liveengine`。
+- 在 `nix develop`（或 `direnv`）内执行命令；未安装 `mygo` 时用 `go run "github.com/egoist/mygo/cmd/mygo@$(go list -m -f '{{.Version}}' github.com/egoist/mygo)"`。
+- 开发运行：`mygo dev`；当前平台发布包：`mygo build`（输出到 `build/`）；Linux 交叉构建 Windows x64 安装包与便携 ZIP：`nix run .#windows`。
+- 原生模块：改完原生 Go 接口先跑 `mygo native check` 重新生成 FFI，单独构建宿主原生库用 `mygo native build -target host ./internal/audioengine` 或 `./internal/liveengine`。
 
 ## 验证
 
-- 优先加强现有测试，只为实际回归风险增加用例。临时故障注入用仓库外的 `go test -overlay`。
-- 按改动运行 `go test ./...`、`go vet ./...` 和 `git diff --check`。并发改动跑 `go test -race`，界面改动跑 `mygo vet .` 并用 MyGo Tester 检查交互。
-- 原生模块改动在对应 `rust/` 目录运行 `cargo test --locked` 和 `cargo clippy --locked --all-targets -- -D warnings`，再用 `mygo native build -target host` 构建对应模块。只格式化改动的手写文件。
+改动完成及提交前，只格式化改动的手写文件，执行 `git diff --check`，并按涉及范围运行：
+
+- Go：`go test ./...`、`go vet ./...`、`golangci-lint run ./...`；涉及并发加跑 `CGO_ENABLED=1 go test -race`，涉及界面加跑 `mygo vet .` 与 MyGo Tester，涉及条件编译按对应 `GOOS`/`GOARCH` 检查。
+- Rust：在对应 crate 目录运行 `cargo test --locked`、`cargo clippy --locked --all-targets -- -D warnings`，并用 `mygo native build -target host` 构建受影响模块。
+- Nix：`nix flake check --all-systems --no-build`。

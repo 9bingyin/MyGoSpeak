@@ -11,7 +11,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/audioengine"
+	"mygospeak/internal/audioengine"
 )
 
 func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {

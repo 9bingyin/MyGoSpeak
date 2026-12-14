@@ -56,6 +56,6 @@ writeShellApplication {
     version=$(go list -m -f '{{.Version}}' github.com/egoist/mygo)
     go run "github.com/egoist/mygo/cmd/mygo@$version" build -platform windows/amd64
     cd build/windows-amd64
-    zip -qr -FS ../teamspeak-client-windows-amd64.zip -@ < .mygo-files
+    zip -qr -FS ../mygospeak-windows-amd64.zip -@ < .mygo-files
   '';
 }

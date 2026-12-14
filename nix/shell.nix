@@ -9,6 +9,7 @@
   cmake,
   delve,
   go,
+  golangci-lint,
   gopls,
   rust-analyzer,
   rustc,
@@ -54,6 +55,7 @@ mkShell {
     clippy
     delve
     go
+    golangci-lint
     gopls
     rust-analyzer
     rustc

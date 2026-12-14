@@ -12,8 +12,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/live"
-	"teamspeak-client/locales"
+	"mygospeak/internal/live"
+	"mygospeak/locales"
 )
 
 type sourcePicker struct {
@@ -193,7 +193,7 @@ func (w *Window) loadThumbnail(ctx context.Context, thumbnails *live.Previewer, 
 		ctx, cancel := context.WithCancel(ctx)
 		ui.OnCleanup(cancel)
 		go func() {
-			thumbnails.Show(ctx, *src, true, func(frame *live.Frame) {
+			_ = thumbnails.Show(ctx, *src, true, func(frame *live.Frame) {
 				yuv := yuvImage(frame)
 				w.dispatch(func() {
 					if ctx.Err() == nil {

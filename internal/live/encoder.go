@@ -7,7 +7,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 
-	"teamspeak-client/internal/liveengine"
+	"mygospeak/internal/liveengine"
 )
 
 // Captures are tightly packed I420. Reuse the native call buffer across frames.

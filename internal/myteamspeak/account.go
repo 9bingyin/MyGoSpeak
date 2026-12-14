@@ -21,7 +21,7 @@ import (
 
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 type Account struct {
@@ -199,7 +199,7 @@ func (a *Account) unlock(itemKey []byte) (*Account, error) {
 	}
 	a.block = block
 	a.itemKey = itemKey
-	localKey, err := hkdf.Key(sha512.New, itemKey, nil, "teamspeak-client/pending/"+a.owner, 32)
+	localKey, err := hkdf.Key(sha512.New, itemKey, nil, "mygospeak/pending/"+a.owner, 32)
 	if err != nil {
 		return nil, err
 	}

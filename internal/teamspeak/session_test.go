@@ -130,7 +130,9 @@ func TestSessionReportsConnectingImmediatelyAndCapturesDebugLogs(t *testing.T) {
 	}
 
 	cancel()
-	<-done
+	if err := <-done; err == nil {
+		t.Fatal("expected Connect error after cancel")
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -411,7 +413,9 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 			t.Fatalf("Disconnect: %v", err)
 		}
 		close(release)
-		<-done
+		if err := <-done; err == nil {
+			t.Fatal("expected SetAway error after disconnect")
+		}
 
 		snap := sess.Snapshot()
 		if snap.Away || snap.AwayMessage != "" {
@@ -526,7 +530,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 				unmuteIdx = i
 			}
 		}
-		if cancelIdx < 0 || detachIdx < 0 || unmuteIdx < 0 || !(cancelIdx < detachIdx && detachIdx < unmuteIdx) {
+		if cancelIdx < 0 || detachIdx < 0 || unmuteIdx < 0 || cancelIdx >= detachIdx || detachIdx >= unmuteIdx {
 			t.Fatalf("expected cancel -> detach -> mic:false order on AFK disconnect, got events=%v", events)
 		}
 	})

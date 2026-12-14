@@ -12,10 +12,10 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type avatarSource struct {

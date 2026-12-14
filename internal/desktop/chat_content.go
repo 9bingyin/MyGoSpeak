@@ -17,8 +17,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/locales"
 )
 
 var chatLink = regexp.MustCompile(`(?i)\[url(?:=([^\]\s]+))?\]([^\[]+)\[/url\]|(?:https?://|www\.)[^\s<>"\[\]，。！？、；：”’]+`)

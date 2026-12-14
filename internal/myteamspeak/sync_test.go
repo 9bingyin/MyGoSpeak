@@ -12,7 +12,7 @@ import (
 	"testing"
 	"testing/synctest"
 
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/storage"
 )
 
 type testTransport func(*http.Request) (*http.Response, error)
@@ -69,7 +69,7 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := base.Profile.Clone()
+	next := base.Clone()
 	if !next.Bookmarks[0].DisableMyTeamSpeak {
 		t.Fatal("ignored myTeamSpeak opt-out")
 	}

@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"strings"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 type Badge struct{ Name, URL string }

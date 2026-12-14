@@ -12,9 +12,9 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
+	"mygospeak/locales"
 )
 
 const (
@@ -320,10 +320,18 @@ func (w *Window) renderSettingsVoiceTab() {
 }
 
 func noiseLabel(mode string) string {
-	if mode == storage.NoiseOff {
+	switch mode {
+	case storage.NoiseRNNoise:
+		return string(audioengine.NoiseRNNoise)
+	case storage.NoiseDeepFilterNet3:
+		return string(audioengine.NoiseDeepFilterNet3)
+	case storage.NoiseWebRTC:
+		return string(audioengine.NoiseWebRTC)
+	case storage.NoiseOff:
 		return locales.Off()
+	default:
+		return mode
 	}
-	return mode
 }
 
 func (w *Window) micTestDisabledReason() string {
@@ -486,20 +494,10 @@ func (w *Window) renderAudioDevice(label string, device deviceSelector, volume *
 	})
 }
 
-const muteDB = -61 // one step below the -60 dB end of the gain scale
-
-func gainDB(gain float64) float64 {
-	if gain <= 0 {
-		return muteDB
-	}
-	return max(muteDB+1, 20*math.Log10(gain))
-}
+const muteDB = storage.MuteGainDB
 
 func linearGain(db float64) float64 {
-	if db <= muteDB {
-		return 0
-	}
-	return math.Pow(10, db/20)
+	return storage.LinearGain(db)
 }
 
 func gainLabel(db float64) string {

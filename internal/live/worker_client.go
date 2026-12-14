@@ -106,7 +106,7 @@ func (m *Manager) startWorker(extraFD *os.File, label string, preview *os.File, 
 		_ = stdin.Close()
 		return nil, err
 	}
-	defer writer.Close()
+	defer func() { _ = writer.Close() }()
 	wp := &workerProc{previewFD: previewFD, cmd: cmd, stdin: stdin, stdout: stdout, in: newIPCWriter(stdin), out: newIPCReader(stdout), done: make(chan struct{})}
 	// The parent owns stdout so Wait cannot discard a short-lived child's final response.
 	cmd.Stdout = writer
@@ -129,7 +129,7 @@ func (m *Manager) startWorker(extraFD *os.File, label string, preview *os.File, 
 	m.trackWorker(cmd.Process.Pid, label)
 	go func() {
 		if err := cmd.Wait(); err != nil {
-			fmt.Fprintf(wp, "\n%v", err)
+			_, _ = fmt.Fprintf(wp, "\n%v", err)
 		}
 		m.trackWorker(cmd.Process.Pid, "")
 		close(wp.done)
@@ -285,7 +285,7 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*F
 		if err != nil {
 			return err
 		}
-		defer fd.Close()
+		defer func() { _ = fd.Close() }()
 		p.resetWorkerLocked()
 		defer p.resetWorkerLocked()
 	}

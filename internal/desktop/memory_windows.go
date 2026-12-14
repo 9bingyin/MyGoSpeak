@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 var processDetailLabel = locales.PrivateMemory
@@ -21,7 +21,7 @@ func processMemory(pid int) processUsage {
 		if err != nil {
 			return processUsage{}
 		}
-		defer windows.CloseHandle(process)
+		defer func() { _ = windows.CloseHandle(process) }()
 	}
 	// PROCESS_MEMORY_COUNTERS_EX2 extends EX with private working set and shared commit.
 	var counters struct {

@@ -2,7 +2,7 @@
 
 package live
 
-import "teamspeak-client/internal/liveengine"
+import "mygospeak/internal/liveengine"
 
 func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
 	return eng.OpenCapture(cfg)

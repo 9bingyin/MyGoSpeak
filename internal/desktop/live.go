@@ -14,8 +14,8 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/live"
-	"teamspeak-client/locales"
+	"mygospeak/internal/live"
+	"mygospeak/locales"
 )
 
 func (w *Window) renderLiveDialogs() {

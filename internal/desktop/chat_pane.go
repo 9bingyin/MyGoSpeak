@@ -12,10 +12,10 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type workspaceMode uint8
@@ -189,10 +189,10 @@ func (w *Window) renderAppAudioPopover() {
 				ui.Text(locales.AppVolume()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Spacer()
 				ui.Text(func() string {
-					return fmt.Sprintf("%d%%", int(math.Round(w.audio.appAudio.volume.Get()*100)))
+					return fmt.Sprintf("%d%%", int(math.Round(w.audio.appAudio.volume.Get())))
 				}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 			})
-			ui.Slider(w.audio.appAudio.volume, 0, 1).
+			ui.Slider(w.audio.appAudio.volume, 0, 100).
 				Label(locales.AppVolume()).
 				OnChange(w.audio.applyAudioSettings).
 				Style(s.Width(s.Fill))

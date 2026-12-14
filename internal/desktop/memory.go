@@ -13,7 +13,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 // A missing counter is not a measured zero.

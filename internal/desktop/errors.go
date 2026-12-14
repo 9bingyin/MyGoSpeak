@@ -3,11 +3,11 @@ package desktop
 import (
 	"strings"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/live"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/live"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 var errorLabels = map[error]func() string{

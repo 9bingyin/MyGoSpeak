@@ -7,10 +7,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type appAudioPopoverState struct {
@@ -26,17 +26,17 @@ type appAudioPopoverState struct {
 }
 
 type audioApply struct {
-	settings storage.AudioSettings
+	settings storage.AudioConfig
 	gen      uint64
 }
 
 type audioController struct {
 	service                   AudioService
-	store                     *storage.AudioSettingsStore
 	dispatch                  func(func())
 	notifyError               func(string, error)
 	snapshot                  func() teamspeak.ServerSnapshot
 	settings                  *settingsState
+	appliedAudio              *ui.Signal[storage.AudioConfig]
 	inputDevice, outputDevice deviceSelector
 	appAudio                  appAudioPopoverState
 	deviceListGen             uint64
@@ -48,7 +48,15 @@ type audioController struct {
 }
 
 func newAudioController(settings *settingsState, dispatch func(func()), notifyError func(string, error), snapshot func() teamspeak.ServerSnapshot) audioController {
-	return audioController{settings: settings, dispatch: dispatch, notifyError: notifyError, snapshot: snapshot, inputDevice: newDeviceSelector(), outputDevice: newDeviceSelector(),
+	defaults := storage.DefaultAudioConfig()
+	return audioController{
+		settings:     settings,
+		appliedAudio: ui.NewSignal(defaults),
+		dispatch:     dispatch,
+		notifyError:  notifyError,
+		snapshot:     snapshot,
+		inputDevice:  newDeviceSelector(),
+		outputDevice: newDeviceSelector(),
 		appAudio: appAudioPopoverState{
 			open:       ui.NewSignal(false),
 			loading:    ui.NewSignal(false),
@@ -57,7 +65,7 @@ func newAudioController(settings *settingsState, dispatch func(func()), notifyEr
 			apps:       ui.NewSignalFunc([]audioengine.AudioApp(nil), nil),
 			activeID:   ui.NewSignal(""),
 			activeName: ui.NewSignal(""),
-			volume:     ui.NewSignal(storage.DefaultAudioSettings().AppAudioVolume),
+			volume:     ui.NewSignal(defaults.AppAudioVolume),
 		},
 	}
 }
@@ -69,21 +77,21 @@ func (a *audioController) close() {
 	}
 }
 
-func (w *Window) SetAudioControls(audio AudioService, store *storage.AudioSettingsStore) {
-	w.audio.setService(audio, store)
+func (w *Window) SetAudioControls(audio AudioService) {
+	w.audio.setService(audio)
 }
 
-func (a *audioController) setService(audio AudioService, store *storage.AudioSettingsStore) {
+func (a *audioController) setService(audio AudioService) {
 	if a.service != nil {
 		a.service.SetAppAudioCallback(nil)
 	}
 	a.service = audio
-	a.store = store
 	if audio == nil {
 		return
 	}
 	cur := audio.Settings().Normalized()
 	a.syncQuickAudioSignals(cur)
+	a.appliedAudio.Set(cur)
 	a.refreshAppAudioState()
 	audio.SetAppAudioCallback(func(string) {
 		a.dispatch(func() {
@@ -94,11 +102,17 @@ func (a *audioController) setService(audio AudioService, store *storage.AudioSet
 	})
 }
 
-func (a *audioController) syncQuickAudioSignals(cur storage.AudioSettings) {
-	a.inputDevice.selectedID.Set(cur.InputDeviceID)
-	a.outputDevice.selectedID.Set(cur.OutputDeviceID)
-	a.settings.inputDB.Set(gainDB(cur.InputVolume))
-	a.settings.outputDB.Set(gainDB(cur.OutputVolume))
+func (a *audioController) syncConfig(cur storage.AudioConfig) {
+	cur = cur.Normalized()
+	a.syncQuickAudioSignals(cur)
+	a.appliedAudio.Set(cur)
+}
+
+func (a *audioController) syncQuickAudioSignals(cur storage.AudioConfig) {
+	a.inputDevice.selectedID.Set(cur.InputDevice)
+	a.outputDevice.selectedID.Set(cur.OutputDevice)
+	a.settings.inputDB.Set(cur.InputGainDB)
+	a.settings.outputDB.Set(cur.OutputGainDB)
 	a.settings.noiseSuppression.Set(cur.NoiseSuppression)
 	a.settings.micLeveling.Set(cur.MicLeveling)
 	a.settings.echoCancellation.Set(cur.EchoCancellation)
@@ -108,11 +122,11 @@ func (a *audioController) syncQuickAudioSignals(cur storage.AudioSettings) {
 }
 
 func (a *audioController) applyAudioSettings() {
-	next := storage.AudioSettings{
-		InputDeviceID:    a.inputDevice.selectedID.Peek(),
-		OutputDeviceID:   a.outputDevice.selectedID.Peek(),
-		InputVolume:      linearGain(a.settings.inputDB.Peek()),
-		OutputVolume:     linearGain(a.settings.outputDB.Peek()),
+	next := storage.AudioConfig{
+		InputDevice:      a.inputDevice.selectedID.Peek(),
+		OutputDevice:     a.outputDevice.selectedID.Peek(),
+		InputGainDB:      a.settings.inputDB.Peek(),
+		OutputGainDB:     a.settings.outputDB.Peek(),
 		NoiseSuppression: a.settings.noiseSuppression.Peek(),
 		MicLeveling:      a.settings.micLeveling.Peek(),
 		EchoCancellation: a.settings.echoCancellation.Peek(),
@@ -152,16 +166,12 @@ func (a *audioController) refreshQuickAudioDevices() {
 	}()
 }
 
-func (a *audioController) enqueueAudioSettingsApply(next storage.AudioSettings) {
+func (a *audioController) enqueueAudioSettingsApply(next storage.AudioConfig) {
 	a.audioSettingsGen++
 	targetGen := a.audioSettingsGen
 
 	if a.service == nil {
-		if a.store != nil {
-			if err := a.store.Save(next); err != nil {
-				a.notifyError(locales.SaveAudioFailed(), err)
-			}
-		}
+		a.appliedAudio.Set(next)
 		return
 	}
 
@@ -175,7 +185,6 @@ func (a *audioController) enqueueAudioSettingsApply(next storage.AudioSettings) 
 	a.audioApplyMu.Unlock()
 
 	svc := a.service
-	store := a.store
 	a.audioApplyWG.Go(func() {
 		for {
 			a.audioApplyMu.Lock()
@@ -199,11 +208,9 @@ func (a *audioController) enqueueAudioSettingsApply(next storage.AudioSettings) 
 				continue
 			}
 
-			if store != nil {
-				if err := store.Save(target.settings); err != nil {
-					a.notifyError(locales.SaveAudioFailed(), err)
-				}
-			}
+			a.dispatch(func() {
+				a.appliedAudio.Set(target.settings)
+			})
 		}
 	})
 }

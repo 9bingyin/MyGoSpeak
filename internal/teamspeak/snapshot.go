@@ -8,7 +8,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.

@@ -271,7 +271,7 @@ func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinReque
 	if err != nil {
 		return err
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	local := log.gather(ctx, pc)
 	offer, err := log.offer(pc, video, audio)
 	if err != nil {
@@ -322,7 +322,7 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 	if err != nil {
 		return err
 	}
-	defer pc.Close()
+	defer func() { _ = pc.Close() }()
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		log.printf("recv RTP codec=%s payload=%d ssrc=%d", track.Codec().MimeType, track.PayloadType(), track.SSRC())
 		if track.Kind() == webrtc.RTPCodecTypeAudio {

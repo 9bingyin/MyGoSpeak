@@ -15,8 +15,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/audioengine"
 )
 
 func writeTestFrame(t testing.TB, buf *native.Buffer, samples []float32) {
@@ -223,9 +222,9 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	_ = engine.SetInputMuted(false)
 	_ = engine.SetOutputMuted(false)
 
-	measurePCM := func(name string, denoise string, leveling bool) {
+	measurePCM := func(name string, denoise audioengine.NoiseMode, leveling bool) {
 		_ = engine.SetEchoCancellation(false)
-		_ = engine.SetNoiseSuppression(audioengine.NoiseMode(denoise))
+		_ = engine.SetNoiseSuppression(denoise)
 		_ = engine.SetAutoLeveling(leveling)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
@@ -295,7 +294,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 
 	measureOpusLoopback := func(name string) {
 		_ = engine.SetEchoCancellation(false)
-		_ = engine.SetNoiseSuppression(storage.NoiseRNNoise)
+		_ = engine.SetNoiseSuppression(audioengine.NoiseRNNoise)
 		_ = engine.SetAutoLeveling(true)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
@@ -347,8 +346,8 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 		t.Log(formatLatencyStats(name, results))
 	}
 
-	measurePCM("HW Loopback: Raw OS I/O (10ms + ringbuf)", storage.NoiseOff, false)
-	measurePCM("HW Loopback: + RNNoise + Leveling", storage.NoiseRNNoise, true)
+	measurePCM("HW Loopback: Raw OS I/O (10ms + ringbuf)", audioengine.NoiseOff, false)
+	measurePCM("HW Loopback: + RNNoise + Leveling", audioengine.NoiseRNNoise, true)
 	measureOpusLoopback("HW Loopback: Full Rust (RNNoise+VAD+libopus)")
 
 	if stats, err := engine.Stats(); err == nil {

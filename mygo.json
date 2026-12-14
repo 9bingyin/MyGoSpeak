@@ -1,12 +1,26 @@
 {
   "name": "MyGoSpeak",
-  "slug": "teamspeak-client",
-  "identifier": "local.teamspeakclient",
+  "slug": "mygospeak",
+  "identifier": "io.github.9bingyin.mygospeak",
   "version": "0.1.0",
-  "main": "./cmd/teamspeak-client",
+  "publisher": "MyGoSpeak",
+  "main": "./cmd/mygospeak",
   "out": "build",
   "i18n": { "dir": "locales", "source": "zh-Hans" },
+  "windows": {
+    "installDirName": "MyGoSpeak"
+  },
   "linux": {
+    "comment": "跨平台 TeamSpeak 语音客户端",
+    "categories": ["Network", "AudioVideo", "Chat"],
+    "command": "mygospeak",
     "webview": false
+  },
+  "macos": {
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.social-networking",
+      "NSMicrophoneUsageDescription": "MyGoSpeak needs microphone access for voice channels.",
+      "NSCameraUsageDescription": "MyGoSpeak needs camera access for video sharing."
+    }
   }
 }

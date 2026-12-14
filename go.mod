@@ -1,4 +1,4 @@
-module teamspeak-client
+module mygospeak
 
 go 1.27.4
 

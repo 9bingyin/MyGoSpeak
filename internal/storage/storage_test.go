@@ -3,8 +3,10 @@ package storage
 import (
 	"bytes"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -56,30 +58,178 @@ func TestProfileStoreRoundTrip(t *testing.T) {
 	}
 }
 
-func TestLegacyPreferencesLiveSettings(t *testing.T) {
+func TestConfigStoreDefaultsPartialMergeAndRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	store := NewConfigStore(path)
+
+	got, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if got.Language != LanguageSystem ||
+		got.Appearance.Mode != ThemeModeSystem ||
+		got.Audio.NoiseSuppression != NoiseRNNoise ||
+		!got.Audio.EchoCancellation ||
+		!got.Audio.AutoLeveling ||
+		got.Audio.TargetLUFS != DefaultTargetLUFS ||
+		got.Audio.AppAudioVolume != 50 ||
+		got.Sounds.Volume != 100 ||
+		got.Live.Codec != CodecH264 {
+		t.Fatalf("unexpected defaults: %+v", got)
+	}
+
+	// Partial JSON must inherit non-zero defaults (e.g. echo_cancellation=true, sounds.volume=100).
+	partial := []byte(`{"language":"zh-Hans","appearance":{"mode":"DARK","dark_theme":"Mocha"},"audio":{"noise_suppression":"off","target_lufs":-23}}`)
+	if err := os.WriteFile(path, partial, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load partial: %v", err)
+	}
+	if merged.Language != "zh-Hans" ||
+		merged.Appearance.Mode != ThemeModeDark ||
+		merged.Appearance.DarkTheme != "mocha" ||
+		merged.Audio.NoiseSuppression != NoiseOff ||
+		merged.Audio.TargetLUFS != -23 ||
+		!merged.Audio.EchoCancellation ||
+		!merged.Audio.AutoLeveling ||
+		merged.Sounds.Volume != 100 ||
+		merged.Live.Codec != CodecH264 {
+		t.Fatalf("unexpected partial merge: %+v", merged)
+	}
+
+	merged.Privacy.ShareClientInfo = true
+	merged.Audio.InputDevice = "mic-1"
+	merged.Audio.OutputDevice = "spk-1"
+	merged.Audio.InputGainDB = -6
+	merged.Audio.OutputGainDB = 3
+	merged.Sounds.Disabled = []string{"join", "leave", "join"}
+	merged.Live.Codec = CodecH265
+	merged.Live.Backends.H265.Encoder = "libx265"
+	if err := store.Save(merged); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	reloaded, err := NewConfigStore(path).Load()
+	if err != nil {
+		t.Fatalf("Load saved: %v", err)
+	}
+	if reloaded.Audio != merged.Audio ||
+		reloaded.Privacy != merged.Privacy ||
+		reloaded.Appearance != merged.Appearance ||
+		reloaded.Live != merged.Live ||
+		!slices.Equal(reloaded.Sounds.Disabled, []string{"join", "leave"}) {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", reloaded, merged)
+	}
+}
+
+func TestConfigStoreReadOnlySymlink(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "preferences.json")
-	raw := []byte(`{"video":{"Codec":"H265","Height":1080,"Backends":[{}, {"Encoder":"libx265"}, {}]},"microphone_muted":true}`)
-	if err := os.WriteFile(path, raw, 0600); err != nil {
+	target := filepath.Join(dir, "nix-store-config.json")
+	raw := []byte("{\"language\":\"en\",\"appearance\":{\"mode\":\"dark\"}}\n")
+	if err := os.WriteFile(target, raw, 0o444); err != nil {
 		t.Fatal(err)
 	}
-	store := NewProfileStore(dir, nil)
-	prefs, err := store.LoadPreferences()
+	link := filepath.Join(dir, "config.json")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	store := NewConfigStore(link)
+	cfg, err := store.Load()
 	if err != nil {
+		t.Fatalf("Load symlink config: %v", err)
+	}
+	if !store.ReadOnly() {
+		t.Fatal("expected symlink config to be marked read-only")
+	}
+	if cfg.Language != "en" || cfg.Appearance.Mode != ThemeModeDark {
+		t.Fatalf("unexpected loaded config: %+v", cfg)
+	}
+
+	cfg.Language = "zh-Hans"
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save on read-only symlink must be a silent no-op, got: %v", err)
+	}
+	linfo, err := os.Lstat(link)
+	if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink was clobbered: info=%v err=%v", linfo, err)
+	}
+	after, err := os.ReadFile(target)
+	if err != nil || !bytes.Equal(after, raw) {
+		t.Fatalf("symlink target modified: %q, err=%v", after, err)
+	}
+}
+
+func TestConfigStoreReadFailureDoesNotOverwrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	raw := []byte("{invalid json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !prefs.MicrophoneMuted || prefs.Live.Codec != "H265" || prefs.Live.Height != 1080 || prefs.Live.Backends[1].Encoder != "libx265" {
-		t.Fatalf("legacy preferences not restored: %+v", prefs)
+	store := NewConfigStore(path)
+	if _, err := store.Load(); err == nil {
+		t.Fatal("expected Load error on invalid JSON")
 	}
-	if err := store.SavePreferences(prefs); err != nil {
-		t.Fatal(err)
+	if err := store.Save(DefaultConfig()); !errors.Is(err, ErrConfigNotLoaded) {
+		t.Fatalf("expected ErrConfigNotLoaded, got %v", err)
 	}
-	data, err := os.ReadFile(path)
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("invalid config was changed: %q, %v", got, err)
+	}
+}
+
+func TestStateStoreRoundTripAndReadFailure(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStateStore(dir)
+
+	st, err := store.Load()
 	if err != nil {
+		t.Fatalf("Load empty state: %v", err)
+	}
+	if st.MicrophoneMuted || st.SpeakerMuted || st.BookmarksCollapsed || len(st.MemberVolumes) != 0 {
+		t.Fatalf("unexpected default state: %+v", st)
+	}
+
+	want := State{
+		SidebarWidth:       412,
+		BookmarksCollapsed: true,
+		MicrophoneMuted:    true,
+		SpeakerMuted:       true,
+		MemberVolumes:      map[string]MemberVolume{"uid-1": {DB: -6, Muted: false}},
+	}
+	if err := store.Save(want); err != nil {
+		t.Fatalf("Save state: %v", err)
+	}
+	reloaded, err := NewStateStore(dir).Load()
+	if err != nil {
+		t.Fatalf("Load saved state: %v", err)
+	}
+	if reloaded.SidebarWidth != want.SidebarWidth ||
+		reloaded.BookmarksCollapsed != want.BookmarksCollapsed ||
+		reloaded.MicrophoneMuted != want.MicrophoneMuted ||
+		reloaded.SpeakerMuted != want.SpeakerMuted ||
+		!maps.Equal(reloaded.MemberVolumes, want.MemberVolumes) {
+		t.Fatalf("state round-trip mismatch: got %+v, want %+v", reloaded, want)
+	}
+
+	badDir := t.TempDir()
+	badStore := NewStateStore(badDir)
+	raw := []byte("{broken")
+	if err := os.WriteFile(filepath.Join(badDir, "state.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(data, []byte(`"video":`)) || bytes.Contains(data, []byte(`"live":`)) {
-		t.Fatalf("legacy video key changed: %s", data)
+	if _, err := badStore.Load(); err == nil {
+		t.Fatal("expected error loading invalid state.json")
+	}
+	if err := badStore.Save(want); !errors.Is(err, ErrStateNotLoaded) {
+		t.Fatalf("expected ErrStateNotLoaded, got %v", err)
+	}
+	after, err := os.ReadFile(filepath.Join(badDir, "state.json"))
+	if err != nil || !bytes.Equal(after, raw) {
+		t.Fatalf("invalid state.json was modified: %q, %v", after, err)
 	}
 }
 
@@ -149,37 +299,6 @@ func TestConcurrentProfileLoadReturnsSameIdentity(t *testing.T) {
 	}
 }
 
-func TestAudioSettingsStoreDefaultsAndRoundTrip(t *testing.T) {
-	store := NewAudioSettingsStore(t.TempDir())
-
-	got, err := store.Load()
-	if err != nil {
-		t.Fatalf("Load defaults: %v", err)
-	}
-	if got.NoiseSuppression != NoiseRNNoise || !got.AutoLeveling || got.TargetLUFS != -18 || got.AppAudioVolume != 0.5 {
-		t.Fatalf("unexpected defaults: %+v", got)
-	}
-
-	want := AudioSettings{
-		InputDeviceID:    "mic-1",
-		OutputDeviceID:   "spk-1",
-		NoiseSuppression: NoiseOff,
-		AutoLeveling:     true,
-		TargetLUFS:       -23,
-	}
-	if err := store.Save(want); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-
-	reloaded, err := store.Load()
-	if err != nil {
-		t.Fatalf("Load saved: %v", err)
-	}
-	if reloaded != want {
-		t.Fatalf("got %+v, want %+v", reloaded, want)
-	}
-}
-
 type testSecrets map[string][]byte
 
 func (s testSecrets) Get(key string) ([]byte, error)    { return s[key], nil }
@@ -220,5 +339,94 @@ func TestEncryptedProfileAndIdentityExport(t *testing.T) {
 	imported, err := ImportIdentity(path, "Imported identity")
 	if err != nil || imported.Key != id.Key || imported.Name != id.Name || imported.Nickname != id.Nickname {
 		t.Fatalf("identity round trip: %v", err)
+	}
+}
+
+func TestResolveAppDirsXDG(t *testing.T) {
+	home := t.TempDir()
+
+	defaults := resolveAppDirs("mygospeak", home, func(string) string { return "" })
+	if defaults.Config != filepath.Join(home, ".config", "mygospeak") ||
+		defaults.Data != filepath.Join(home, ".local", "share", "mygospeak") ||
+		defaults.State != filepath.Join(home, ".local", "state", "mygospeak") ||
+		defaults.Cache != filepath.Join(home, ".cache", "mygospeak") {
+		t.Fatalf("unexpected default XDG dirs: %+v", defaults)
+	}
+
+	custom := t.TempDir()
+	env := map[string]string{
+		"XDG_CONFIG_HOME": filepath.Join(custom, "cfg"),
+		"XDG_DATA_HOME":   filepath.Join(custom, "data"),
+		"XDG_STATE_HOME":  "relative/state", // Must be ignored per XDG spec.
+		"XDG_CACHE_HOME":  filepath.Join(custom, "cache"),
+	}
+	got := resolveAppDirs("mygospeak-dev", home, func(k string) string { return env[k] })
+	if got.Config != filepath.Join(custom, "cfg", "mygospeak-dev") ||
+		got.Data != filepath.Join(custom, "data", "mygospeak-dev") ||
+		got.State != filepath.Join(home, ".local", "state", "mygospeak-dev") ||
+		got.Cache != filepath.Join(custom, "cache", "mygospeak-dev") {
+		t.Fatalf("unexpected overridden XDG dirs: %+v", got)
+	}
+
+	t.Setenv("MYGOSPEAK_CONFIG", "")
+	if want := filepath.Join(got.Config, "config.json"); got.ConfigPath() != want {
+		t.Fatalf("default ConfigPath = %q, want %q", got.ConfigPath(), want)
+	}
+	t.Setenv("MYGOSPEAK_CONFIG", "relative/config.json")
+	if want := filepath.Join(got.Config, "config.json"); got.ConfigPath() != want {
+		t.Fatalf("relative MYGOSPEAK_CONFIG must be ignored: got %q", got.ConfigPath())
+	}
+	override := filepath.Join(custom, "override.json")
+	t.Setenv("MYGOSPEAK_CONFIG", override)
+	if got.ConfigPath() != override {
+		t.Fatalf("override ConfigPath = %q, want %q", got.ConfigPath(), override)
+	}
+	t.Setenv("MYGOSPEAK_CONFIG", "")
+
+	profiles := NewProfileStoreWithDirs(got, nil)
+	if _, err := profiles.Load(); err != nil {
+		t.Fatalf("Load profile in XDG dirs: %v", err)
+	}
+	if err := profiles.SavePending("owner", []byte("p")); err != nil {
+		t.Fatalf("SavePending: %v", err)
+	}
+	if err := profiles.SaveCache("owner", []byte("c")); err != nil {
+		t.Fatalf("SaveCache: %v", err)
+	}
+
+	cfgStore := NewConfigStore(got.ConfigPath())
+	if _, err := cfgStore.Load(); err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
+	if err := cfgStore.Save(DefaultConfig()); err != nil {
+		t.Fatalf("Save config: %v", err)
+	}
+
+	stateStore := NewStateStore(got.State)
+	if _, err := stateStore.Load(); err != nil {
+		t.Fatalf("Load state: %v", err)
+	}
+	if err := stateStore.Save(State{SidebarWidth: 380}); err != nil {
+		t.Fatalf("Save state: %v", err)
+	}
+	if err := stateStore.SaveSpeakerLevels([]SpeakerLevel{{LevelKey: 1, GainDB: 2}}); err != nil {
+		t.Fatalf("SaveSpeakerLevels: %v", err)
+	}
+
+	for _, file := range []string{
+		filepath.Join(got.Config, "config.json"),
+		filepath.Join(got.Data, "local.dat"),
+		filepath.Join(got.State, "state.json"),
+		filepath.Join(got.State, "speaker_levels.json"),
+	} {
+		if _, err := os.Stat(file); err != nil {
+			t.Fatalf("expected file %s: %v", file, err)
+		}
+	}
+	if matches, _ := filepath.Glob(filepath.Join(got.Data, "pending-*.dat")); len(matches) != 1 {
+		t.Fatalf("expected pending file in XDG data dir, got %v", matches)
+	}
+	if matches, _ := filepath.Glob(filepath.Join(got.Cache, "cloud-*.dat")); len(matches) != 1 {
+		t.Fatalf("expected cache file in XDG cache dir, got %v", matches)
 	}
 }

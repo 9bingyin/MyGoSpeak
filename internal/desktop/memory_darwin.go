@@ -5,7 +5,7 @@ import (
 
 	"github.com/ebitengine/purego"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 var processDetailLabel = locales.PhysicalMemory

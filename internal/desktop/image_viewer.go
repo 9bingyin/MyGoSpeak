@@ -8,7 +8,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 var viewerControls = s.Of(

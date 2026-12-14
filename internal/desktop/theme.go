@@ -3,7 +3,7 @@ package desktop
 import (
 	"cmp"
 	"runtime"
-	"slices"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/i18n"
@@ -11,10 +11,12 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/locales"
+	"mygospeak/internal/storage"
+	"mygospeak/locales"
 )
 
 type themePreset struct {
+	key    string
 	name   string
 	base   *ui.Theme
 	colors map[string]s.Color
@@ -25,20 +27,20 @@ var accentNames = [...]string{"Mauve", "Pink", "Flamingo", "Rosewater", "Red", "
 // Catppuccin palette: https://github.com/catppuccin/palette
 var lightThemes = []themePreset{
 	defaultTheme(ui.LightTheme()),
-	catppuccin("Latte", ui.LightTheme(), "#eff1f5", "#e6e9ef", "#ccd0da", "#bcc0cc", "#4c4f69", "#6c6f85",
+	catppuccin("latte", "Latte", ui.LightTheme(), "#eff1f5", "#e6e9ef", "#ccd0da", "#bcc0cc", "#4c4f69", "#6c6f85",
 		[14]string{"#8839ef", "#ea76cb", "#dd7878", "#dc8a78", "#d20f39", "#e64553", "#fe640b",
 			"#df8e1d", "#40a02b", "#179299", "#04a5e5", "#209fb5", "#1e66f5", "#7287fd"}),
 }
 
 var darkThemes = []themePreset{
 	defaultTheme(ui.DarkTheme()),
-	catppuccin("Frappé", ui.DarkTheme(), "#303446", "#292c3c", "#414559", "#51576d", "#c6d0f5", "#a5adce",
+	catppuccin("frappe", "Frappé", ui.DarkTheme(), "#303446", "#292c3c", "#414559", "#51576d", "#c6d0f5", "#a5adce",
 		[14]string{"#ca9ee6", "#f4b8e4", "#eebebe", "#f2d5cf", "#e78284", "#ea999c", "#ef9f76",
 			"#e5c890", "#a6d189", "#81c8be", "#99d1db", "#85c1dc", "#8caaee", "#babbf1"}),
-	catppuccin("Macchiato", ui.DarkTheme(), "#24273a", "#1e2030", "#363a4f", "#494d64", "#cad3f5", "#a5adcb",
+	catppuccin("macchiato", "Macchiato", ui.DarkTheme(), "#24273a", "#1e2030", "#363a4f", "#494d64", "#cad3f5", "#a5adcb",
 		[14]string{"#c6a0f6", "#f5bde6", "#f0c6c6", "#f4dbd6", "#ed8796", "#ee99a0", "#f5a97f",
 			"#eed49f", "#a6da95", "#8bd5ca", "#91d7e3", "#7dc4e4", "#8aadf4", "#b7bdf8"}),
-	catppuccin("Mocha", ui.DarkTheme(), "#1e1e2e", "#181825", "#313244", "#45475a", "#cdd6f4", "#a6adc8",
+	catppuccin("mocha", "Mocha", ui.DarkTheme(), "#1e1e2e", "#181825", "#313244", "#45475a", "#cdd6f4", "#a6adc8",
 		[14]string{"#cba6f7", "#f5c2e7", "#f2cdcd", "#f5e0dc", "#f38ba8", "#eba0ac", "#fab387",
 			"#f9e2af", "#a6e3a1", "#94e2d5", "#89dceb", "#74c7ec", "#89b4fa", "#b4befe"}),
 }
@@ -56,7 +58,7 @@ func defaultTheme(t *ui.Theme) themePreset {
 	return themePreset{base: t}
 }
 
-func catppuccin(name string, t *ui.Theme, base, mantle, surface0, surface1, text, muted string, accents [len(accentNames)]string) themePreset {
+func catppuccin(key, name string, t *ui.Theme, base, mantle, surface0, surface1, text, muted string, accents [len(accentNames)]string) themePreset {
 	colors := make(map[string]s.Color, len(accents))
 	for i, hex := range accents {
 		colors[accentNames[i]] = s.Hex(hex)
@@ -67,16 +69,47 @@ func catppuccin(name string, t *ui.Theme, base, mantle, surface0, surface1, text
 	t.Text, t.TextMuted = s.Hex(text), s.Hex(muted)
 	t.Danger, t.Warning, t.Success = colors["Red"], colors["Yellow"], colors["Green"]
 	t.InactiveAccent = t.TextMuted
-	return themePreset{name: name, base: t, colors: colors}
+	return themePreset{key: key, name: name, base: t, colors: colors}
 }
 
-func themeIndex(themes []themePreset, name string) int {
+func themeIndex(themes []themePreset, key string) int {
 	for i, theme := range themes {
-		if theme.name == name {
+		if strings.EqualFold(theme.key, key) || (theme.name != "" && strings.EqualFold(theme.name, key)) {
 			return i
 		}
 	}
 	return 0
+}
+
+func accentIndex(name string) int {
+	for i, accent := range accentNames {
+		if strings.EqualFold(accent, name) {
+			return i
+		}
+	}
+	return 0
+}
+
+func themeModeFromConfig(mode string) int {
+	switch mode {
+	case storage.ThemeModeDark:
+		return 1
+	case storage.ThemeModeLight:
+		return 2
+	default:
+		return 0
+	}
+}
+
+func themeModeToConfig(mode int) string {
+	switch mode {
+	case 1:
+		return storage.ThemeModeDark
+	case 2:
+		return storage.ThemeModeLight
+	default:
+		return storage.ThemeModeSystem
+	}
 }
 
 func (p themePreset) theme(accent int) *ui.Theme {
@@ -157,22 +190,18 @@ func (w *Window) buttonGlass() ui.Material {
 
 func (w *Window) renderSettingsAppearanceTab() {
 	tags := append([]string{""}, locales.Catalog.Languages()...)
-	var chosen string
-	if mygo.App.IsReady() {
-		chosen = mygo.App.ChosenLocale()
-		if !slices.Contains(tags, chosen) {
-			chosen = ""
-		}
-	}
-	language := ui.NewSignal(chosen)
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 		ui.Text(locales.Language()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.SelectNamed(language, tags, func(tag string) string {
+		ui.SelectNamed(w.language, tags, func(tag string) string {
 			if tag == "" {
 				return locales.System()
 			}
 			return cmp.Or(i18n.Autonym(tag), tag)
-		}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() { mygo.App.SetLocale(language.Peek()) })
+		}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() {
+			if mygo.App.IsReady() {
+				mygo.App.SetLocale(w.language.Peek())
+			}
+		})
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 		ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))

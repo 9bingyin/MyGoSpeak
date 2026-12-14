@@ -9,7 +9,7 @@ import (
 
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/internal/liveengine"
+	"mygospeak/internal/liveengine"
 )
 
 const (

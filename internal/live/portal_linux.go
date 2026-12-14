@@ -9,7 +9,7 @@ import (
 	"github.com/godbus/dbus/v5"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 func pickPortal(ctx context.Context, src Source) (selected Source, release func(), err error) {
@@ -19,7 +19,7 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 	}
 	defer func() {
 		if release == nil {
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 	const desktop = "org.freedesktop.portal.Desktop"
@@ -119,5 +119,5 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		src.Name = locales.WindowShare()
 	}
 	src.Pick = nil
-	return src, func() { conn.Close() }, nil
+	return src, func() { _ = conn.Close() }, nil
 }

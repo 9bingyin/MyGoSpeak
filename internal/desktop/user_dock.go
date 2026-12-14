@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 const dockIconSize = 18

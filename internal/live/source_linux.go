@@ -11,7 +11,7 @@ import (
 	"github.com/jezek/xgb/randr"
 	"github.com/jezek/xgb/xproto"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 func Sources(kind stream.Source) ([]Source, error) {

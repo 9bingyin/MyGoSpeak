@@ -1,4 +1,4 @@
-# TeamSpeak 客户端功能清单（基于 `teamspeak-go v1.0.0-beta.28` 全量能力）
+# MyGoSpeak 功能清单（基于 `teamspeak-go v1.0.0-beta.28` 全量能力）
 
 本文档按功能层级完整梳理 `github.com/honeybbq/teamspeak-go@v1.0.0-beta.28`（当前使用自维护分支 `github.com/9bingyin/teamspeak-go`）提供的全部能力，并对照当前桌面客户端状态标注进度：
 

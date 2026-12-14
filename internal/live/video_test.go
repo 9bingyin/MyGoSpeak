@@ -11,7 +11,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
-	"teamspeak-client/internal/liveengine"
+	"mygospeak/internal/liveengine"
 )
 
 func TestMain(m *testing.M) {
@@ -103,7 +103,7 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 
 	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
 		Codec:   H264,
@@ -112,7 +112,7 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dec.Close()
+	defer func() { _ = dec.Close() }()
 
 	pktzr := newVideoPacketizer(H264)
 	reasm := newVideoReassembler(H264)
@@ -206,7 +206,7 @@ func TestH264KeyframeOnRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 
 	bgra := make([]byte, 320*180*4)
 	keyframes := 0
@@ -320,7 +320,7 @@ func TestVideoDynamicResize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer enc.Close()
+	defer func() { _ = enc.Close() }()
 
 	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
 		Codec:   H264,
@@ -329,7 +329,7 @@ func TestVideoDynamicResize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dec.Close()
+	defer func() { _ = dec.Close() }()
 
 	sizes := [][2]int{{321, 181}, {322, 182}, {321, 182}, {320, 180}, {160, 160}, {240, 320}}
 	for idx, sz := range sizes {
@@ -460,7 +460,7 @@ func TestTS6AnswerMatchesOfferVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
+	defer func() { _ = sender.Close() }()
 	if _, err := sender.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionSendonly}); err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +476,7 @@ func TestTS6AnswerMatchesOfferVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer viewer.Close()
+	defer func() { _ = viewer.Close() }()
 	for _, version := range []uint64{2, 3} {
 		request.Origin.SessionVersion = version
 		wire, err := request.Marshal()
@@ -537,7 +537,7 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() {
-				sender.Close()
+				_ = sender.Close()
 				if video.viewers != [2]int{} {
 					t.Errorf("viewers after close: %v", video.viewers)
 				}
@@ -546,7 +546,7 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 				t.Fatal(err)
 			}
 			viewer := h264Viewer(t, tc.profile)
-			defer viewer.Close()
+			defer func() { _ = viewer.Close() }()
 			got := make(chan *webrtc.TrackRemote, 1)
 			viewer.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { got <- track })
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -635,7 +635,7 @@ func h264Viewer(t *testing.T, profile string) *webrtc.PeerConnection {
 	}
 	for _, kind := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
 		if _, err := pc.AddTransceiverFromKind(kind, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
-			pc.Close()
+			_ = pc.Close()
 			t.Fatal(err)
 		}
 	}

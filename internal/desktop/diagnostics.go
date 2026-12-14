@@ -11,10 +11,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 const (
@@ -197,7 +197,7 @@ func (w *Window) renderVoiceStats() {
 	}
 	ui.OnCleanup(func() { w.notifyError(locales.DisableDiagnosticsFailed(), audio.SetDiagnostics(false)) })
 	type voiceSample struct {
-		settings storage.AudioSettings
+		settings storage.AudioConfig
 		stats    audioengine.Stats
 		err      error
 	}
@@ -251,7 +251,7 @@ func (w *Window) renderVoiceStats() {
 				})
 				metricRow(locales.TargetLoudness(), func() string { return fmt.Sprintf("%.0f LUFS", sample().settings.TargetLUFS) })
 				metricRow(locales.AverageGain(), func() string { return decibels(sample().stats.MeanGainDB, "dB") })
-				metricRow(locales.OutputVolume(), func() string { return gainLabel(gainDB(sample().settings.OutputVolume)) })
+				metricRow(locales.OutputVolume(), func() string { return gainLabel(sample().settings.OutputGainDB) })
 			})
 			metricPanel(locales.AudioPackets(), func() {
 				metricRow(locales.JitterBuffer(), func() string {

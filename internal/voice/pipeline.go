@@ -11,8 +11,8 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
-	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/storage"
+	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
 )
 
 const (
@@ -47,11 +47,17 @@ type activeRun struct {
 	unsubscribe func()
 }
 
+// SpeakerLevelStore persists learned per-speaker loudness calibration.
+type SpeakerLevelStore interface {
+	LoadSpeakerLevels() ([]storage.SpeakerLevel, error)
+	SaveSpeakerLevels([]storage.SpeakerLevel) error
+}
+
 // Pipeline bridges compressed TeamSpeak Opus packets with the Rust audioengine,
 // keeping all PCM DSP, RNNoise VAD, libopus coding, and mixing inside Rust.
 type Pipeline struct {
 	engine      audioengine.Engine
-	store       *storage.AudioSettingsStore
+	store       SpeakerLevelStore
 	savedLevels []audioengine.SpeakerLevel
 
 	micMuted     bool
@@ -68,7 +74,7 @@ type Pipeline struct {
 	speakingPubMu sync.Mutex
 
 	mu               sync.Mutex
-	settings         storage.AudioSettings
+	settings         storage.AudioConfig
 	run              *activeRun
 	onSpeaking       func(map[ts.ClientID]bool)
 	onError          func(error)
@@ -83,14 +89,14 @@ type Pipeline struct {
 }
 
 // NewPipeline creates a voice Pipeline backed by a non-nil audioengine.Engine.
-func NewPipeline(engine audioengine.Engine, store *storage.AudioSettingsStore) *Pipeline {
+func NewPipeline(engine audioengine.Engine, store SpeakerLevelStore) *Pipeline {
 	if engine == nil {
 		panic("voice.NewPipeline requires a non-nil audioengine.Engine")
 	}
 	p := &Pipeline{
 		engine:          engine,
 		store:           store,
-		settings:        storage.DefaultAudioSettings(),
+		settings:        storage.DefaultAudioConfig(),
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 	}

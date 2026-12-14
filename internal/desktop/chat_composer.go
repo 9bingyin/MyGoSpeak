@@ -15,9 +15,9 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	_ "golang.org/x/image/webp"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/teamspeak"
-	"teamspeak-client/locales"
+	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/teamspeak"
+	"mygospeak/locales"
 )
 
 type draftImage struct {
@@ -62,7 +62,7 @@ func (w *Window) prepareImage(path string, data []byte) {
 			var file *os.File
 			file, err = os.Open(path)
 			if err == nil {
-				defer file.Close()
+				defer func() { _ = file.Close() }()
 				data, err = io.ReadAll(io.LimitReader(file, myteamspeak.MaxImageBytes+1))
 			}
 		}

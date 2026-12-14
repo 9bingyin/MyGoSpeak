@@ -10,7 +10,7 @@ import (
 	"time"
 	"unicode"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 // UserTag uses the service-issued public identifier token, never the login session.

@@ -15,7 +15,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
-	"teamspeak-client/locales"
+	"mygospeak/locales"
 )
 
 // Keep the original wire fields, including repeated and unknown settings, when editing an item.
@@ -182,7 +182,7 @@ func fetchMessage(req *http.Request) (message, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return readMessage(resp.Body)

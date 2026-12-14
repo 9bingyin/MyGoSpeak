@@ -73,16 +73,34 @@ type SecretStore interface {
 
 // ProfileStore keeps the local identities and their bookmarks in one atomic file.
 type ProfileStore struct {
-	mu      sync.Mutex
-	path    string
-	secrets SecretStore
-	keyID   string
-	aead    cipher.AEAD
-	loaded  bool
+	mu         sync.Mutex
+	path       string
+	pendingDir string
+	cacheDir   string
+	secrets    SecretStore
+	keyID      string
+	aead       cipher.AEAD
+	loaded     bool
 }
 
 func NewProfileStore(dir string, secrets SecretStore) *ProfileStore {
-	return &ProfileStore{path: filepath.Join(dir, "local.dat"), secrets: secrets}
+	return &ProfileStore{
+		path:       filepath.Join(dir, "local.dat"),
+		pendingDir: dir,
+		cacheDir:   dir,
+		secrets:    secrets,
+	}
+}
+
+// NewProfileStoreWithDirs stores identities and pending sync drafts in Data
+// and rebuildable cloud caches in Cache.
+func NewProfileStoreWithDirs(dirs AppDirs, secrets SecretStore) *ProfileStore {
+	return &ProfileStore{
+		path:       filepath.Join(dirs.Data, "local.dat"),
+		pendingDir: dirs.Data,
+		cacheDir:   dirs.Cache,
+		secrets:    secrets,
+	}
 }
 
 func (s *ProfileStore) setKey(name string, key []byte) error {
@@ -187,24 +205,24 @@ func (s *ProfileStore) write(p Profile, create bool) error {
 	return writeFile(s.path, data, create)
 }
 
-func (s *ProfileStore) accountPath(kind, owner string) string {
-	return filepath.Join(filepath.Dir(s.path), fmt.Sprintf("%s-%x.dat", kind, sha256.Sum256([]byte(owner))))
+func accountPath(dir, kind, owner string) string {
+	return filepath.Join(dir, fmt.Sprintf("%s-%x.dat", kind, sha256.Sum256([]byte(owner))))
 }
 
 func (s *ProfileStore) SavePending(owner string, data []byte) error {
-	return saveAccountFile(s.accountPath("pending", owner), data)
+	return saveAccountFile(accountPath(s.pendingDir, "pending", owner), data)
 }
 
 func (s *ProfileStore) LoadPending(owner string) ([]byte, error) {
-	return loadAccountFile(s.accountPath("pending", owner))
+	return loadAccountFile(accountPath(s.pendingDir, "pending", owner))
 }
 
 func (s *ProfileStore) SaveCache(owner string, data []byte) error {
-	return saveAccountFile(s.accountPath("cloud", owner), data)
+	return saveAccountFile(accountPath(s.cacheDir, "cloud", owner), data)
 }
 
 func (s *ProfileStore) LoadCache(owner string) ([]byte, error) {
-	return loadAccountFile(s.accountPath("cloud", owner))
+	return loadAccountFile(accountPath(s.cacheDir, "cloud", owner))
 }
 
 func saveAccountFile(path string, data []byte) error {
