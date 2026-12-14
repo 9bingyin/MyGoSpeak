@@ -318,7 +318,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			open:             ui.NewSignal(false),
 			activeTab:        ui.NewSignal(settingsTabVoice),
 			shareClientInfo:  ui.NewSignal(false),
-			debugSection:     ui.NewSignal(debugMetrics),
+			debugSection:     ui.NewSignal(debugConnection),
 			searchQuery:      ui.NewSignal(""),
 			inputDB:          ui.NewSignal(gainDB(defaults.InputVolume)),
 			outputDB:         ui.NewSignal(gainDB(defaults.OutputVolume)),
@@ -842,7 +842,7 @@ func (w *Window) closeQuickAudioPopovers() {
 }
 
 func (w *Window) openSettings() {
-	w.settings.debugSection.Set(debugMetrics)
+	w.settings.debugSection.Set(debugConnection)
 	w.showSettings(settingsTabVoice)
 }
 

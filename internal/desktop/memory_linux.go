@@ -10,17 +10,32 @@ import (
 
 var processDetailLabel = locales.AnonymousMemory
 
-func processMemory(pid int) (resident, anonymous uint64) {
-	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+func processMemory(pid int) processUsage {
+	// smaps_rollup walks the mappings; /proc/PID/status uses approximate RSS counters.
+	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/smaps_rollup")
 	if err != nil {
-		return 0, 0
+		return processUsage{}
 	}
-	status := string(data)
-	read := func(key string) uint64 {
-		_, rest, _ := strings.Cut(status, "\n"+key+":")
-		value, _, _ := strings.Cut(rest, " kB")
-		kb, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 64)
-		return kb * 1024
+	var usage processUsage
+	for line := range strings.Lines(string(data)) {
+		key, value, _ := strings.Cut(line, ":")
+		if key != "Rss" && key != "Anonymous" {
+			continue
+		}
+		fields := strings.Fields(value)
+		if len(fields) != 2 || fields[1] != "kB" {
+			continue
+		}
+		kb, err := strconv.ParseUint(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		bytes := kb * 1024
+		if key == "Rss" {
+			usage.resident = &bytes
+		} else {
+			usage.detail = &bytes
+		}
 	}
-	return read("VmRSS"), read("RssAnon")
+	return usage
 }

@@ -13,13 +13,13 @@ var processDetailLabel = locales.PrivateMemory
 
 var getProcessMemoryInfo = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
 
-func processMemory(pid int) (resident, private uint64) {
+func processMemory(pid int) processUsage {
 	process := windows.CurrentProcess()
 	if pid != os.Getpid() {
 		var err error
 		process, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 		if err != nil {
-			return 0, 0
+			return processUsage{}
 		}
 		defer windows.CloseHandle(process)
 	}
@@ -32,12 +32,23 @@ func processMemory(pid int) (resident, private uint64) {
 		privateWorkingSet                    uintptr
 		sharedCommit                         uint64
 	}
+	// Some older systems accept the larger buffer but fill only EX.
+	const missing = ^uintptr(0)
+	counters.privateWorkingSet = missing
 	for _, size := range []uintptr{unsafe.Sizeof(counters), unsafe.Offsetof(counters.privateWorkingSet)} {
 		counters.size = uint32(size)
 		ok, _, _ := getProcessMemoryInfo.Call(uintptr(process), uintptr(unsafe.Pointer(&counters)), size)
 		if ok != 0 {
-			return uint64(counters.workingSet), uint64(counters.privateWorkingSet)
+			usage := processUsage{
+				resident: new(uint64(counters.workingSet)),
+				peak:     new(uint64(counters.peak)),
+				commit:   new(uint64(counters.privateUsage)),
+			}
+			if size == unsafe.Sizeof(counters) && counters.privateWorkingSet != missing {
+				usage.detail = new(uint64(counters.privateWorkingSet))
+			}
+			return usage
 		}
 	}
-	return 0, 0
+	return processUsage{}
 }

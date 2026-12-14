@@ -16,7 +16,6 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/liveengine"
-	"teamspeak-client/locales"
 )
 
 const (
@@ -236,18 +235,6 @@ func MediaStats() (active int, peers int64, lastCleanup time.Time) {
 	mediaMetrics.Lock()
 	defer mediaMetrics.Unlock()
 	return len(mediaMetrics.workers), activePeers.Load(), mediaMetrics.lastCleanup
-}
-
-func EngineStatus() string {
-	mediaMetrics.Lock()
-	defer mediaMetrics.Unlock()
-	if len(mediaMetrics.workers) == 0 {
-		return locales.MediaIdle()
-	}
-	if mediaMetrics.lastBackend != "" {
-		return locales.MediaActive(mediaMetrics.lastBackend)
-	}
-	return locales.MediaRunning()
 }
 
 // Local in-process liveengine singleton, used only inside the media worker subprocess

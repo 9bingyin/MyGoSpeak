@@ -70,13 +70,13 @@ func (msgs Messages) Acceleration() string {
 	return Catalog.Format(msgs.locale, "acceleration", nil)
 }
 
-// AccelerationHint says "自动模式下优先用显卡，不可用时改用软件"
+// AccelerationHint says "自动模式下优先用显卡处理视频"
 // in the language the app shows.
 func AccelerationHint() string {
 	return i18n.Say(func(l string) string { return In(l).AccelerationHint() })
 }
 
-// AccelerationHint says "自动模式下优先用显卡，不可用时改用软件"
+// AccelerationHint says "自动模式下优先用显卡处理视频"
 // in the language of msgs.
 func (msgs Messages) AccelerationHint() string {
 	return Catalog.Format(msgs.locale, "accelerationHint", nil)
@@ -430,13 +430,13 @@ func (msgs Messages) AppsFailed(error string) string {
 	return Catalog.Format(msgs.locale, "appsFailed", map[string]any{"error": error})
 }
 
-// Artwork says "服务器头像与图标像素"
+// Artwork says "头像与图标"
 // in the language the app shows.
 func Artwork() string {
 	return i18n.Say(func(l string) string { return In(l).Artwork() })
 }
 
-// Artwork says "服务器头像与图标像素"
+// Artwork says "头像与图标"
 // in the language of msgs.
 func (msgs Messages) Artwork() string {
 	return Catalog.Format(msgs.locale, "artwork", nil)
@@ -452,6 +452,30 @@ func AttachmentCode(code int) string {
 // in the language of msgs.
 func (msgs Messages) AttachmentCode(code int) string {
 	return Catalog.Format(msgs.locale, "attachmentCode", map[string]any{"code": code})
+}
+
+// AudioAppProbe says "音频应用探测"
+// in the language the app shows.
+func AudioAppProbe() string {
+	return i18n.Say(func(l string) string { return In(l).AudioAppProbe() })
+}
+
+// AudioAppProbe says "音频应用探测"
+// in the language of msgs.
+func (msgs Messages) AudioAppProbe() string {
+	return Catalog.Format(msgs.locale, "audioAppProbe", nil)
+}
+
+// AudioDeviceStats says "音频设备事件"
+// in the language the app shows.
+func AudioDeviceStats() string {
+	return i18n.Say(func(l string) string { return In(l).AudioDeviceStats() })
+}
+
+// AudioDeviceStats says "音频设备事件"
+// in the language of msgs.
+func (msgs Messages) AudioDeviceStats() string {
+	return Catalog.Format(msgs.locale, "audioDeviceStats", nil)
 }
 
 // AudioKbps says "音频码率 (Kbps)"
@@ -476,6 +500,18 @@ func AudioNotReady() string {
 // in the language of msgs.
 func (msgs Messages) AudioNotReady() string {
 	return Catalog.Format(msgs.locale, "audioNotReady", nil)
+}
+
+// AudioPackets says "语音收包"
+// in the language the app shows.
+func AudioPackets() string {
+	return i18n.Say(func(l string) string { return In(l).AudioPackets() })
+}
+
+// AudioPackets says "语音收包"
+// in the language of msgs.
+func (msgs Messages) AudioPackets() string {
+	return Catalog.Format(msgs.locale, "audioPackets", nil)
 }
 
 // AudioSettings says "音频设置"
@@ -550,13 +586,13 @@ func (msgs Messages) AutomaticGain() string {
 	return Catalog.Format(msgs.locale, "automaticGain", nil)
 }
 
-// AutomaticGainHint says "先自动调节，再应用手动增益"
+// AutomaticGainHint says "减少你说话时的音量起伏"
 // in the language the app shows.
 func AutomaticGainHint() string {
 	return i18n.Say(func(l string) string { return In(l).AutomaticGainHint() })
 }
 
-// AutomaticGainHint says "先自动调节，再应用手动增益"
+// AutomaticGainHint says "减少你说话时的音量起伏"
 // in the language of msgs.
 func (msgs Messages) AutomaticGainHint() string {
 	return Catalog.Format(msgs.locale, "automaticGainHint", nil)
@@ -574,13 +610,13 @@ func (msgs Messages) AvailableBadges() string {
 	return Catalog.Format(msgs.locale, "availableBadges", nil)
 }
 
-// AverageGain says "语音平均增益"
+// AverageGain says "平均增益"
 // in the language the app shows.
 func AverageGain() string {
 	return i18n.Say(func(l string) string { return In(l).AverageGain() })
 }
 
-// AverageGain says "语音平均增益"
+// AverageGain says "平均增益"
 // in the language of msgs.
 func (msgs Messages) AverageGain() string {
 	return Catalog.Format(msgs.locale, "averageGain", nil)
@@ -946,13 +982,13 @@ func (msgs Messages) Balance() string {
 	return Catalog.Format(msgs.locale, "balance", nil)
 }
 
-// BalanceHint says "不影响立体声共享"
+// BalanceHint says "让不同成员的说话音量更接近"
 // in the language the app shows.
 func BalanceHint() string {
 	return i18n.Say(func(l string) string { return In(l).BalanceHint() })
 }
 
-// BalanceHint says "不影响立体声共享"
+// BalanceHint says "让不同成员的说话音量更接近"
 // in the language of msgs.
 func (msgs Messages) BalanceHint() string {
 	return Catalog.Format(msgs.locale, "balanceHint", nil)
@@ -1018,13 +1054,13 @@ func (msgs Messages) BookmarksIdentities() string {
 	return Catalog.Format(msgs.locale, "bookmarksIdentities", nil)
 }
 
-// Buffers says "内容与缓冲区"
+// Buffers says "内容数据量"
 // in the language the app shows.
 func Buffers() string {
 	return i18n.Say(func(l string) string { return In(l).Buffers() })
 }
 
-// Buffers says "内容与缓冲区"
+// Buffers says "内容数据量"
 // in the language of msgs.
 func (msgs Messages) Buffers() string {
 	return Catalog.Format(msgs.locale, "buffers", nil)
@@ -1150,25 +1186,25 @@ func (msgs Messages) CannotWatch() string {
 	return Catalog.Format(msgs.locale, "cannotWatch", nil)
 }
 
-// CaptureDrops says "采集丢帧"
+// CaptureDrops says "采集丢弃"
 // in the language the app shows.
 func CaptureDrops() string {
 	return i18n.Say(func(l string) string { return In(l).CaptureDrops() })
 }
 
-// CaptureDrops says "采集丢帧"
+// CaptureDrops says "采集丢弃"
 // in the language of msgs.
 func (msgs Messages) CaptureDrops() string {
 	return Catalog.Format(msgs.locale, "captureDrops", nil)
 }
 
-// CaptureErrors says "采集流错误"
+// CaptureErrors says "输入流错误"
 // in the language the app shows.
 func CaptureErrors() string {
 	return i18n.Say(func(l string) string { return In(l).CaptureErrors() })
 }
 
-// CaptureErrors says "采集流错误"
+// CaptureErrors says "输入流错误"
 // in the language of msgs.
 func (msgs Messages) CaptureErrors() string {
 	return Catalog.Format(msgs.locale, "captureErrors", nil)
@@ -1234,13 +1270,13 @@ func (msgs Messages) Channels() string {
 	return Catalog.Format(msgs.locale, "channels", nil)
 }
 
-// ChatFiles says "聊天原图文件"
+// ChatFiles says "聊天原图"
 // in the language the app shows.
 func ChatFiles() string {
 	return i18n.Say(func(l string) string { return In(l).ChatFiles() })
 }
 
-// ChatFiles says "聊天原图文件"
+// ChatFiles says "聊天原图"
 // in the language of msgs.
 func (msgs Messages) ChatFiles() string {
 	return Catalog.Format(msgs.locale, "chatFiles", nil)
@@ -1282,13 +1318,13 @@ func (msgs Messages) CheckingCodecs() string {
 	return Catalog.Format(msgs.locale, "checkingCodecs", nil)
 }
 
-// ChooseApps says "选择应用，或关闭音频共享"
+// ChooseApps says "请选择应用或关闭音频共享"
 // in the language the app shows.
 func ChooseApps() string {
 	return i18n.Say(func(l string) string { return In(l).ChooseApps() })
 }
 
-// ChooseApps says "选择应用，或关闭音频共享"
+// ChooseApps says "请选择应用或关闭音频共享"
 // in the language of msgs.
 func (msgs Messages) ChooseApps() string {
 	return Catalog.Format(msgs.locale, "chooseApps", nil)
@@ -1702,6 +1738,18 @@ func (msgs Messages) ConnectingTo(server string) string {
 	return Catalog.Format(msgs.locale, "connectingTo", map[string]any{"server": server})
 }
 
+// Connection says "连接与直播"
+// in the language the app shows.
+func Connection() string {
+	return i18n.Say(func(l string) string { return In(l).Connection() })
+}
+
+// Connection says "连接与直播"
+// in the language of msgs.
+func (msgs Messages) Connection() string {
+	return Catalog.Format(msgs.locale, "connection", nil)
+}
+
 // ConnectionError says "连接失败：{error}"
 // in the language the app shows.
 func ConnectionError(error string) string {
@@ -1870,25 +1918,25 @@ func (msgs Messages) Deafen() string {
 	return Catalog.Format(msgs.locale, "deafen", nil)
 }
 
-// Debug says "调试"
+// Debug says "诊断"
 // in the language the app shows.
 func Debug() string {
 	return i18n.Say(func(l string) string { return In(l).Debug() })
 }
 
-// Debug says "调试"
+// Debug says "诊断"
 // in the language of msgs.
 func (msgs Messages) Debug() string {
 	return Catalog.Format(msgs.locale, "debug", nil)
 }
 
-// DebugSearch says "诊断 连接 网络 日志 音频 降噪 回声 平衡 内存 直播 管线 GC debug logs memory"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 GC debug logs memory"
 // in the language the app shows.
 func DebugSearch() string {
 	return i18n.Say(func(l string) string { return In(l).DebugSearch() })
 }
 
-// DebugSearch says "诊断 连接 网络 日志 音频 降噪 回声 平衡 内存 直播 管线 GC debug logs memory"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 GC debug logs memory"
 // in the language of msgs.
 func (msgs Messages) DebugSearch() string {
 	return Catalog.Format(msgs.locale, "debugSearch", nil)
@@ -2098,13 +2146,13 @@ func (msgs Messages) Details() string {
 	return Catalog.Format(msgs.locale, "details", nil)
 }
 
-// DeviceProbe says "设备与编码器探测"
+// DeviceProbe says "编解码器探测"
 // in the language the app shows.
 func DeviceProbe() string {
 	return i18n.Say(func(l string) string { return In(l).DeviceProbe() })
 }
 
-// DeviceProbe says "设备与编码器探测"
+// DeviceProbe says "编解码器探测"
 // in the language of msgs.
 func (msgs Messages) DeviceProbe() string {
 	return Catalog.Format(msgs.locale, "deviceProbe", nil)
@@ -2134,13 +2182,13 @@ func (msgs Messages) DeviceVolume(device string) string {
 	return Catalog.Format(msgs.locale, "deviceVolume", map[string]any{"device": device})
 }
 
-// DirectHint says "观众直接连接到你的设备"
+// DirectHint says "直连的观众可能看到你的 IP 地址"
 // in the language the app shows.
 func DirectHint() string {
 	return i18n.Say(func(l string) string { return In(l).DirectHint() })
 }
 
-// DirectHint says "观众直接连接到你的设备"
+// DirectHint says "直连的观众可能看到你的 IP 地址"
 // in the language of msgs.
 func (msgs Messages) DirectHint() string {
 	return Catalog.Format(msgs.locale, "directHint", nil)
@@ -2156,6 +2204,18 @@ func DirectP2P() string {
 // in the language of msgs.
 func (msgs Messages) DirectP2P() string {
 	return Catalog.Format(msgs.locale, "directP2P", nil)
+}
+
+// DisableDiagnosticsFailed says "关闭音频诊断失败"
+// in the language the app shows.
+func DisableDiagnosticsFailed() string {
+	return i18n.Say(func(l string) string { return In(l).DisableDiagnosticsFailed() })
+}
+
+// DisableDiagnosticsFailed says "关闭音频诊断失败"
+// in the language of msgs.
+func (msgs Messages) DisableDiagnosticsFailed() string {
+	return Catalog.Format(msgs.locale, "disableDiagnosticsFailed", nil)
 }
 
 // DisableFirst says "请先取消{states}"
@@ -2254,16 +2314,28 @@ func (msgs Messages) DownloadCode(code int) string {
 	return Catalog.Format(msgs.locale, "downloadCode", map[string]any{"code": code})
 }
 
-// DraftImage says "待发送图片"
+// DraftImage says "待发送文件"
 // in the language the app shows.
 func DraftImage() string {
 	return i18n.Say(func(l string) string { return In(l).DraftImage() })
 }
 
-// DraftImage says "待发送图片"
+// DraftImage says "待发送文件"
 // in the language of msgs.
 func (msgs Messages) DraftImage() string {
 	return Catalog.Format(msgs.locale, "draftImage", nil)
+}
+
+// DraftPreview says "待发送预览图"
+// in the language the app shows.
+func DraftPreview() string {
+	return i18n.Say(func(l string) string { return In(l).DraftPreview() })
+}
+
+// DraftPreview says "待发送预览图"
+// in the language of msgs.
+func (msgs Messages) DraftPreview() string {
+	return Catalog.Format(msgs.locale, "draftPreview", nil)
 }
 
 // DropToRemove says "拖到这里摘下"
@@ -2506,18 +2578,6 @@ func (msgs Messages) EndStream() string {
 	return Catalog.Format(msgs.locale, "endStream", nil)
 }
 
-// EngineTotals says "引擎累计"
-// in the language the app shows.
-func EngineTotals() string {
-	return i18n.Say(func(l string) string { return In(l).EngineTotals() })
-}
-
-// EngineTotals says "引擎累计"
-// in the language of msgs.
-func (msgs Messages) EngineTotals() string {
-	return Catalog.Format(msgs.locale, "engineTotals", nil)
-}
-
 // ErrorDetail says "{title}：{error}"
 // in the language the app shows.
 func ErrorDetail(title string, error string) string {
@@ -2650,13 +2710,13 @@ func (msgs Messages) Fair() string {
 	return Catalog.Format(msgs.locale, "fair", nil)
 }
 
-// Fec says "累计纠错 (FEC)"
+// Fec says "前向纠错 (FEC)"
 // in the language the app shows.
 func Fec() string {
 	return i18n.Say(func(l string) string { return In(l).Fec() })
 }
 
-// Fec says "累计纠错 (FEC)"
+// Fec says "前向纠错 (FEC)"
 // in the language of msgs.
 func (msgs Messages) Fec() string {
 	return Catalog.Format(msgs.locale, "fec", nil)
@@ -2758,25 +2818,37 @@ func (msgs Messages) GcCount() string {
 	return Catalog.Format(msgs.locale, "gcCount", nil)
 }
 
-// GoHeap says "Go 堆已用"
+// GoHeap says "Go 堆对象"
 // in the language the app shows.
 func GoHeap() string {
 	return i18n.Say(func(l string) string { return In(l).GoHeap() })
 }
 
-// GoHeap says "Go 堆已用"
+// GoHeap says "Go 堆对象"
 // in the language of msgs.
 func (msgs Messages) GoHeap() string {
 	return Catalog.Format(msgs.locale, "goHeap", nil)
 }
 
-// GoMemory says "Go 管理内存"
+// GoMapped says "Go 映射总量"
+// in the language the app shows.
+func GoMapped() string {
+	return i18n.Say(func(l string) string { return In(l).GoMapped() })
+}
+
+// GoMapped says "Go 映射总量"
+// in the language of msgs.
+func (msgs Messages) GoMapped() string {
+	return Catalog.Format(msgs.locale, "goMapped", nil)
+}
+
+// GoMemory says "Go 物理内存"
 // in the language the app shows.
 func GoMemory() string {
 	return i18n.Say(func(l string) string { return In(l).GoMemory() })
 }
 
-// GoMemory says "Go 管理内存"
+// GoMemory says "Go 物理内存"
 // in the language of msgs.
 func (msgs Messages) GoMemory() string {
 	return Catalog.Format(msgs.locale, "goMemory", nil)
@@ -2794,6 +2866,18 @@ func (msgs Messages) GoRuntime() string {
 	return Catalog.Format(msgs.locale, "goRuntime", nil)
 }
 
+// GoStacks says "协程栈"
+// in the language the app shows.
+func GoStacks() string {
+	return i18n.Say(func(l string) string { return In(l).GoStacks() })
+}
+
+// GoStacks says "协程栈"
+// in the language of msgs.
+func (msgs Messages) GoStacks() string {
+	return Catalog.Format(msgs.locale, "goStacks", nil)
+}
+
 // Good says "良好"
 // in the language the app shows.
 func Good() string {
@@ -2804,6 +2888,30 @@ func Good() string {
 // in the language of msgs.
 func (msgs Messages) Good() string {
 	return Catalog.Format(msgs.locale, "good", nil)
+}
+
+// Goroutines says "协程数"
+// in the language the app shows.
+func Goroutines() string {
+	return i18n.Say(func(l string) string { return In(l).Goroutines() })
+}
+
+// Goroutines says "协程数"
+// in the language of msgs.
+func (msgs Messages) Goroutines() string {
+	return Catalog.Format(msgs.locale, "goroutines", nil)
+}
+
+// HeapFree says "未归还的空闲页"
+// in the language the app shows.
+func HeapFree() string {
+	return i18n.Say(func(l string) string { return In(l).HeapFree() })
+}
+
+// HeapFree says "未归还的空闲页"
+// in the language of msgs.
+func (msgs Messages) HeapFree() string {
+	return Catalog.Format(msgs.locale, "heapFree", nil)
 }
 
 // HideSounds says "收起 {count, plural, other {# 个音效}}"
@@ -3322,13 +3430,13 @@ func (msgs Messages) ItemConflict() string {
 	return Catalog.Format(msgs.locale, "itemConflict", nil)
 }
 
-// JitterBuffer says "抖动缓冲"
+// JitterBuffer says "最大抖动缓冲目标"
 // in the language the app shows.
 func JitterBuffer() string {
 	return i18n.Say(func(l string) string { return In(l).JitterBuffer() })
 }
 
-// JitterBuffer says "抖动缓冲"
+// JitterBuffer says "最大抖动缓冲目标"
 // in the language of msgs.
 func (msgs Messages) JitterBuffer() string {
 	return Catalog.Format(msgs.locale, "jitterBuffer", nil)
@@ -3466,13 +3574,13 @@ func (msgs Messages) Language() string {
 	return Catalog.Format(msgs.locale, "language", nil)
 }
 
-// LastCleanup says "上次媒体清理"
+// LastCleanup says "上次全部退出"
 // in the language the app shows.
 func LastCleanup() string {
 	return i18n.Say(func(l string) string { return In(l).LastCleanup() })
 }
 
-// LastCleanup says "上次媒体清理"
+// LastCleanup says "上次全部退出"
 // in the language of msgs.
 func (msgs Messages) LastCleanup() string {
 	return Catalog.Format(msgs.locale, "lastCleanup", nil)
@@ -3706,13 +3814,13 @@ func (msgs Messages) LocallyMuted() string {
 	return Catalog.Format(msgs.locale, "locallyMuted", nil)
 }
 
-// LogText says "连接日志文本"
+// LogText says "日志文本"
 // in the language the app shows.
 func LogText() string {
 	return i18n.Say(func(l string) string { return In(l).LogText() })
 }
 
-// LogText says "连接日志文本"
+// LogText says "日志文本"
 // in the language of msgs.
 func (msgs Messages) LogText() string {
 	return Catalog.Format(msgs.locale, "logText", nil)
@@ -3764,6 +3872,18 @@ func LogoutFailed() string {
 // in the language of msgs.
 func (msgs Messages) LogoutFailed() string {
 	return Catalog.Format(msgs.locale, "logoutFailed", nil)
+}
+
+// Logs says "日志"
+// in the language the app shows.
+func Logs() string {
+	return i18n.Say(func(l string) string { return In(l).Logs() })
+}
+
+// Logs says "日志"
+// in the language of msgs.
+func (msgs Messages) Logs() string {
+	return Catalog.Format(msgs.locale, "logs", nil)
 }
 
 // LossIn says "丢包率（输入）"
@@ -3946,64 +4066,16 @@ func (msgs Messages) MaximizePreview() string {
 	return Catalog.Format(msgs.locale, "maximizePreview", nil)
 }
 
-// MediaActive says "独立子进程运行中 · {backend}"
-// in the language the app shows.
-func MediaActive(backend string) string {
-	return i18n.Say(func(l string) string { return In(l).MediaActive(backend) })
-}
-
-// MediaActive says "独立子进程运行中 · {backend}"
-// in the language of msgs.
-func (msgs Messages) MediaActive(backend string) string {
-	return Catalog.Format(msgs.locale, "mediaActive", map[string]any{"backend": backend})
-}
-
-// MediaEngine says "直播媒体引擎"
-// in the language the app shows.
-func MediaEngine() string {
-	return i18n.Say(func(l string) string { return In(l).MediaEngine() })
-}
-
-// MediaEngine says "直播媒体引擎"
-// in the language of msgs.
-func (msgs Messages) MediaEngine() string {
-	return Catalog.Format(msgs.locale, "mediaEngine", nil)
-}
-
-// MediaIdle says "空闲（独立子进程模式，主进程未加载媒体库）"
-// in the language the app shows.
-func MediaIdle() string {
-	return i18n.Say(func(l string) string { return In(l).MediaIdle() })
-}
-
-// MediaIdle says "空闲（独立子进程模式，主进程未加载媒体库）"
-// in the language of msgs.
-func (msgs Messages) MediaIdle() string {
-	return Catalog.Format(msgs.locale, "mediaIdle", nil)
-}
-
-// MediaMemory says "媒体子进程常驻"
+// MediaMemory says "媒体子进程常驻内存"
 // in the language the app shows.
 func MediaMemory() string {
 	return i18n.Say(func(l string) string { return In(l).MediaMemory() })
 }
 
-// MediaMemory says "媒体子进程常驻"
+// MediaMemory says "媒体子进程常驻内存"
 // in the language of msgs.
 func (msgs Messages) MediaMemory() string {
 	return Catalog.Format(msgs.locale, "mediaMemory", nil)
-}
-
-// MediaRunning says "独立子进程运行中"
-// in the language the app shows.
-func MediaRunning() string {
-	return i18n.Say(func(l string) string { return In(l).MediaRunning() })
-}
-
-// MediaRunning says "独立子进程运行中"
-// in the language of msgs.
-func (msgs Messages) MediaRunning() string {
-	return Catalog.Format(msgs.locale, "mediaRunning", nil)
 }
 
 // MemberGone says "成员已离开，请重新选择"
@@ -4066,13 +4138,25 @@ func (msgs Messages) Memory() string {
 	return Catalog.Format(msgs.locale, "memory", nil)
 }
 
-// MemoryHint says "主进程各项有重叠，不能相加。Go 管理内存包含堆、栈和运行时开销。图片按每像素 4 …"
+// MemoryAllocation says "内存分配"
+// in the language the app shows.
+func MemoryAllocation() string {
+	return i18n.Say(func(l string) string { return In(l).MemoryAllocation() })
+}
+
+// MemoryAllocation says "内存分配"
+// in the language of msgs.
+func (msgs Messages) MemoryAllocation() string {
+	return Catalog.Format(msgs.locale, "memoryAllocation", nil)
+}
+
+// MemoryHint says "* 估算值\u3000— 暂无数据\u3000各项不可相加"
 // in the language the app shows.
 func MemoryHint() string {
 	return i18n.Say(func(l string) string { return In(l).MemoryHint() })
 }
 
-// MemoryHint says "主进程各项有重叠，不能相加。Go 管理内存包含堆、栈和运行时开销。图片按每像素 4 …"
+// MemoryHint says "* 估算值\u3000— 暂无数据\u3000各项不可相加"
 // in the language of msgs.
 func (msgs Messages) MemoryHint() string {
 	return Catalog.Format(msgs.locale, "memoryHint", nil)
@@ -4088,18 +4172,6 @@ func MessageOptional() string {
 // in the language of msgs.
 func (msgs Messages) MessageOptional() string {
 	return Catalog.Format(msgs.locale, "messageOptional", nil)
-}
-
-// Metrics says "实时指标"
-// in the language the app shows.
-func Metrics() string {
-	return i18n.Say(func(l string) string { return In(l).Metrics() })
-}
-
-// Metrics says "实时指标"
-// in the language of msgs.
-func (msgs Messages) Metrics() string {
-	return Catalog.Format(msgs.locale, "metrics", nil)
 }
 
 // MicLevel says "麦克风电平"
@@ -4210,13 +4282,13 @@ func (msgs Messages) MonitorFailed() string {
 	return Catalog.Format(msgs.locale, "monitorFailed", nil)
 }
 
-// MonitorHint says "只有你能听到，建议戴耳机"
+// MonitorHint says "测试时只有你能听到自己的声音"
 // in the language the app shows.
 func MonitorHint() string {
 	return i18n.Say(func(l string) string { return In(l).MonitorHint() })
 }
 
-// MonitorHint says "只有你能听到，建议戴耳机"
+// MonitorHint says "测试时只有你能听到自己的声音"
 // in the language of msgs.
 func (msgs Messages) MonitorHint() string {
 	return Catalog.Format(msgs.locale, "monitorHint", nil)
@@ -4642,13 +4714,13 @@ func (msgs Messages) NoLocalIdentity() string {
 	return Catalog.Format(msgs.locale, "noLocalIdentity", nil)
 }
 
-// NoLogs says "暂无连接日志"
+// NoLogs says "暂无日志"
 // in the language the app shows.
 func NoLogs() string {
 	return i18n.Say(func(l string) string { return In(l).NoLogs() })
 }
 
-// NoLogs says "暂无连接日志"
+// NoLogs says "暂无日志"
 // in the language of msgs.
 func (msgs Messages) NoLogs() string {
 	return Catalog.Format(msgs.locale, "noLogs", nil)
@@ -4978,13 +5050,13 @@ func (msgs Messages) OpenAccountFailed() string {
 	return Catalog.Format(msgs.locale, "openAccountFailed", nil)
 }
 
-// OpenH264Hint says "用于 H.264 软件编解码"
+// OpenH264Hint says "允许 OpenH264 使用 CPU 处理视频"
 // in the language the app shows.
 func OpenH264Hint() string {
 	return i18n.Say(func(l string) string { return In(l).OpenH264Hint() })
 }
 
-// OpenH264Hint says "用于 H.264 软件编解码"
+// OpenH264Hint says "允许 OpenH264 使用 CPU 处理视频"
 // in the language of msgs.
 func (msgs Messages) OpenH264Hint() string {
 	return Catalog.Format(msgs.locale, "openH264Hint", nil)
@@ -5134,6 +5206,18 @@ func (msgs Messages) Password() string {
 	return Catalog.Format(msgs.locale, "password", nil)
 }
 
+// PeakResident says "峰值工作集"
+// in the language the app shows.
+func PeakResident() string {
+	return i18n.Say(func(l string) string { return In(l).PeakResident() })
+}
+
+// PeakResident says "峰值工作集"
+// in the language of msgs.
+func (msgs Messages) PeakResident() string {
+	return Catalog.Format(msgs.locale, "peakResident", nil)
+}
+
 // PendingFailed says "同步失败，修改已加密保存在本机"
 // in the language the app shows.
 func PendingFailed() string {
@@ -5194,25 +5278,25 @@ func (msgs Messages) PickerClosed() string {
 	return Catalog.Format(msgs.locale, "pickerClosed", nil)
 }
 
-// PlaybackErrors says "播放流错误"
+// PlaybackErrors says "输出流错误"
 // in the language the app shows.
 func PlaybackErrors() string {
 	return i18n.Say(func(l string) string { return In(l).PlaybackErrors() })
 }
 
-// PlaybackErrors says "播放流错误"
+// PlaybackErrors says "输出流错误"
 // in the language of msgs.
 func (msgs Messages) PlaybackErrors() string {
 	return Catalog.Format(msgs.locale, "playbackErrors", nil)
 }
 
-// PlaybackLeveling says "播放与平衡"
+// PlaybackLeveling says "语音播放"
 // in the language the app shows.
 func PlaybackLeveling() string {
 	return i18n.Say(func(l string) string { return In(l).PlaybackLeveling() })
 }
 
-// PlaybackLeveling says "播放与平衡"
+// PlaybackLeveling says "语音播放"
 // in the language of msgs.
 func (msgs Messages) PlaybackLeveling() string {
 	return Catalog.Format(msgs.locale, "playbackLeveling", nil)
@@ -5230,13 +5314,13 @@ func (msgs Messages) PlaybackUnderruns() string {
 	return Catalog.Format(msgs.locale, "playbackUnderruns", nil)
 }
 
-// Plc says "累计丢包隐藏 (PLC)"
+// Plc says "丢包隐藏 (PLC)"
 // in the language the app shows.
 func Plc() string {
 	return i18n.Say(func(l string) string { return In(l).Plc() })
 }
 
-// Plc says "累计丢包隐藏 (PLC)"
+// Plc says "丢包隐藏 (PLC)"
 // in the language of msgs.
 func (msgs Messages) Plc() string {
 	return Catalog.Format(msgs.locale, "plc", nil)
@@ -5398,6 +5482,18 @@ func (msgs Messages) PrivacySearch() string {
 	return Catalog.Format(msgs.locale, "privacySearch", nil)
 }
 
+// PrivateCommit says "私有提交量"
+// in the language the app shows.
+func PrivateCommit() string {
+	return i18n.Say(func(l string) string { return In(l).PrivateCommit() })
+}
+
+// PrivateCommit says "私有提交量"
+// in the language of msgs.
+func (msgs Messages) PrivateCommit() string {
+	return Catalog.Format(msgs.locale, "privateCommit", nil)
+}
+
 // PrivateMemory says "私有工作集"
 // in the language the app shows.
 func PrivateMemory() string {
@@ -5410,25 +5506,25 @@ func (msgs Messages) PrivateMemory() string {
 	return Catalog.Format(msgs.locale, "privateMemory", nil)
 }
 
-// ProcessStreaming says "进程与直播"
+// ProcessId says "{name} · PID {pid, number, ::group-off}"
 // in the language the app shows.
-func ProcessStreaming() string {
-	return i18n.Say(func(l string) string { return In(l).ProcessStreaming() })
+func ProcessId(name string, pid int) string {
+	return i18n.Say(func(l string) string { return In(l).ProcessId(name, pid) })
 }
 
-// ProcessStreaming says "进程与直播"
+// ProcessId says "{name} · PID {pid, number, ::group-off}"
 // in the language of msgs.
-func (msgs Messages) ProcessStreaming() string {
-	return Catalog.Format(msgs.locale, "processStreaming", nil)
+func (msgs Messages) ProcessId(name string, pid int) string {
+	return Catalog.Format(msgs.locale, "processId", map[string]any{"name": name, "pid": pid})
 }
 
-// ProcessedLevel says "处理后电平"
+// ProcessedLevel says "处理后电平 (RMS)"
 // in the language the app shows.
 func ProcessedLevel() string {
 	return i18n.Say(func(l string) string { return In(l).ProcessedLevel() })
 }
 
-// ProcessedLevel says "处理后电平"
+// ProcessedLevel says "处理后电平 (RMS)"
 // in the language of msgs.
 func (msgs Messages) ProcessedLevel() string {
 	return Catalog.Format(msgs.locale, "processedLevel", nil)
@@ -5446,13 +5542,13 @@ func (msgs Messages) ProfileNotLoaded() string {
 	return Catalog.Format(msgs.locale, "profileNotLoaded", nil)
 }
 
-// ProfileScope says "登录后使用云端书签和身份，退出后切回本机"
+// ProfileScope says "仅在登录期间使用云端书签和身份"
 // in the language the app shows.
 func ProfileScope() string {
 	return i18n.Say(func(l string) string { return In(l).ProfileScope() })
 }
 
-// ProfileScope says "登录后使用云端书签和身份，退出后切回本机"
+// ProfileScope says "仅在登录期间使用云端书签和身份"
 // in the language of msgs.
 func (msgs Messages) ProfileScope() string {
 	return Catalog.Format(msgs.locale, "profileScope", nil)
@@ -5590,18 +5686,6 @@ func (msgs Messages) ReadProfileFailed(error string) string {
 	return Catalog.Format(msgs.locale, "readProfileFailed", map[string]any{"error": error})
 }
 
-// ReadingAudio says "正在读取音频指标…"
-// in the language the app shows.
-func ReadingAudio() string {
-	return i18n.Say(func(l string) string { return In(l).ReadingAudio() })
-}
-
-// ReadingAudio says "正在读取音频指标…"
-// in the language of msgs.
-func (msgs Messages) ReadingAudio() string {
-	return Catalog.Format(msgs.locale, "readingAudio", nil)
-}
-
 // ReasonOptional says "原因（可选）"
 // in the language the app shows.
 func ReasonOptional() string {
@@ -5722,13 +5806,13 @@ func (msgs Messages) Refresh() string {
 	return Catalog.Format(msgs.locale, "refresh", nil)
 }
 
-// Released says "已归还系统"
+// Released says "已归还的堆页"
 // in the language the app shows.
 func Released() string {
 	return i18n.Say(func(l string) string { return In(l).Released() })
 }
 
-// Released says "已归还系统"
+// Released says "已归还的堆页"
 // in the language of msgs.
 func (msgs Messages) Released() string {
 	return Catalog.Format(msgs.locale, "released", nil)
@@ -5818,13 +5902,13 @@ func (msgs Messages) ResetLoudness() string {
 	return Catalog.Format(msgs.locale, "resetLoudness", nil)
 }
 
-// Resident says "进程常驻"
+// Resident says "常驻内存"
 // in the language the app shows.
 func Resident() string {
 	return i18n.Say(func(l string) string { return In(l).Resident() })
 }
 
-// Resident says "进程常驻"
+// Resident says "常驻内存"
 // in the language of msgs.
 func (msgs Messages) Resident() string {
 	return Catalog.Format(msgs.locale, "resident", nil)
@@ -5902,25 +5986,25 @@ func (msgs Messages) Retry() string {
 	return Catalog.Format(msgs.locale, "retry", nil)
 }
 
-// RoundTrip says "往返延迟"
+// RoundTrip says "平均往返延迟"
 // in the language the app shows.
 func RoundTrip() string {
 	return i18n.Say(func(l string) string { return In(l).RoundTrip() })
 }
 
-// RoundTrip says "往返延迟"
+// RoundTrip says "平均往返延迟"
 // in the language of msgs.
 func (msgs Messages) RoundTrip() string {
 	return Catalog.Format(msgs.locale, "roundTrip", nil)
 }
 
-// RustHeap says "语音引擎 Rust 堆"
+// RustHeap says "语音引擎 Rust 净分配"
 // in the language the app shows.
 func RustHeap() string {
 	return i18n.Say(func(l string) string { return In(l).RustHeap() })
 }
 
-// RustHeap says "语音引擎 Rust 堆"
+// RustHeap says "语音引擎 Rust 净分配"
 // in the language of msgs.
 func (msgs Messages) RustHeap() string {
 	return Catalog.Format(msgs.locale, "rustHeap", nil)
@@ -6478,13 +6562,13 @@ func (msgs Messages) ShareAudioFailed() string {
 	return Catalog.Format(msgs.locale, "shareAudioFailed", nil)
 }
 
-// ShareMuteHint says "闭麦或离开时，共享音频也会静音"
+// ShareMuteHint says "闭麦或离开时共享音频也会静音"
 // in the language the app shows.
 func ShareMuteHint() string {
 	return i18n.Say(func(l string) string { return In(l).ShareMuteHint() })
 }
 
-// ShareMuteHint says "闭麦或离开时，共享音频也会静音"
+// ShareMuteHint says "闭麦或离开时共享音频也会静音"
 // in the language of msgs.
 func (msgs Messages) ShareMuteHint() string {
 	return Catalog.Format(msgs.locale, "shareMuteHint", nil)
@@ -6526,13 +6610,13 @@ func (msgs Messages) ShareVersion() string {
 	return Catalog.Format(msgs.locale, "shareVersion", nil)
 }
 
-// ShareVersionHint says "开启后，服务器和其他用户可见。下次手动连接生效。"
+// ShareVersionHint says "下次手动连接时向服务器和其他用户公开这些信息"
 // in the language the app shows.
 func ShareVersionHint() string {
 	return i18n.Say(func(l string) string { return In(l).ShareVersionHint() })
 }
 
-// ShareVersionHint says "开启后，服务器和其他用户可见。下次手动连接生效。"
+// ShareVersionHint says "下次手动连接时向服务器和其他用户公开这些信息"
 // in the language of msgs.
 func (msgs Messages) ShareVersionHint() string {
 	return Catalog.Format(msgs.locale, "shareVersionHint", nil)
@@ -7210,13 +7294,13 @@ func (msgs Messages) TestMic() string {
 	return Catalog.Format(msgs.locale, "testMic", nil)
 }
 
-// Thumbnails says "聊天缩略图像素"
+// Thumbnails says "聊天缩略图"
 // in the language the app shows.
 func Thumbnails() string {
 	return i18n.Say(func(l string) string { return In(l).Thumbnails() })
 }
 
-// Thumbnails says "聊天缩略图像素"
+// Thumbnails says "聊天缩略图"
 // in the language of msgs.
 func (msgs Messages) Thumbnails() string {
 	return Catalog.Format(msgs.locale, "thumbnails", nil)
@@ -7678,13 +7762,13 @@ func (msgs Messages) VoiceAudioSettings() string {
 	return Catalog.Format(msgs.locale, "voiceAudioSettings", nil)
 }
 
-// VoiceAuth says "请退出并重新登录，完成语音服务器认证"
+// VoiceAuth says "请退出并重新登录以便语音服务器验证你的账户"
 // in the language the app shows.
 func VoiceAuth() string {
 	return i18n.Say(func(l string) string { return In(l).VoiceAuth() })
 }
 
-// VoiceAuth says "请退出并重新登录，完成语音服务器认证"
+// VoiceAuth says "请退出并重新登录以便语音服务器验证你的账户"
 // in the language of msgs.
 func (msgs Messages) VoiceAuth() string {
 	return Catalog.Format(msgs.locale, "voiceAuth", nil)
@@ -7784,6 +7868,30 @@ func VoiceSettings() string {
 // in the language of msgs.
 func (msgs Messages) VoiceSettings() string {
 	return Catalog.Format(msgs.locale, "voiceSettings", nil)
+}
+
+// VoiceStats says "语音统计"
+// in the language the app shows.
+func VoiceStats() string {
+	return i18n.Say(func(l string) string { return In(l).VoiceStats() })
+}
+
+// VoiceStats says "语音统计"
+// in the language of msgs.
+func (msgs Messages) VoiceStats() string {
+	return Catalog.Format(msgs.locale, "voiceStats", nil)
+}
+
+// VoiceStatsHint says "* 估算值\u3000离开此页后仅统计音频流错误"
+// in the language the app shows.
+func VoiceStatsHint() string {
+	return i18n.Say(func(l string) string { return In(l).VoiceStatsHint() })
+}
+
+// VoiceStatsHint says "* 估算值\u3000离开此页后仅统计音频流错误"
+// in the language of msgs.
+func (msgs Messages) VoiceStatsHint() string {
+	return Catalog.Format(msgs.locale, "voiceStatsHint", nil)
 }
 
 // WaitingPing says "等待延迟采样"
@@ -7942,13 +8050,13 @@ func (msgs Messages) X265() string {
 	return Catalog.Format(msgs.locale, "x265", nil)
 }
 
-// Yuv says "直播画面 YUV"
+// Yuv says "直播帧 (YUV)"
 // in the language the app shows.
 func Yuv() string {
 	return i18n.Say(func(l string) string { return In(l).Yuv() })
 }
 
-// Yuv says "直播画面 YUV"
+// Yuv says "直播帧 (YUV)"
 // in the language of msgs.
 func (msgs Messages) Yuv() string {
 	return Catalog.Format(msgs.locale, "yuv", nil)

@@ -390,9 +390,16 @@ func TestWindowLanguage(t *testing.T) {
 		{"zh-Hans", "语言", "提示音", "总音量"},
 	} {
 		tt.SetLocale(test.tag)
-		if !tt.HasExactText(test.language) || !tt.HasExactText("English") || !tt.HasExactText("简体中文") {
+		if tt.HasExactText("English") || tt.HasExactText("简体中文") {
+			t.Fatal("language options visible before opening dropdown")
+		}
+		if err := tt.Click(test.language); err != nil {
+			t.Fatal(err)
+		}
+		if !tt.HasExactText("English") || !tt.HasExactText("简体中文") {
 			t.Fatalf("missing language choices for %s", test.tag)
 		}
+		tt.Key(0, ui.KeyEscape)
 		if err := tt.Click(test.sounds); err != nil {
 			t.Fatal(err)
 		}
@@ -950,11 +957,21 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	if _, ok := tester.Find("停止监听"); !ok || audioSvc.diagnostics {
 		t.Fatal("mic monitor should run independently of diagnostics")
 	}
-	if err := tester.Click("调试"); err != nil {
+	if err := tester.Click("诊断"); err != nil {
 		t.Fatal(err)
 	}
-	waitForUI(t, flush, "debug metrics", func() bool { return tester.HasText("120") })
-	for _, want := range []string{"40 ms", "120", "2 帧", "RNNoise", "AEC3", "-21 LUFS", "进程常驻", "Go 堆已用", "媒体子进程", "GC 次数"} {
+	waitForUI(t, flush, "packet loss", func() bool { return tester.HasExactText("1.2%") && tester.HasExactText("0.0%") })
+	if tester.HasExactText("上次全部退出") {
+		t.Error("showing an exit time before any media process exited")
+	}
+	if audioSvc.diagnostics || tester.HasText("Go 堆") {
+		t.Fatal("connection page should not poll audio or memory")
+	}
+	if err := tester.Click("语音统计"); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "voice metrics", func() bool { return tester.HasExactText("120") })
+	for _, want := range []string{"40 ms", "120", "2 帧", "RNNoise", "AEC3", "-21 LUFS", "最大抖动缓冲目标", "语音概率 *", "回声延迟 *"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Errorf("missing Debug value %q", want)
 		}
@@ -1308,6 +1325,14 @@ func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForUI(t, flush, "audio heap", func() bool { return tt.HasText("3.0 MiB") })
+	for _, label := range []string{"常驻内存", "Go 映射总量", "Go 物理内存 *", "Go 堆对象", "GC 次数", "聊天缩略图 *", "待发送预览图 *", "头像与图标 *"} {
+		if !tt.HasExactText(label) {
+			t.Errorf("missing memory label %q", label)
+		}
+	}
+	if tt.HasText("媒体子进程常驻内存") {
+		t.Error("empty media process section")
+	}
 	if svc.onStreamLog != nil || audio.diagnostics {
 		t.Fatal("memory tab left another tab's subscription active")
 	}
@@ -1317,8 +1342,8 @@ func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
 	tt.Advance(3 * time.Second)
 	waitForUI(t, flush, "updated audio heap", func() bool { return tt.HasText("7.0 MiB") })
 	tt.SetWindowHidden(true)
-	tt.Advance(2 * time.Second)
-	if tt.HasText("聊天原图文件") {
+	tt.Advance(4 * time.Second)
+	if tt.HasText("Go 堆对象") {
 		t.Fatal("memory panel remained mounted while hidden")
 	}
 }

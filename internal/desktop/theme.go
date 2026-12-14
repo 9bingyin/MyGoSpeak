@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo"
-
 	"github.com/egoist/mygo/i18n"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -101,15 +100,23 @@ func (w *Window) applyTheme() {
 }
 
 func (w *Window) renderSettingsAppearanceTab() {
-	tags := []string{"", "zh-Hans", "en"}
+	tags := append([]string{""}, locales.Catalog.Languages()...)
 	var chosen string
 	if mygo.App.IsReady() {
 		chosen = mygo.App.ChosenLocale()
+		if !slices.Contains(tags, chosen) {
+			chosen = ""
+		}
 	}
-	language := ui.NewSignal(max(0, slices.Index(tags, chosen)))
+	language := ui.NewSignal(chosen)
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 		ui.Text(locales.Language()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.Segmented(language, locales.System(), i18n.Autonym(tags[1]), i18n.Autonym(tags[2])).OnChange(func() { mygo.App.SetLocale(tags[language.Peek()]) })
+		ui.SelectNamed(language, tags, func(tag string) string {
+			if tag == "" {
+				return locales.System()
+			}
+			return cmp.Or(i18n.Autonym(tag), tag)
+		}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() { mygo.App.SetLocale(language.Peek()) })
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 		ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
