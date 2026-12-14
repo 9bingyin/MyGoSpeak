@@ -1784,7 +1784,7 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 	if !win.afkEditingMsg.Peek() {
 		t.Fatalf("expected afk message editor view active")
 	}
-	for _, want := range []string{"返回", "设置一条消息，让其他人知道您离开的原因。", "离开", "取消"} {
+	for _, want := range []string{"返回", "离开消息", "离开", "取消"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q in AFK message editor", want)
 		}

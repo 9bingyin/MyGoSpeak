@@ -33,7 +33,7 @@ func (w *Window) renderConnectModal() {
 			ui.Form(func() {
 				ui.Field("服务器地址", func() {
 					ui.TextInput(w.connectForm.address).
-						Placeholder("例如 127.0.0.1 或 ts.example.com:9987").
+						Placeholder("ts.example.com:9987").
 						OnSubmit(submitIfReady).
 						AutoFocus().
 						Style(s.Width(s.Fill))
@@ -51,7 +51,7 @@ func (w *Window) renderConnectModal() {
 
 				ui.Field("书签名称", func() {
 					ui.TextInput(w.connectForm.name).
-						Placeholder("可选，留空则使用服务器地址").
+						Placeholder("留空使用服务器地址").
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
@@ -59,14 +59,14 @@ func (w *Window) renderConnectModal() {
 				ui.Field("服务器密码", func() {
 					ui.TextInput(w.connectForm.serverPassword).
 						Password(true).
-						Placeholder("可选，无密码可留空").
+						Placeholder("可选").
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
 
 				ui.Field("默认频道", func() {
 					ui.TextInput(w.connectForm.defaultChannel).
-						Placeholder("可选，例如 Lobby").
+						Placeholder("可选").
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
@@ -155,12 +155,9 @@ func (w *Window) renderChannelPasswordModal() {
 	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
 		panel.Label("加入受密码保护的频道").Style(dialogMotion)
 		ui.Column().Style(s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
-			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("加入受密码保护的频道").Style(s.FontSize(17), s.FontWeight(s.Bold))
-				ui.Text(func() string {
-					return "请输入“" + w.passwordPrompt.channelName.Get() + "”的频道密码。"
-				}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			})
+			ui.Text(func() string {
+				return "加入频道“" + w.passwordPrompt.channelName.Get() + "”"
+			}).Style(s.FontSize(17), s.FontWeight(s.Bold))
 
 			ui.TextInput(w.passwordPrompt.password).
 				Password(true).
@@ -193,7 +190,7 @@ func (w *Window) renderDeleteBookmarkAlert() {
 	ui.AlertDialog(
 		w.deleteConfirm.open,
 		func() string { return "删除书签“" + w.deleteConfirm.bookmarkName.Get() + "”？" },
-		"此操作无法撤销，但不会影响当前已建立的连接。",
+		"删除后无法恢复，不会断开当前连接。",
 		ui.AlertButton{Label: "取消"},
 		ui.AlertButton{
 			Label:       "删除",

@@ -319,9 +319,9 @@ func (w *Window) renderDockAFKControl() {
 	afkTooltip := func() string {
 		if w.away.Get() {
 			if msg := strings.TrimSpace(w.awayMessage.Get()); msg != "" {
-				return "当前已离开：" + msg + "（点击取消）"
+				return "离开：" + msg
 			}
-			return "当前已离开（点击取消）"
+			return "取消离开"
 		}
 		return "设为离开 (AFK)"
 	}
@@ -438,7 +438,7 @@ func (w *Window) renderAFKMenuMainView() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8, 4, 8), s.Gap(3)).Children(func() {
 			ui.Text(func() string {
 				if w.away.Get() {
-					return "当前状态 · 离开"
+					return "已离开"
 				}
 				return "在线状态"
 			}).Style(
@@ -531,12 +531,6 @@ func (w *Window) renderAFKMessageEditorView() {
 				ui.Text("返回").Style(s.FontSize(14), s.FontWeight(s.Semibold))
 			})
 
-		ui.Text("设置一条消息，让其他人知道您离开的原因。").Style(
-			s.FontSize(12.5),
-			s.LineHeight(1.4),
-			s.TextColor(s.Palette.TextMuted),
-		)
-
 		ui.Row().Style(
 			s.Width(s.Fill),
 			s.Height(36),
@@ -550,7 +544,7 @@ func (w *Window) renderAFKMessageEditorView() {
 			s.Gap(6),
 		).Children(func() {
 			ui.TextInput(w.afkDraftMsg).
-				Placeholder("例如：吃饭中 / 马上回来").
+				Placeholder("离开消息").
 				OnSubmit(w.submitAFKMessage).
 				AutoFocus().
 				Label("离开消息").

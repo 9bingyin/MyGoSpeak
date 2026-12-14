@@ -68,13 +68,13 @@ func (w *Window) renderVideoSettings() {
 		settings.Set(v)
 	}
 	ui.Text("硬件加速").Style(s.FontSize(18), s.FontWeight(s.Semibold))
-	renderSettingsSwitchRow("使用硬件加速", "直播时优先使用显卡编码和解码，自动选择时可回退到软件。", hardware, "使用硬件加速", apply)
-	renderSettingsSwitchRow("使用 Cisco OpenH264", "允许使用 OpenH264 进行 H.264 软件编解码。", openH264, "使用 Cisco OpenH264", apply)
+	renderSettingsSwitchRow("使用硬件加速", "自动模式下优先用显卡，不可用时改用软件", hardware, "使用硬件加速", apply)
+	renderSettingsSwitchRow("使用 Cisco OpenH264", "用于 H.264 软件编解码", openH264, "使用 Cisco OpenH264", apply)
 	ui.Divider()
 	ui.Text("视频编解码器").Style(s.FontSize(16), s.FontWeight(s.Semibold))
 	ui.DynamicOn(func() [2]bool { return [2]bool{hardware.Get(), openH264.Get()} }, func(_ [2]bool) {
 		v := settings.Peek()
-		loadLiveOptions("正在检测本机编解码器…", func(ctx context.Context) ([3]live.Options, error) {
+		loadLiveOptions("正在检测编解码器…", func(ctx context.Context) ([3]live.Options, error) {
 			return live.ProbeContext(ctx, v)
 		}, func(opts [3]live.Options) {
 			for i, codec := range live.Codecs {

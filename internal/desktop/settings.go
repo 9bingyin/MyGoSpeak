@@ -251,7 +251,7 @@ func (w *Window) renderSettingsContent() {
 							w.renderIdentityTab()
 						case settingsTabPrivacy:
 							renderSettingsSwitchRow("共享系统和客户端版本",
-								"允许服务器和其他用户读取系统类型和 MyGoSpeak 版本。关闭时只显示 Windows / 3.?.?。下次手动连接时生效。",
+								"开启后，服务器和其他用户可见。下次手动连接生效。",
 								w.settings.shareClientInfo, "共享真实系统和客户端版本", w.applyClientInfo)
 						case settingsTabVideo:
 							w.renderVideoSettings()
@@ -296,22 +296,9 @@ func (w *Window) renderSettingsVoiceTab() {
 				Label("降噪算法").OnChange(w.applyAudioSettings).Style(s.Width(184))
 		})
 
-		renderSettingsSwitchRow(
-			"回声抵消",
-			"使用 WebRTC AEC3 消除扬声器外放回声",
-			w.settings.echoCancellation,
-			"启用回声消除",
-			w.applyAudioSettings,
-		)
-
-		renderSettingsSwitchRow("麦克风自动增益", "在手动增益前平衡说话音量", w.settings.micLeveling, "启用麦克风自动增益", w.applyAudioSettings)
-		renderSettingsSwitchRow(
-			"自动平衡成员音量",
-			"逐个调节收到的人声音量，保留立体声共享的原始动态",
-			w.settings.autoLeveling,
-			"启用自动平衡成员音量",
-			w.applyAudioSettings,
-		)
+		renderSettingsSwitchRow("回声抵消", "", w.settings.echoCancellation, "启用回声消除", w.applyAudioSettings)
+		renderSettingsSwitchRow("麦克风自动增益", "先自动调节，再应用手动增益", w.settings.micLeveling, "启用麦克风自动增益", w.applyAudioSettings)
+		renderSettingsSwitchRow("自动平衡成员音量", "不影响立体声共享", w.settings.autoLeveling, "启用自动平衡成员音量", w.applyAudioSettings)
 		ui.Show(func() bool { return w.settings.autoLeveling.Get() || w.settings.micLeveling.Get() }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 				ui.Text("目标响度").Style(s.FontSize(13))
@@ -368,7 +355,7 @@ func (w *Window) renderMicMonitor() {
 			ui.Text(reason).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.Shrink(1))
 			return
 		}
-		button.Tooltip("仅在本机监听，建议佩戴耳机").OnClick(func() { level.Set(-60); active.Set(!active.Peek()) })
+		button.Tooltip("只有你能听到，建议戴耳机").OnClick(func() { level.Set(-60); active.Set(!active.Peek()) })
 		ui.Meter(level, -60, 0, &ui.MeterLevels{Warning: -12, Critical: -3}).Label("麦克风电平").Style(s.Grow(1), s.MinWidth(0), s.Height(10))
 	})
 	ui.Effect(func() {
@@ -406,17 +393,10 @@ func (w *Window) applyClientInfo() {
 }
 
 func (w *Window) renderSettingsAppearanceTab() {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(16)).Children(func() {
-		ui.Text("主题").Style(s.FontSize(18), s.FontWeight(s.Semibold))
-
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-				ui.Text("外观模式").Style(s.FontSize(14), s.FontWeight(s.Medium))
-				ui.Text("选择界面配色主题，或自动跟随系统外观").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-			})
-			ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色").OnChange(func() {
-				applyThemeMode(w.themeMode.Peek())
-			})
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+		ui.Text("外观模式").Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+		ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色").OnChange(func() {
+			applyThemeMode(w.themeMode.Peek())
 		})
 	})
 }
@@ -620,7 +600,9 @@ func renderSettingsSwitchRow(title, desc string, sig *ui.Signal[bool], a11yLabel
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Medium))
-			ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			if desc != "" {
+				ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			}
 		})
 		sw := ui.Switch(sig, "").Label(a11yLabel)
 		if onChange != nil {

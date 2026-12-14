@@ -168,18 +168,12 @@ func (w *Window) renderDisconnectedSidebarBody() {
 			bookmarksCo.Panel(func(panel ui.Element) {
 				panel.Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill))
 				ui.Show(func() bool { return len(w.filteredBookmarks()) == 0 }, func() {
-					ui.Column().Style(
-						s.Width(s.Fill),
-						s.Padding(12, 10),
-						s.Gap(4),
-					).Children(func() {
-						ui.Text(func() string {
-							if strings.TrimSpace(w.sidebarSearch.Get()) != "" {
-								return "未找到匹配的书签，按 Enter 可直接连接该地址"
-							}
-							return "暂无书签，点击 + 添加常用服务器"
-						}).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
-					})
+					ui.Text(func() string {
+						if strings.TrimSpace(w.sidebarSearch.Get()) != "" {
+							return "未找到书签。按 Enter 连接服务器地址"
+						}
+						return "暂无书签"
+					}).Style(s.Padding(12, 10), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				}, func() {
 					ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {

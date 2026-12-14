@@ -325,7 +325,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				liveRow("音频码率 (Kbps)", func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
 				liveRow("观众上限", func() {
 					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge("不限") })
-					ui.NumberInput(limit, 0, 65535, 1).Label("观众上限").Tooltip("设为 0 时不限人数")
+					ui.NumberInput(limit, 0, 65535, 1).Label("观众上限").Tooltip("0 表示不限人数")
 				})
 				liveRow("连接模式", func() {
 					ui.Row().Tooltip("观众直接连接到你的设备").Style(
@@ -423,7 +423,7 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 				ui.Show(func() bool {
 					return mode.Get() == 0 && !slices.ContainsFunc(apps, func(a audioSource) bool { return a.selected.Get() })
 				}, func() {
-					ui.Text("请选择要共享声音的应用，或关闭音频共享").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text("选择应用，或关闭音频共享").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 				if len(apps) == 0 {
 					return

@@ -112,5 +112,5 @@ func (w *Window) renderMemory() {
 			metricRow("直播画面 YUV", func() string { return bufferSize(sample.Get().frames) })
 		})
 	})
-	ui.Text("图片和缓冲区已计入 Go 堆。位图按每像素 4 字节估算，不含 GPU 纹理。语音引擎仅统计 Rust 分配。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text("Go 堆包含图片和缓冲区。位图按 4 字节/像素估算，不含 GPU 纹理。语音引擎只计 Rust 分配。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 }

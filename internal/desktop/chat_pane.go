@@ -122,15 +122,15 @@ func (w *Window) renderAppAudioPopover() {
 			apps := w.appAudio.apps.Get()
 
 			if loading && len(apps) == 0 {
-				ui.Text("正在扫描音频应用…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				ui.Text("正在查找应用…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
 				return
 			}
 			if loadErr != "" {
-				ui.Text("枚举失败："+loadErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Padding(8, 2))
+				ui.Text("读取应用列表失败："+loadErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Padding(8, 2))
 				return
 			}
 			if len(apps) == 0 {
-				ui.Text("未发现可捕获的音频应用").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				ui.Text("没有可共享的应用音频").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
 				return
 			}
 
@@ -198,10 +198,10 @@ func (w *Window) renderAppAudioPopover() {
 		})
 
 		ui.Show(func() bool { return w.snapshot.Get().Status != ts.StatusConnected }, func() {
-			ui.Text("连接语音频道后可开始共享").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			ui.Text("连接服务器后才能共享").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		}, func() {
 			ui.Show(func() bool { return w.outgoingMuted() && w.appAudio.activeID.Get() != "" }, func() {
-				ui.Text("当前已闭麦或离开，应用音频同步静音").Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
+				ui.Text("闭麦或离开时，共享音频也会静音").Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
 			})
 		})
 
@@ -227,7 +227,7 @@ func (w *Window) renderConnectionBanner() {
 			s.BorderColor(colorHairline),
 		).Children(func() {
 			ui.Spinner()
-			ui.Text("连接已中断，正在自动重连…").Style(s.FontSize(12), s.NoShrink(true))
+			ui.Text("正在重连…").Style(s.FontSize(12), s.NoShrink(true))
 
 			ui.Spacer()
 			ui.Button("连接日志").OnClick(w.openConnectionLogs).Style(s.FontSize(11), s.Padding(3, 8), s.NoShrink(true))
@@ -307,20 +307,16 @@ func (w *Window) renderWelcomeState() {
 					s.BorderColor(colorHairline),
 				).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-							ui.Text("快速连接").Style(s.FontSize(16), s.FontWeight(s.Semibold))
-							ui.Text("输入 TeamSpeak 3 或 6 服务器地址直接加入，或配置密码与默认频道。").
-								Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
-						})
+						ui.Text("快速连接").Style(s.Grow(1), s.MinWidth(0), s.FontSize(16), s.FontWeight(s.Semibold))
 						ui.Button("连接服务器").
-							Tooltip("打开完整连接与书签弹窗").
+							Tooltip("设置密码和默认频道").
 							OnClick(func() { w.openConnectDialog(nil) }).
 							Style(s.NoShrink(true), s.FontSize(12.5))
 					})
 
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.TextInput(w.quickAddress).
-							Placeholder("IP / 域名 / 端口（例如 ts.example.com:9987）").
+							Placeholder("服务器地址（可含端口）").
 							OnSubmit(w.submitQuickConnect).
 							Label("服务器地址").
 							Style(s.Grow(1))
@@ -393,9 +389,7 @@ func (w *Window) renderWelcomeState() {
 							).Children(func() {
 								ui.Icon(iconServer).Style(s.FontSize(20), s.TextColor(s.Palette.Accent))
 							})
-							ui.Text("还没有保存的服务器书签").Style(s.FontSize(14), s.FontWeight(s.Medium))
-							ui.Text("保存常用服务器后可在这里或左侧书签栏一键直连。").
-								Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+							ui.Text("尚未保存服务器").Style(s.FontSize(14), s.FontWeight(s.Medium))
 						})
 					}, func() {
 						ui.Box().Style(

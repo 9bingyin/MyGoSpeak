@@ -107,11 +107,11 @@ const accountSecret = "myteamspeak-session"
 func (w *Window) RestoreAccount() {
 	a := &w.account
 	a.busy.Set(true)
-	a.status.Set("正在恢复登录…")
+	a.status.Set("")
 	go func() {
 		data, err := mygo.Secrets.Get(accountSecret)
 		if errors.Is(err, mygo.ErrSecretNotFound) || errors.Is(err, errors.ErrUnsupported) {
-			w.dispatch(func() { a.busy.Set(false); a.status.Set("") })
+			w.dispatch(func() { a.busy.Set(false) })
 			return
 		}
 		var user *myteamspeak.Account
@@ -132,7 +132,7 @@ func (w *Window) login(email, password string) {
 		a.stop = nil
 	}
 	a.busy.Set(true)
-	a.status.Set("正在登录…")
+	a.status.Set("")
 	go func() {
 		user, err := myteamspeak.Login(w.ctx, email, password)
 		w.loadAccount(user, err, true)
@@ -170,7 +170,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 				w.dispatch(func() {
 					a := &w.account
 					a.busy.Set(false)
-					a.status.Set("网络暂不可用，稍后自动恢复登录")
+					a.status.Set("网络不可用，稍后自动重试")
 					a.stop = ui.Current().After(time.Minute, w.RestoreAccount)
 				})
 				return
@@ -198,7 +198,6 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 		a.base.Set(base)
 		a.user.Set(user)
 		w.showProfile(profile, true)
-		a.status.Set("已同步")
 		a.retryUpload = false
 		a.dirty.Set(dirty)
 		if dirty {
@@ -237,7 +236,6 @@ func (w *Window) syncAccount() {
 	save := a.dirty.Peek()
 	a.retryUpload = false
 	a.busy.Set(true)
-	a.status.Set("正在同步…")
 	go func() {
 		var updated *myteamspeak.Snapshot
 		var err error
@@ -252,9 +250,9 @@ func (w *Window) syncAccount() {
 				if myteamspeak.IsUnavailable(w.ctx, err) {
 					a.retryUpload = a.dirty.Peek()
 					if a.retryUpload {
-						a.status.Set("修改已加密保存在本机，网络恢复后自动同步")
+						a.status.Set("修改已加密保存在本机，联网后自动同步")
 					} else {
-						a.status.Set("网络暂不可用，稍后自动同步")
+						a.status.Set("网络不可用，稍后自动同步")
 					}
 					return
 				}
@@ -287,7 +285,7 @@ func (w *Window) syncAccount() {
 				return
 			}
 			a.base.Set(updated)
-			a.status.Set("已同步 · " + time.Now().Format("15:04"))
+			a.status.Set("")
 			if !updated.Profile.Equal(current) {
 				w.showProfile(updated.Profile, false)
 			}
@@ -318,7 +316,6 @@ func (w *Window) logout() {
 	a.busy.Set(true)
 	a.signingOut = true
 	w.service.SetAccount(nil, nil)
-	a.status.Set("正在退出…")
 	go func() {
 		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) {
 			w.notifyError("清除本机登录信息失败", err)
@@ -363,7 +360,7 @@ func (w *Window) renderAccountTab() {
 						ui.Text(user.Name).Style(s.FontWeight(s.Semibold))
 						ui.Text(user.Email).Selectable().Style(s.TextColor(s.Palette.TextMuted))
 						if !user.HasVoiceIdentity() {
-							ui.Text("请退出后重新登录，以便在语音服务器上验证账户").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+							ui.Text("请退出并重新登录，完成语音服务器认证").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
 						}
 					})
 					ui.Button("退出登录").Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.logout)
@@ -387,7 +384,7 @@ func (w *Window) renderAccountTab() {
 			return fmt.Sprintf("%s · %d 个书签 · %d 个身份", source, len(p.Bookmarks), len(p.Identities))
 		})
 		ui.Show(func() bool { return a.user.Get() == nil }, func() {
-			ui.Text("登录后使用云端书签和身份。退出后返回本机资料。").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text("登录后使用云端书签和身份，退出后切回本机").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}, func() {
 			ui.Row().Style(s.Gap(8)).Children(func() {
 				ui.PrimaryButton("立即同步").Disabled(a.busy.Get).OnClick(w.syncAccount)
@@ -655,7 +652,7 @@ func (w *Window) renderIdentityTab() {
 	})
 	ui.DynamicOn(func() storage.Identity { i, _ := w.profile.Get().Identity(a.selected.Get()); return i }, func(item storage.Identity) {
 		if item.ID == "" {
-			ui.Text("新建或导入身份后即可连接服务器。").Style(s.TextColor(s.Palette.TextMuted))
+			ui.Text("连接前需新建或导入身份").Style(s.TextColor(s.Palette.TextMuted))
 			return
 		}
 		key, err := item.Parse()
@@ -667,7 +664,7 @@ func (w *Window) renderIdentityTab() {
 		settingsCard("详细信息", func() {
 			ui.Form(func() {
 				ui.Field("身份名称", func() { ui.TextInput(name).Style(s.Width(s.Fill)) })
-				ui.Field("昵称", func() { ui.TextInput(nick).Placeholder("服务器上显示的名称").Style(s.Width(s.Fill)) })
+				ui.Field("昵称", func() { ui.TextInput(nick).Style(s.Width(s.Fill)) })
 			})
 			ui.Row().Style(s.Gap(8)).Children(func() {
 				ui.PrimaryButton("保存").Disabled(func() bool {

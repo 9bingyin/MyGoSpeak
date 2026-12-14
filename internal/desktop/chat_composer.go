@@ -136,7 +136,7 @@ func (w *Window) renderComposer() {
 	hasContent := func() bool { return w.draftImage.Get() != nil || strings.TrimSpace(w.composerText.Get()) != "" }
 	placeholder := func() string {
 		if w.snapshot.Get().Status != ts.StatusConnected {
-			return "连接服务器后即可发送消息"
+			return "连接后才能发送消息"
 		}
 		if w.draftImage.Get() != nil {
 			return "添加评论"
