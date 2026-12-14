@@ -2006,6 +2006,18 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	if err := tt.Click("展开画面"); err != nil {
 		t.Fatal(err)
 	}
+	stage, _ := tt.Find("直播画面")
+	back, ok := tt.Find("返回聊天")
+	if !ok || back.X > stage.X+32 || back.Y > stage.Y+32 {
+		t.Errorf("back button outside top left corner: %v in %v", back, stage)
+	}
+	tt.Advance(4 * time.Second)
+	for _, label := range []string{"返回聊天", "全屏", "停止直播"} {
+		if _, ok := tt.Find(label); ok {
+			t.Errorf("%s still visible after idle", label)
+		}
+	}
+	tt.MoveTo(ui.Point{X: stage.X + 80, Y: stage.Y + 80})
 	if err := tt.Click("全屏"); err != nil {
 		t.Fatal(err)
 	}
@@ -2026,6 +2038,12 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	flush()
 	if w.video.fullscreen.Peek() || !w.video.expanded.Peek() {
 		t.Fatal("Escape should leave full screen")
+	}
+	if err := tt.Click("返回聊天"); err != nil {
+		t.Fatal(err)
+	}
+	if w.video.expanded.Peek() || w.video.current.Peek() != session || ctx.Err() != nil {
+		t.Fatal("back should minimize without stopping the stream")
 	}
 	snap.SelfChannelID++
 	w.applySnapshot(snap)

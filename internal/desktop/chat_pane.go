@@ -49,7 +49,7 @@ func (w *Window) renderMainWorkspace() ui.Element {
 		s.Align(s.Stretch),
 		s.Background(colorContentBg),
 	).Children(func() {
-		ui.Show(func() bool { return !w.video.fullscreen.Get() }, w.renderUnifiedToolbar)
+		ui.Show(func() bool { return !w.video.expanded.Get() }, w.renderUnifiedToolbar)
 
 		ui.DynamicOn(w.workspaceMode, func(m workspaceMode) {
 			switch m {
@@ -618,42 +618,4 @@ func sameMessageGroup(prev, cur teamspeak.ChatMessage) bool {
 		return false
 	}
 	return cur.SentAt.Sub(prev.SentAt) <= 3*time.Minute
-}
-
-func (w *Window) renderVoiceToggles() {
-	micLabel := func() string {
-		return ternaryString(w.micMuted.Get(), "取消闭麦", "闭麦")
-	}
-	ui.Toggle(w.micMuted, "").Group().
-		Label(micLabel).
-		Tooltip(micLabel).
-		OnChange(func() { w.setMicrophoneMuted(w.micMuted.Peek()) }).
-		Style(
-			s.Width(30),
-			s.Height(30),
-			s.Padding(0),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			controlMotion,
-			s.When(w.micMuted, s.Background(colorMutedPillBg)),
-		).
-		Children(func() { renderVoiceIcon(w.micMuted, iconMic, iconMicOff) })
-
-	speakerLabel := func() string {
-		return ternaryString(w.speakerMuted.Get(), "取消静音", "静音")
-	}
-	ui.Toggle(w.speakerMuted, "").Group().
-		Label(speakerLabel).
-		Tooltip(speakerLabel).
-		OnChange(func() { w.setSpeakerMuted(w.speakerMuted.Peek()) }).
-		Style(
-			s.Width(30),
-			s.Height(30),
-			s.Padding(0),
-			s.Align(s.Center),
-			s.Justify(s.Center),
-			controlMotion,
-			s.When(w.speakerMuted, s.Background(colorMutedPillBg)),
-		).
-		Children(func() { renderVoiceIcon(w.speakerMuted, iconHeadphones, iconHeadphonesOff) })
 }

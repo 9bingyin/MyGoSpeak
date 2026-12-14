@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -43,7 +44,7 @@ type liveSession struct {
 	camera     bool
 	title      string
 	streamID   stream.ID
-	quality    string
+	fps        int
 	ready      *ui.Signal[bool]
 }
 
@@ -87,11 +88,7 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 	session.display.Volume.Store(100)
 	if config != nil {
 		session.title = config.Source.Name
-		size := "源画质"
-		if config.Height > 0 {
-			size = fmt.Sprintf("%dp", config.Height)
-		}
-		session.quality = fmt.Sprintf("%s · %d FPS · %s", size, config.FPS, codecLabel(config.Codec))
+		session.fps = config.FPS
 		session.camera = config.Source.Kind == stream.SourceCamera
 	} else if member, ok := snap.View.Client(info.ClientID); ok {
 		session.title = member.Nickname + " · " + info.Name
@@ -278,11 +275,11 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 // The UI reads only the newest YUV frame and uploads it directly to MyGo's GPU
 // YUV shader (NV12/I420). An occluded window never queues frames on the main
 // thread, and an inactive publisher pauses preview IPC in the media worker.
-func showLivePicture(d *live.Display, local bool, empty string) {
+func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] {
 	c := ui.Current()
 	hidden, active := c.WindowHidden(), c.WindowActive()
 	paused := func() bool { return hidden.Get() || local && !active.Get() }
-	bitmap := ui.NewSignal[*ui.Bitmap](nil)
+	height := ui.NewSignal(0)
 	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
 	interval := time.Second / 60
 	if local {
@@ -301,15 +298,19 @@ func showLivePicture(d *live.Display, local bool, empty string) {
 		var cancel func()
 		var tick func()
 		tick = func() {
-			if d.UpdateBitmap(bm) && bitmap.Peek() == nil {
-				bitmap.Set(bm)
+			if d.UpdateBitmap(bm) {
+				_, h := bm.Size()
+				height.Set(h)
 			}
 			cancel = c.After(interval, tick)
 		}
 		cancel = c.After(0, tick)
 		ui.OnCleanup(func() { cancel() })
 	})
-	ui.Show(func() bool { return bitmap.Get() != nil }, func() { ui.Image(bitmap.Peek()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill)) }, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
+	ui.Show(func() bool { return height.Get() > 0 }, func() {
+		ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
+	return height
 }
 
 func (w *Window) renderLiveStage() {
@@ -341,63 +342,139 @@ func (w *Window) renderLiveStage() {
 		})
 		c := ui.Current()
 		active := c.WindowActive()
-		ui.Box().Label("直播画面").Style(s.Position(s.Absolute), s.Right(16), s.Bottom(80), s.Width(320), s.Height(180), s.Overflow(s.Clip), s.Radius(12), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center), s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0))).Children(func() {
-			showLivePicture(&session.display, session.publishing, "正在连接直播…")
+		mic := w.microphoneControl()
+		// The dock and the stage share devices, not popover anchors.
+		mic.device.popoverOpen = ui.NewSignal(false)
+		mic.device.menuOpen = ui.NewSignal(false)
+		dragging := ui.NewSignal(false)
+		visible := ui.NewSignal(true)
+		activity := ui.NewSignal(0)
+		wake := func() { activity.Set(activity.Peek() + 1) }
+		ui.WatchFunc(func() bool {
+			activity.Get()
+			expanded.Get()
+			fullscreen.Get()
+			return mic.device.popoverOpen.Get() || dragging.Get()
+		}, func(busy, _ bool) {
+			visible.Set(true)
+			if !busy {
+				ui.OnCleanup(c.After(3*time.Second, func() { visible.Set(false) }))
+			}
+		}, nil)
+
+		stage := ui.Themed(func() *ui.Theme { return darkThemes[w.darkTheme.Get()].theme(w.themeAccent.Get()) })
+		stage.Label("直播画面").OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
+			wake()
+			return false
+		}).Style(
+			s.Position(s.Absolute), s.Right(16), s.Bottom(80), s.Width(320), s.Height(180),
+			s.Overflow(s.Clip), s.Radius(12), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center),
+			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
+		).Children(func() {
+			height := showLivePicture(&session.display, session.publishing, "正在连接直播…")
 			ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
 				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 0.6)), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
 					ui.Text("直播仍在继续").Style(s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")))
 					ui.Text("已暂停本地预览").Style(s.FontSize(12), s.TextColor(s.Hex("#eeeeee")))
 				})
 			})
-			ui.ButtonBase().Label("展开直播").OnClick(func() {
-				if expanded.Peek() {
-					collapse()
-				} else {
+			ui.ButtonBase().Label(func() string { return ternaryString(expanded.Get(), "显示直播控件", "展开直播") }).
+				OnFocus(func(focused bool) {
+					if focused {
+						wake()
+					}
+				}).
+				OnClick(func() {
 					expanded.Set(true)
-				}
-			}).Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill))
-			ui.Row().Style(s.Position(s.Absolute), s.Left(8), s.Top(8), s.MaxWidth(s.Percent(92)), s.When(expanded, s.MaxWidth(s.Percent(52))), s.Background(s.RGBA(0, 0, 0, 0.64)), s.Radius(6), s.Padding(4, 7), s.Gap(5), s.Align(s.Center)).Children(func() {
+					wake()
+				}).Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill))
+			ui.Show(visible, func() {
+				ui.DynamicOn(expanded.Get, func(large bool) {
+					session.renderLiveHeader(large, height, collapse)
+					w.renderLiveControls(session, large, mic, dragging)
+				})
+			})
+		})
+	})
+}
+
+var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: s.RGBA(0, 0, 0, 0.8), To: s.Transparent, Angle: 180})
+
+func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int], collapse func()) {
+	header := ui.Row().Style(
+		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Padding(8, 12, 24),
+		s.Align(s.Center), s.Gap(8), liveHeaderShade, dockTextMotion(-4),
+	)
+	if large && runtime.GOOS == "windows" {
+		bar := ui.Current().TitleBar()
+		header.DragWindow().Style(s.PaddingRight(func() float32 { return 12 + bar.Get().Right }))
+	}
+	header.Children(func() {
+		if large {
+			viewerButton("返回聊天", iconChevronLeft, collapse)
+		}
+		ui.Text(session.title).TooltipTruncated().Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+		ui.Row().Style(s.NoShrink(true), s.Radius(5), s.Overflow(s.Clip), s.FontWeight(s.Semibold), s.FontSize(12)).Children(func() {
+			ui.Show(func() bool { return height.Get() > 0 }, func() {
 				ui.Text(func() string {
-					if session.publishing && !session.ready.Get() {
-						return "准备中"
+					if session.fps > 0 {
+						return fmt.Sprintf("%dp %d FPS", height.Get(), session.fps)
 					}
-					return "直播"
-				}).Style(s.TextColor(s.Hex("#ff626e")), s.FontSize(12), s.FontWeight(s.Semibold), s.NoShrink(true))
-				ui.Text(session.title).Style(s.TextColor(s.Hex("#ffffff")), s.SingleLine(true), s.FontSize(12), s.MinWidth(0))
+					return fmt.Sprintf("%dp", height.Get())
+				}).Style(s.Background(s.RGBA(65, 66, 74, 0.92)), s.Padding(2, 6))
 			})
-			if session.quality != "" {
-				ui.Show(expanded, func() {
-					ui.Text(session.quality).Style(s.Position(s.Absolute), s.Top(8), s.Right(8), s.FontSize(12), s.TextColor(s.Hex("#ffffff")), s.Background(s.RGBA(0, 0, 0, 0.64)), s.Radius(6), s.Padding(4, 7))
+			ui.Text(func() string {
+				if session.publishing && !session.ready.Get() {
+					return "准备中"
+				}
+				return "直播"
+			}).Style(s.Background(s.Hex("#da373c")), s.TextColor(s.Hex("#ffffff")), s.Padding(2, 6))
+		})
+	})
+}
+
+var liveControlGroup = s.Of(
+	s.Background(s.RGBA(12, 13, 16, 0.93)), s.Radius(12), s.Padding(5), s.Align(s.Center),
+	s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.13)),
+)
+
+func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAudioControlConfig, dragging *ui.Signal[bool]) {
+	ui.Row().Style(
+		s.Position(s.Absolute), s.Bottom(8), s.When(w.video.expanded, s.Bottom(18)),
+		s.Width(s.Fill), s.Justify(s.Center), s.Gap(10), dialogMotion,
+	).Children(func() {
+		if large {
+			ui.Row().Style(liveControlGroup).Children(func() { w.renderDockAudioControl(mic) })
+		}
+		ui.Row().Style(liveControlGroup, s.Gap(4)).Children(func() {
+			if session.publishing {
+				icon := iconScreenStop
+				if session.camera {
+					icon = iconCameraOff
+				}
+				viewerAction("停止直播", w.stopLive).Style(
+					s.Width(38), s.Radius(8), s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
+				).Children(func() {
+					ui.Icon(icon).Style(s.FontSize(20), s.TextColor(colorOnlineGreen))
 				})
+			} else {
+				vol := ui.NewSignal(float64(session.display.Volume.Load()))
+				ui.Icon(iconVolume).Style(s.FontSize(16), s.MarginLeft(6))
+				ui.Slider(vol, 0, 150).Label("直播音量").Style(s.Width(84), s.Margin(0, 6)).OnPress(dragging.Set).
+					OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
+				viewerButton("退出观看", iconClose, w.stopLive)
 			}
-			ui.Row().Style(s.Position(s.Absolute), s.Bottom(9), s.Width(s.Fill), s.Padding(0, 9), s.Justify(s.End), s.When(expanded, s.Justify(s.Center), s.Bottom(18))).Children(func() {
-				ui.Row().Style(s.Radius(8), s.Padding(2), s.Align(s.Center), viewerControls, s.When(expanded, s.Gap(5), s.Padding(5, 8), s.Radius(12))).Children(func() {
-					ui.Show(expanded, w.renderVoiceToggles)
-					if !session.publishing {
-						vol := ui.NewSignal(float64(100))
-						ui.Slider(vol, 0, 150).Label("直播音量").Style(s.Width(96), s.Margin(0, 8)).OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
+			if large {
+				ui.DynamicOn(w.video.fullscreen.Get, func(on bool) {
+					if on {
+						viewerButton("退出全屏", iconContract, func() { w.video.fullscreen.Set(false) })
 					} else {
-						viewerAction("视频设置", func() { w.showSettings(settingsTabVideo) }).Group().Children(func() {
-							ui.Icon(iconSettings).Style(s.TextColor(s.Palette.Text), settingsGear)
-						})
+						viewerButton("全屏", iconExpand, func() { w.video.fullscreen.Set(true) })
 					}
-					ui.DynamicOn(expanded.Get, func(full bool) {
-						if full {
-							viewerButton("返回聊天", iconContract, collapse)
-							ui.DynamicOn(fullscreen.Get, func(on bool) {
-								if on {
-									viewerButton("退出全屏", iconContract, func() { fullscreen.Set(false) })
-								} else {
-									viewerButton("全屏", iconExpand, func() { fullscreen.Set(true) })
-								}
-							})
-						} else {
-							viewerButton("展开画面", iconExpand, func() { expanded.Set(true) })
-						}
-					})
-					viewerButton(ternaryString(session.publishing, "停止直播", "退出观看"), iconClose, w.stopLive).Style(s.Background(colorMutedPillBg))
 				})
-			})
+			} else {
+				viewerButton("展开画面", iconExpand, func() { w.video.expanded.Set(true) })
+			}
 		})
 	})
 }

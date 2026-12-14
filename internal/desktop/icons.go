@@ -2,6 +2,8 @@ package desktop
 
 import "github.com/egoist/mygo/ui"
 
+const screenOutline = `<rect x="2" y="2.5" width="20" height="15" rx="3.5"/><path d="M12 17.5V21m-4 0h8"/>`
+
 func outlineIcon(shapes string) *ui.SVG {
 	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">` + shapes + `</svg>`))
 }
@@ -62,9 +64,9 @@ var (
 
 	iconCameraOff = outlineIcon(`<path d="M3 21 21 3M14 5H5a3 3 0 0 0-3 3v8q0 1 .6 1.8M7 19h6a3 3 0 0 0 3-3v-5.5L22 7v10l-6-3"/>`)
 
-	iconShareScreen = outlineIcon(`<rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-4 0h8M8 13q0-4 8-4m-3-3 3 3-3 3"/>`)
+	iconShareScreen = outlineIcon(screenOutline + `<path d="M7.5 13.75a4 4 0 0 1 4-4h5M13.75 7l2.75 2.75-2.75 2.75"/>`)
 
-	iconScreenStop = outlineIcon(`<rect x="2" y="3" width="20" height="14" rx="3"/><path d="M12 17v4m-4 0h8"/><rect x="9" y="7" width="6" height="6" rx="1"/>`)
+	iconScreenStop = outlineIcon(screenOutline + `<path d="m9 7 6 6m0-6-6 6"/>`)
 
 	iconArrowRight = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>`))
 

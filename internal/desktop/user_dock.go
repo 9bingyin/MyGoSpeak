@@ -260,20 +260,7 @@ func (w *Window) renderUserDockRow() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(3), s.NoShrink(true)).Children(func() {
 			w.renderDockAFKControl()
 
-			w.renderDockAudioControl(dockAudioControlConfig{
-				muted:         w.micMuted,
-				mutedLabel:    "取消闭麦",
-				unmutedLabel:  "闭麦",
-				iconNormal:    iconMic,
-				iconMuted:     iconMicOff,
-				arrowLabel:    "选择麦克风",
-				arrowTooltip:  "输入设备与输入音量",
-				onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
-				device:        w.inputDevice,
-				deviceTitle:   "输入设备",
-				volumeTitle:   "输入音量",
-				volumeSig:     w.settings.inputDB,
-			})
+			w.renderDockAudioControl(w.microphoneControl())
 
 			w.renderDockAudioControl(dockAudioControlConfig{
 				muted:         w.speakerMuted,
@@ -632,6 +619,23 @@ type dockAudioControlConfig struct {
 	volumeSig                *ui.Signal[float64]
 }
 
+func (w *Window) microphoneControl() dockAudioControlConfig {
+	return dockAudioControlConfig{
+		muted:         w.micMuted,
+		mutedLabel:    "取消闭麦",
+		unmutedLabel:  "闭麦",
+		iconNormal:    iconMic,
+		iconMuted:     iconMicOff,
+		arrowLabel:    "选择麦克风",
+		arrowTooltip:  "输入设备与输入音量",
+		onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
+		device:        w.inputDevice,
+		deviceTitle:   "输入设备",
+		volumeTitle:   "输入音量",
+		volumeSig:     w.settings.inputDB,
+	}
+}
+
 func renderVoiceIcon(muted *ui.Signal[bool], normal, off *ui.SVG) {
 	sweep := ui.NewAnimated(100, quickMotion)
 	turn := ui.NewAnimated(0, quickMotion)
@@ -813,7 +817,10 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 
 		ui.ButtonBase().Group().
 			Label("语音设置").
-			OnClick(w.openSettings).
+			OnClick(func() {
+				cfg.device.popoverOpen.Set(false)
+				w.openSettings()
+			}).
 			Style(
 				s.Width(s.Fill),
 				s.Padding(9, 10),
