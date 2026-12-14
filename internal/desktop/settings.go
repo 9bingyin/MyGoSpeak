@@ -334,7 +334,7 @@ func (w *Window) micTestDisabledReason() string {
 	if w.away.Get() {
 		states = append(states, locales.AwayState())
 	}
-	if w.manualMicMuted.Get() {
+	if w.manualMicMuted.Get() || w.snapshot.Get().ChannelMuted {
 		states = append(states, locales.MutedMic())
 	}
 	if w.speakerMuted.Get() {

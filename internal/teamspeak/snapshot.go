@@ -44,6 +44,7 @@ type LogEntry struct {
 
 // ServerSnapshot is an immutable view of the active TeamSpeak session for the desktop UI.
 type ServerSnapshot struct {
+	Revision        uint64
 	SessionGen      uint64
 	StreamP2P       bool
 	Streams         []stream.Info
@@ -55,11 +56,13 @@ type ServerSnapshot struct {
 	Nickname        string
 	HasLastConnect  bool
 	Status          ts.Status
+	ConnectPhase    tsclient.ConnectPhase
 	Reconnecting    bool
 	View            tsclient.ServerView
 	SelfID          ts.ClientID
 	SelfChannelID   ts.ChannelID
 	MicrophoneMuted bool // Manual mute; SpeakerMuted also silences input.
+	ChannelMuted    bool // Safety mute after landing outside the previous channel.
 	SpeakerMuted    bool
 	Away            bool
 	AwayMessage     string

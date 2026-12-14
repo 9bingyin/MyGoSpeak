@@ -10,6 +10,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
@@ -264,15 +265,14 @@ func (w *Window) renderConnectingState() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Spinner()
 				ui.Text(func() string {
-					logs := w.snapshot.Get().ConnectLogs
-					if len(logs) > 0 {
-						last := logs[len(logs)-1].Line
-						switch {
-						case strings.Contains(last, "tsdns"), strings.Contains(last, "dns srv"):
-							return locales.Resolving()
-						case strings.Contains(last, "clientinit"), strings.Contains(last, "crypto negotiation"), strings.Contains(last, "initivexpand2"):
-							return locales.Authenticating()
-						}
+					snap := w.snapshot.Get()
+					switch {
+					case snap.ConnectionID != 0 && snap.View.Status == tsclient.ViewLoading:
+						return locales.SyncingChannels()
+					case snap.ConnectPhase == tsclient.ConnectPhaseOpen:
+						return locales.Resolving()
+					case snap.ConnectPhase == tsclient.ConnectPhaseJoin:
+						return locales.Authenticating()
 					}
 					return locales.Establishing()
 				}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))

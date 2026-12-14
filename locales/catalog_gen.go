@@ -2614,6 +2614,18 @@ func (msgs Messages) Establishing() string {
 	return Catalog.Format(msgs.locale, "establishing", nil)
 }
 
+// SyncingChannels says "正在同步频道"
+// in the language the app shows.
+func SyncingChannels() string {
+	return i18n.Say(func(l string) string { return In(l).SyncingChannels() })
+}
+
+// SyncingChannels says "正在同步频道"
+// in the language of msgs.
+func (msgs Messages) SyncingChannels() string {
+	return Catalog.Format(msgs.locale, "syncingChannels", nil)
+}
+
 // EstimateHint says "* 估算值"
 // in the language the app shows.
 func EstimateHint() string {
@@ -4352,6 +4364,18 @@ func MoveFailed() string {
 // in the language of msgs.
 func (msgs Messages) MoveFailed() string {
 	return Catalog.Format(msgs.locale, "moveFailed", nil)
+}
+
+// ChannelRestoreFailed says "未能返回原频道，已关闭麦克风"
+// in the language the app shows.
+func ChannelRestoreFailed() string {
+	return i18n.Say(func(l string) string { return In(l).ChannelRestoreFailed() })
+}
+
+// ChannelRestoreFailed says "未能返回原频道，已关闭麦克风"
+// in the language of msgs.
+func (msgs Messages) ChannelRestoreFailed() string {
+	return Catalog.Format(msgs.locale, "channelRestoreFailed", nil)
 }
 
 // MultipleConfigs says "存在多个账户配置，无法修改徽章"

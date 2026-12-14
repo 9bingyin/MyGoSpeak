@@ -518,6 +518,9 @@ func (w *Window) renderToastViewport() {
 
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	previous := w.snapshot.Peek()
+	if snap.Revision < previous.Revision {
+		return
+	}
 	newSession := snap.SessionGen != previous.SessionGen
 	newConnection := newSession || snap.ConnectionID != previous.ConnectionID
 	if w.mounted {
@@ -578,7 +581,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	if nick := strings.TrimSpace(snap.SelfNickname()); nick != "" {
 		w.quickNickname.Set(nick)
 	}
-	if snap.Status == ts.StatusDisconnected && !snap.Reconnecting {
+	if snap.Status != ts.StatusConnected {
 		w.appAudio.activeID.Set("")
 		w.appAudio.activeName.Set("")
 	}
@@ -699,7 +702,7 @@ func (w *Window) joinChannel(sessionGen uint64, channelID ts.ChannelID, password
 func (w *Window) applyMuteState(mic, speaker bool) {
 	w.manualMicMuted.Set(mic)
 	w.speakerMuted.Set(speaker)
-	w.micMuted.Set(mic || speaker)
+	w.micMuted.Set(mic || speaker || w.snapshot.Peek().ChannelMuted)
 }
 
 func (w *Window) setMicrophoneMuted(muted bool) {
@@ -724,6 +727,8 @@ func (w *Window) setMuteState(mic, speaker bool) {
 			if ctx.Err() == nil {
 				cancel()
 				w.cancelMute = nil
+				snap := w.snapshot.Peek()
+				w.applyMuteState(snap.MicrophoneMuted, snap.SpeakerMuted)
 				w.notifyError(locales.MuteFailed(), err)
 			}
 		})
@@ -1221,7 +1226,7 @@ func (w *Window) selectAppAudio(app audioengine.AudioApp) {
 		w.dispatch(func() {
 			w.appAudio.busy.Set(false)
 			cur := w.snapshot.Peek()
-			if cur.SessionGen != snap.SessionGen || cur.Status != ts.StatusConnected {
+			if cur.SessionGen != snap.SessionGen || cur.ConnectionID != snap.ConnectionID || cur.Status != ts.StatusConnected {
 				if err == nil {
 					w.stopAppAudio()
 				}

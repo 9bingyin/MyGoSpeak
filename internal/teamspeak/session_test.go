@@ -3,6 +3,7 @@ package teamspeak
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+	"github.com/honeybbq/teamspeak-go/errcode"
 	"github.com/honeybbq/teamspeak-go/identity"
 )
 
@@ -506,6 +508,49 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 			t.Fatalf("expected cancel -> detach -> mic:false order on AFK disconnect, got events=%v", events)
 		}
 	})
+}
+
+func TestRetryServerRefusal(t *testing.T) {
+	for _, test := range []struct {
+		code    errcode.Code
+		attempt int
+		retry   bool
+	}{
+		{errcode.ServerInvalidPassword, 1, false},
+		{errcode.BanFlooding, 1, false},
+		{errcode.ClientVersionOutdated, 1, false},
+		{errcode.ParameterInvalid, 2, true},
+		{errcode.ParameterInvalid, 3, false},
+		{errcode.ClientTooManyClonesConnected, 3, true},
+		{errcode.ClientCannotVerifyNow, 3, true},
+	} {
+		if shouldRetry(&ts.ServerError{Code: test.code}, test.attempt) != test.retry {
+			t.Errorf("code=%v attempt=%d: want retry=%t", test.code, test.attempt, test.retry)
+		}
+	}
+}
+
+func TestSessionRepeatedConnectionLoss(t *testing.T) {
+	vc := &fakeVoiceController{}
+	s := NewSession(vc)
+	s.speaking = map[ts.ClientID]bool{5: true}
+	s.handleDisconnected(nil, s.generation, tsclient.DisconnectedEvent{WillReconnect: true, Err: errors.New("network lost")})
+	s.appendConnectLog(s.generation, "retry 1")
+	s.handleDisconnected(nil, s.generation, tsclient.DisconnectedEvent{WillReconnect: true, Err: context.DeadlineExceeded})
+	snap := s.Snapshot()
+	if !snap.Reconnecting || len(snap.Speaking) != 0 || !slices.Contains(vc.events, "detach") {
+		t.Errorf("reconnecting=%t speaking=%v events=%v", snap.Reconnecting, snap.Speaking, vc.events)
+	}
+	if len(snap.Messages) != 1 || !strings.Contains(snap.Messages[0].Body, "network lost") {
+		t.Errorf("expected one interruption: %v", snap.Messages)
+	}
+	if len(snap.ConnectLogs) == 0 || snap.ConnectLogs[0].Line != "retry 1" {
+		t.Errorf("lost previous attempt: %v", snap.ConnectLogs)
+	}
+	s.handleDisconnected(nil, s.generation, tsclient.DisconnectedEvent{Err: errors.New("banned")})
+	if snap := s.Snapshot(); snap.Reconnecting || snap.LastError != "banned" || len(snap.Messages) != 2 {
+		t.Fatalf("reconnecting=%t error=%q messages=%d", snap.Reconnecting, snap.LastError, len(snap.Messages))
+	}
 }
 
 func TestSessionAwayEditInterruptedByReconnect(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+	"github.com/honeybbq/teamspeak-go/errcode"
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/honeybbq/teamspeak-go/versions"
@@ -31,6 +32,12 @@ var (
 	ErrNoPreviousConn  = locales.NewError(locales.NoPreviousConnection)
 )
 
+type voiceChannel struct {
+	serverUID string
+	id        ts.ChannelID
+	password  string
+}
+
 // Session manages a single active teamspeak-go client and publishes immutable snapshots.
 type Session struct {
 	voice VoiceController
@@ -43,6 +50,7 @@ type Session struct {
 
 	mu                   sync.RWMutex
 	generation           uint64
+	revision             uint64
 	clientSyncGen        uint64
 	stateSeq             uint64
 	syncedStateSeq       uint64
@@ -53,19 +61,23 @@ type Session struct {
 	sessionCancel        context.CancelFunc
 	connectCancel        context.CancelFunc
 	syncedSession        uint64
+	lastChannel          voiceChannel
 	hasLastParams        bool
 	lastParams           ConnectParams
 	clientInfo           string
+	sharedClientInfo     string
 	account              *myteamspeak.Account
 	shareAccount         bool
 	bookmarkID           string
 	serverUID            string
 	address              string
 	nickname             string
+	phase                tsclient.ConnectPhase
 	connecting           bool
 	reconnecting         bool
 	detaching            bool
 	microphoneMuted      bool
+	channelMuted         bool
 	speakerMuted         bool
 	away                 bool
 	awayMessage          string
@@ -73,6 +85,8 @@ type Session struct {
 	confirmedAwayMessage string
 	speaking             map[ts.ClientID]bool
 	lastError            string
+	logMu                sync.Mutex
+	logGeneration        uint64
 	connectLogs          []LogEntry
 	nextLogID            uint64
 	onStreamLog          func()
@@ -148,6 +162,7 @@ func (s *Session) RoundTrip() (tsclient.RoundTripEstimate, bool) {
 
 func (s *Session) snapshotLocked() ServerSnapshot {
 	snap := ServerSnapshot{
+		Revision:        s.revision,
 		SessionGen:      s.generation,
 		ServerUID:       s.serverUID,
 		BookmarkID:      s.bookmarkID,
@@ -157,44 +172,64 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		Status:          ts.StatusDisconnected,
 		Reconnecting:    s.reconnecting,
 		MicrophoneMuted: s.microphoneMuted,
+		ChannelMuted:    s.channelMuted,
 		SpeakerMuted:    s.speakerMuted,
 		Away:            s.away,
 		AwayMessage:     s.awayMessage,
 		Speaking:        maps.Clone(s.speaking),
 		// Both histories are append-only. Speaker updates can share their existing prefix.
-		Messages:    slices.Clip(s.messages),
-		ConnectLogs: slices.Clip(s.connectLogs),
-		LastError:   s.lastError,
+		Messages:     slices.Clip(s.messages),
+		ConnectLogs:  s.ConnectionLogs(),
+		ConnectPhase: s.phase,
+		LastError:    s.lastError,
 	}
 
-	if s.client != nil {
-		snap.Status = s.client.Status()
-		snap.ShareAccount = s.shareAccount
-		if s.connecting && snap.Status == ts.StatusDisconnected {
+	if s.connecting {
+		snap.Status = ts.StatusConnecting
+	}
+	cli := s.client
+	if cli == nil {
+		return snap
+	}
+	snap.ConnectionID = cli.Session()
+	snap.ShareAccount = s.shareAccount
+	if !s.connecting {
+		snap.Status = cli.Status()
+	}
+	// The transport can stop before OnDisconnected reaches the event queue.
+	if s.syncedSession != 0 && (snap.Status != ts.StatusConnected || snap.ConnectionID != s.syncedSession) {
+		snap.Reconnecting = true
+		snap.Status = ts.StatusDisconnected
+	}
+	if snap.Reconnecting {
+		if snap.Status == ts.StatusConnected {
 			snap.Status = ts.StatusConnecting
 		}
-		if s.streams != nil && snap.Status == ts.StatusConnected && !snap.Reconnecting && s.streams.Supported() {
+		snap.Speaking = nil
+		snap.SelfChannelID = s.lastChannel.id
+		return snap
+	}
+	snap.View = cli.View()
+	if snap.Status == ts.StatusConnected {
+		snap.SelfID = cli.ClientID()
+		snap.SelfChannelID = cli.ChannelID()
+		if s.streams != nil && s.streams.Supported() {
 			snap.StreamP2P = true
 			snap.Streams = s.streams.List()
 		}
-		snap.ConnectionID = s.client.Session()
-		snap.View = s.client.View()
-		snap.SelfID = s.client.ClientID()
-		snap.SelfChannelID = s.client.ChannelID()
-	} else if s.connecting {
-		snap.Status = ts.StatusConnecting
 	}
 	return snap
 }
 
 func (s *Session) notify() {
-	s.mu.RLock()
+	s.mu.Lock()
+	s.revision++
 	snap := s.snapshotLocked()
 	listeners := make([]func(ServerSnapshot), 0, len(s.listeners))
 	for _, fn := range s.listeners {
 		listeners = append(listeners, fn)
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	for _, fn := range listeners {
 		fn(snap)
@@ -223,37 +258,45 @@ func (s *Session) SetAccount(user *myteamspeak.Account, bookmarks []storage.Book
 		return
 	}
 	s.shareAccount = false
-	if s.connectCancel != nil {
-		s.connectCancel()
-	}
-	cli := s.client
-	stopRetry := cli != nil && (s.reconnecting || cli.Status() != ts.StatusConnected)
+	s.stopRetryLocked()
 	s.mu.Unlock()
 	s.notify()
-	if stopRetry {
-		// The SDK caches ShouldRetry before waiting for backoff.
-		go func() {
-			s.transitionMu.Lock()
-			defer s.transitionMu.Unlock()
-			s.mu.RLock()
-			active := s.client == cli
-			s.mu.RUnlock()
-			if !active {
-				return
-			}
-			if err := s.disconnectLocked(context.Background(), false); err != nil {
-				slog.Error("stopping myTeamSpeak reconnect", "error", err)
-			}
-		}()
-	}
 }
 
 // SetClientInfo sets the application metadata for future connections.
 // An empty value also hides the platform.
 func (s *Session) SetClientInfo(info string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.clientInfo = info
-	s.mu.Unlock()
+	if s.sharedClientInfo != "" && info != s.sharedClientInfo {
+		s.stopRetryLocked()
+	}
+}
+
+// The SDK caches ShouldRetry before backoff. Cancel a pending attempt when
+// the user revokes permission to send information in the handshake.
+func (s *Session) stopRetryLocked() {
+	if s.connectCancel != nil {
+		s.connectCancel()
+	}
+	cli := s.client
+	if cli == nil || (!s.reconnecting && cli.Status() == ts.StatusConnected) {
+		return
+	}
+	go func() {
+		s.transitionMu.Lock()
+		defer s.transitionMu.Unlock()
+		s.mu.RLock()
+		active := s.client == cli
+		s.mu.RUnlock()
+		if !active {
+			return
+		}
+		if err := s.disconnectLocked(context.Background(), false); err != nil {
+			slog.Error("stopping reconnect", "error", err)
+		}
+	}()
 }
 
 func (s *Session) cancelInFlightConnect() {
@@ -295,10 +338,10 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	gen := s.generation
 	s.resetClientSyncLocked()
 	s.connectCancel = connectCancel
-	s.syncedSession = 0
 	s.hasLastParams = true
 	s.lastParams = params
 	info := s.clientInfo
+	s.sharedClientInfo = info
 	user := s.account
 	shareAccount := !params.DisableMyTeamSpeak && user != nil && user.HasVoiceIdentity()
 	s.shareAccount = shareAccount
@@ -306,6 +349,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.address = address
 	s.nickname = nickname
 	s.connectLogLevel.Set(slog.LevelDebug)
+	s.phase = tsclient.ConnectPhaseOpen
 	s.connecting = true
 	s.reconnecting = false
 	if switchingServer {
@@ -315,7 +359,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.speaking = nil
 	s.lastError = ""
 	s.messages = nil
-	s.connectLogs = nil
+	s.clearLogsLocked()
 	s.mu.Unlock()
 	if switchingServer {
 		s.syncVoiceMuteState()
@@ -331,7 +375,9 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 
 	// TeamSpeak signs platform and version together. Only metadata can carry our own version.
 	version := versions.Windows_3_X_X_5680278000
-	var reconnect tsclient.ReconnectOptions
+	reconnect := tsclient.ReconnectOptions{Backoff: tsclient.BackoffPolicy{
+		InitialDelay: 2 * time.Second, MaxDelay: 15 * time.Second,
+	}}
 	if info != "" {
 		switch runtime.GOOS {
 		case "linux":
@@ -340,14 +386,11 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 			version = versions.OSX_3_X_X_5680278000
 		}
 	}
-	if info != "" || shareAccount {
-		// Retries reuse the original client options; never retry with revoked credentials.
-		reconnect.ShouldRetry = func(err error, attempt int) bool {
-			s.mu.RLock()
-			shared := s.generation == gen && (info == "" || s.clientInfo == info) && (!shareAccount || s.shareAccount)
-			s.mu.RUnlock()
-			return shared && tsclient.DefaultShouldRetry(err, attempt)
-		}
+	reconnect.ShouldRetry = func(err error, attempt int) bool {
+		s.mu.RLock()
+		shared := s.generation == gen && (info == "" || s.clientInfo == info) && (!shareAccount || s.shareAccount)
+		s.mu.RUnlock()
+		return shared && shouldRetry(err, attempt)
 	}
 	logger := s.newConnectLogger(gen)
 	opts := []tsclient.Option{
@@ -356,6 +399,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		tsclient.WithVersion(version),
 		tsclient.WithMetaData(info),
 		tsclient.WithReconnect(reconnect),
+		tsclient.WithConnectionTimeouts(16*time.Second, 11*time.Second),
 	}
 	if shareAccount {
 		opt, err := user.VoiceOption()
@@ -410,11 +454,9 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		s.connectCancel = nil
 	}
 	stillActive := s.generation == gen && s.client == cli
-	if stillActive {
-		s.finishConnectingLocked()
-	}
 	if err != nil {
 		if stillActive {
+			s.finishConnectingLocked()
 			s.client = nil
 			s.streams = nil
 			s.sessionCancel = nil
@@ -423,7 +465,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 				s.bookmarkID = ""
 				s.address = ""
 				s.lastError = ""
-				s.connectLogs = nil
+				s.clearLogsLocked()
 			} else {
 				s.lastError = err.Error()
 			}
@@ -442,10 +484,21 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		return context.Canceled
 	}
 
-	s.syncInitialClientStateOnce(sessionCtx, cli, gen)
-	s.voice.AttachClient(cli)
 	s.notify()
 	return nil
+}
+
+func shouldRetry(err error, attempt int) bool {
+	if refusal, ok := errors.AsType[*ts.ServerError](err); ok {
+		switch refusal.Code {
+		case errcode.ClientVersionOutdated, errcode.ClientInvalidPassword, errcode.ClientLoginNotPermitted,
+			errcode.ClientHacked, errcode.ClientIsFlooding:
+			return false
+		case errcode.ParameterInvalid:
+			return attempt <= 2
+		}
+	}
+	return tsclient.DefaultShouldRetry(err, attempt)
 }
 
 // Reconnect reopens the most recent connection parameters (preserving password and default channel).
@@ -486,6 +539,9 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.client = nil
 	s.shareAccount = false
 	s.serverUID = ""
+	s.lastChannel = voiceChannel{}
+	s.sharedClientInfo = ""
+	s.channelMuted = false
 	s.sessionCancel = nil
 	s.connectCancel = nil
 	s.finishConnectingLocked()
@@ -494,7 +550,7 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.address = ""
 	s.speaking = nil
 	s.messages = nil
-	s.connectLogs = nil
+	s.clearLogsLocked()
 	s.lastError = ""
 	s.mu.Unlock()
 
@@ -528,9 +584,15 @@ func (s *Session) MoveToChannel(ctx context.Context, sessionGen uint64, channelI
 	if err != nil {
 		return err
 	}
+	session := cli.Session()
 	if err := cli.MoveClient(ctx, cli.ClientID(), channelID, ts.ClientMoveOptions{Password: password}); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.client == cli && s.syncedSession == session && cli.Session() == session && cli.ChannelID() == channelID {
+		s.lastChannel = voiceChannel{s.serverUID, channelID, password}
+	}
+	s.mu.Unlock()
 	s.notify()
 	return nil
 }
@@ -563,7 +625,7 @@ func (s *Session) SendMessage(ctx context.Context, sessionGen uint64, target ts.
 }
 
 func (s *Session) inputMutedLocked() bool {
-	return s.microphoneMuted || s.speakerMuted
+	return s.microphoneMuted || s.speakerMuted || s.channelMuted
 }
 
 func (s *Session) syncVoiceMuteState() {
@@ -600,11 +662,12 @@ func (s *Session) canSyncLocked(v clientSyncVersion) bool {
 	if s.client == nil {
 		return s.updateClientFn != nil
 	}
-	return s.client.Status() == ts.StatusConnected && s.client.Session() == v.session
+	return s.syncedSession == v.session && v.session != 0 && s.client.Status() == ts.StatusConnected && s.client.Session() == v.session
 }
 
 func (s *Session) resetClientSyncLocked() {
 	s.clientSyncGen++
+	s.syncedSession = 0
 	s.syncedStateSeq = 0
 	s.confirmedAway = false
 	s.confirmedAwayMessage = ""
@@ -679,6 +742,10 @@ func (s *Session) updateClientState(ctx context.Context, change func()) error {
 // SetMuteState applies both controls together, preserving the manual mic preference.
 func (s *Session) SetMuteState(ctx context.Context, manualMic, speaker bool) error {
 	return s.updateClientState(ctx, func() {
+		// Restoring speaker output alone must not open the mic in a fallback channel.
+		if manualMic || (!speaker && !s.speakerMuted) {
+			s.channelMuted = false
+		}
 		s.microphoneMuted = manualMic
 		s.speakerMuted = speaker
 	})
@@ -698,14 +765,14 @@ func (s *Session) SetAway(ctx context.Context, away bool, message string) error 
 
 func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, error) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	cli := s.client
 	gen := s.generation
-	s.mu.RUnlock()
 
 	if expectedGen != 0 && gen != expectedGen {
 		return nil, ErrStaleSession
 	}
-	if cli == nil || cli.Status() != ts.StatusConnected {
+	if cli == nil || s.syncedSession == 0 || cli.Session() != s.syncedSession || cli.Status() != ts.StatusConnected {
 		return nil, ts.ErrNotConnected
 	}
 	return cli, nil
@@ -713,12 +780,28 @@ func (s *Session) activeConnectedClient(expectedGen uint64) (*tsclient.Client, e
 
 func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
 	var publicKey string
+	progress := func(phase tsclient.ConnectPhase) {
+		s.mu.Lock()
+		if s.generation != gen || (!s.connecting && !s.reconnecting) {
+			s.mu.Unlock()
+			return
+		}
+		s.phase = phase
+		s.mu.Unlock()
+		s.notify()
+	}
 	return &tsclient.Trace{
+		ResolveStart: func(info tsclient.ResolveStartInfo) {
+			s.appendConnectLog(gen, fmt.Sprintf("time=%s level=DEBUG resolve attempt=%d", time.Now().Format("15:04:05.000"), info.Attempt))
+			progress(tsclient.ConnectPhaseOpen)
+		},
+		ConnectStart: func(tsclient.ConnectStartInfo) { progress(tsclient.ConnectPhaseHandshake) },
 		AttemptFailed: func(info tsclient.AttemptFailedInfo) {
 			s.appendConnectLog(gen, fmt.Sprintf("time=%s level=DEBUG connect target=%s phase=%v waiting=%s duration=%s %T: %v", time.Now().Format("15:04:05.000"), info.Target, info.Phase, info.WaitingFor, info.Duration, info.Err, info.Err))
 		},
 		HandshakeDone: func(info tsclient.HandshakeDoneInfo) {
 			publicKey = info.ServerPublicKey
+			progress(tsclient.ConnectPhaseJoin)
 		},
 		SessionStart: func(info tsclient.SessionStartInfo) {
 			// Some servers omit virtualserver_unique_identifier from initserver.
@@ -736,29 +819,16 @@ func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
 }
 
 func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx context.Context) {
-	cli.OnConnected(func(tsclient.ConnectedEvent) {
-		s.mu.Lock()
-		if s.generation != gen || s.client != cli {
-			s.mu.Unlock()
-			return
-		}
-		s.finishConnectingLocked()
-		s.reconnecting = false
-		s.lastError = ""
-		s.appendSystemLocked(ts.TextMessageTargetServer, locales.ConnectedServer())
-		s.mu.Unlock()
-		s.notify()
+	cli.OnViewReady(func(tsclient.ViewReadyEvent) {
+		s.startVoiceSession(sessionCtx, cli, gen)
 	})
 
-	cli.OnViewReady(func(tsclient.ViewReadyEvent) {
-		s.mu.RLock()
-		active := s.generation == gen && s.client == cli
-		s.mu.RUnlock()
-		if !active {
-			return
+	cli.OnClientMoved(func(ev tsclient.ClientMovedEvent) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.client == cli && s.syncedSession == cli.Session() && ev.ClientID == cli.ClientID() && ev.TargetChannelID != s.lastChannel.id {
+			s.lastChannel = voiceChannel{serverUID: s.serverUID, id: ev.TargetChannelID}
 		}
-		s.syncInitialClientStateOnce(sessionCtx, cli, gen)
-		s.notify()
 	})
 
 	cli.OnViewChanged(func(tsclient.ViewChangedEvent) {
@@ -837,45 +907,90 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 		s.mu.Unlock()
 		return
 	}
+	repeated := s.reconnecting && ev.WillReconnect
 	s.reconnecting = ev.WillReconnect
+	s.finishConnectingLocked()
 	if ev.WillReconnect {
-		s.connectLogs = nil
 		s.connectLogLevel.Set(slog.LevelDebug)
+	} else {
+		s.lastChannel = voiceChannel{}
 	}
 	s.resetClientSyncLocked()
-	if !ev.WillReconnect {
-		s.speaking = nil
+	s.speaking = nil
+	if repeated {
+		s.mu.Unlock()
+		s.notify()
+		return
 	}
 	if ev.Err != nil {
 		s.lastError = ev.Err.Error()
 		if ev.WillReconnect {
-			s.appendSystemLocked(ts.TextMessageTargetServer, locales.Interrupted(fmt.Sprint(ev.Err)))
+			s.appendSystemLocked(ts.TextMessageTargetServer, locales.Interrupted(s.lastError))
 		} else {
-			s.appendSystemLocked(ts.TextMessageTargetServer, locales.LostConnection(fmt.Sprint(ev.Err)))
+			s.appendSystemLocked(ts.TextMessageTargetServer, locales.LostConnection(s.lastError))
 		}
 	} else {
 		s.appendSystemLocked(ts.TextMessageTargetServer, locales.LeftServer())
 	}
 	s.mu.Unlock()
-	if !ev.WillReconnect {
-		s.voice.DetachClient(cli)
-	}
+	s.voice.DetachClient(cli)
 	s.notify()
 }
 
-func (s *Session) syncInitialClientStateOnce(ctx context.Context, cli *tsclient.Client, gen uint64) {
-	s.mu.Lock()
-	if s.generation != gen || s.client != cli {
-		s.mu.Unlock()
+func (s *Session) startVoiceSession(ctx context.Context, cli *tsclient.Client, gen uint64) {
+	s.mu.RLock()
+	if s.generation != gen || s.client != cli || s.syncedSession != 0 || cli.Status() != ts.StatusConnected {
+		s.mu.RUnlock()
 		return
 	}
 	version := s.clientSyncVersionLocked()
-	if version.session != 0 && s.syncedSession == version.session {
+	target, uid := s.lastChannel, s.serverUID
+	s.mu.RUnlock()
+
+	view := cli.View()
+	if view.Status != tsclient.ViewLive {
+		return
+	}
+	// Never start capture in the lobby while returning to the previous channel.
+	var moveErr error
+	sameServer := uid != "" && uid == target.serverUID
+	if target.id != 0 && sameServer && cli.ChannelID() != target.id {
+		if _, ok := view.Channel(target.id); ok {
+			moveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			moveErr = cli.MoveClient(moveCtx, cli.ClientID(), target.id, ts.ClientMoveOptions{Password: target.password})
+			cancel()
+		}
+	}
+
+	s.transitionMu.Lock()
+	defer s.transitionMu.Unlock()
+	s.mu.Lock()
+	if s.client != cli || s.clientSyncVersionLocked() != version || cli.Status() != ts.StatusConnected {
 		s.mu.Unlock()
 		return
 	}
+	current := cli.ChannelID()
+	if target.id != 0 && (!sameServer || current != target.id) {
+		s.channelMuted = !s.microphoneMuted
+		message := locales.ChannelRestoreFailed()
+		if moveErr != nil {
+			message = locales.ErrorDetail(message, moveErr.Error())
+		}
+		s.appendMessageLocked(ChatMessage{Target: ts.TextMessageTargetChannel, ChannelID: current, Body: message, System: true})
+	}
+	if !sameServer || target.id != current {
+		s.lastChannel = voiceChannel{serverUID: uid, id: current}
+	}
 	s.syncedSession = version.session
+	s.finishConnectingLocked()
+	s.reconnecting = false
+	s.lastError = ""
+	s.appendSystemLocked(ts.TextMessageTargetServer, locales.ConnectedServer())
 	s.mu.Unlock()
+
+	s.syncVoiceMuteState()
+	s.voice.AttachClient(cli)
+	s.notify()
 
 	go func() {
 		if err := cli.SubscribeAllChannels(ctx); err != nil && !errors.Is(err, context.Canceled) {
@@ -934,7 +1049,7 @@ func (s *Session) failConnectSetup(gen uint64, err error) {
 			s.bookmarkID = ""
 			s.address = ""
 			s.lastError = ""
-			s.connectLogs = nil
+			s.clearLogsLocked()
 		} else {
 			s.lastError = err.Error()
 		}
@@ -978,15 +1093,18 @@ func (s *Session) newConnectLogger(gen uint64) *slog.Logger {
 	return slog.New(handler)
 }
 
-func (s *Session) appendLogLocked(line string) {
-	s.nextLogID++
-	s.connectLogs = appendHistory(s.connectLogs, LogEntry{ID: s.nextLogID, Line: line}, 500)
+// SDK logging can run under its client lock. Never take s.mu or call the SDK from the writer.
+func (s *Session) clearLogsLocked() {
+	s.logMu.Lock()
+	s.logGeneration = s.generation
+	s.connectLogs = nil
+	s.logMu.Unlock()
 }
 
 // ConnectionLogs returns the current read-only history without building a server snapshot.
 func (s *Session) ConnectionLogs() []LogEntry {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
 	return slices.Clip(s.connectLogs)
 }
 
@@ -997,14 +1115,12 @@ func (s *Session) SetStreamLogCallback(fn func()) {
 }
 
 func (s *Session) appendConnectLog(gen uint64, line string) {
-	s.mu.Lock()
-	if s.generation != gen || (!s.connecting && !s.reconnecting) {
-		s.mu.Unlock()
-		return
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.logGeneration == gen {
+		s.nextLogID++
+		s.connectLogs = appendHistory(s.connectLogs, LogEntry{ID: s.nextLogID, Line: line}, 500)
 	}
-	s.appendLogLocked(line)
-	s.mu.Unlock()
-	s.notify()
 }
 
 // ForgetConnection drops the last account's reconnect parameters on sign-out.
@@ -1027,7 +1143,7 @@ func (s *Session) appendStreamLog(gen, connection uint64, message string) {
 		s.mu.Unlock()
 		return
 	}
-	s.appendLogLocked(line)
+	s.appendConnectLog(gen, line)
 	changed := s.onStreamLog
 	s.mu.Unlock()
 	if changed != nil {

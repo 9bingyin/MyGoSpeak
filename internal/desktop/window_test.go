@@ -1454,14 +1454,24 @@ func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T)
 		t.Fatalf("must not display '重新连接' during initial connection")
 	}
 
+	joining := svc.Snapshot()
+	joining.View.Status = tsclient.ViewLoading
+	joining.ConnectionID = 1
+	svc.publish(joining)
+	flush()
+	if !tester.HasExactText("正在同步频道") || tester.HasExactText("在线") {
+		t.Error("reported online or wrong phase before channel sync")
+	}
+
 	// Simulate connected state with chat messages, then disconnect: must return to welcome screen.
 	svc.publish(teamspeak.ServerSnapshot{
-		SessionGen: 1,
-		Address:    "voice01.example.com",
-		Nickname:   "Alice",
-		Status:     ts.StatusConnected,
+		SessionGen:    1,
+		Address:       "voice01.example.com",
+		Nickname:      "Alice",
+		Status:        ts.StatusConnected,
+		SelfChannelID: 7,
 		Messages: []teamspeak.ChatMessage{
-			{ID: 1, Target: ts.TextMessageTargetChannel, SenderName: "Bob", Body: "hello", SentAt: time.Now()},
+			{ID: 1, Target: ts.TextMessageTargetChannel, ChannelID: 7, SenderName: "Bob", Body: "hello", SentAt: time.Now()},
 		},
 	})
 	flush()
@@ -1469,7 +1479,19 @@ func TestWindowConnectingOpensDebugLogsAndDisconnectReturnsWelcome(t *testing.T)
 		t.Fatalf("expected chat message while connected")
 	}
 
+	interrupted := svc.Snapshot()
+	interrupted.Revision = 2
+	interrupted.Reconnecting = true
+	interrupted.Status = ts.StatusDisconnected
+	svc.publish(interrupted)
+	svc.publish(teamspeak.ServerSnapshot{Revision: 1, SessionGen: 1, Status: ts.StatusConnected})
+	flush()
+	if !tester.HasExactText("正在重连…") || !tester.HasText("hello") || tester.HasExactText("在线") {
+		t.Error("reconnect should retain chat without showing online")
+	}
+
 	svc.publish(teamspeak.ServerSnapshot{
+		Revision:       3,
 		SessionGen:     1,
 		HasLastConnect: true,
 		Status:         ts.StatusDisconnected,
