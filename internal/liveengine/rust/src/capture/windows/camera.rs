@@ -23,12 +23,14 @@ pub(super) struct MfCameraCapture {
     _mf: MediaFoundation,
 }
 
-// The worker pins the whole capture session to the initializing OS thread.
+// SAFETY: the reader is owned exclusively by the capture mutex; the enclosing
+// apartment guard restricts frame reads and explicit close to the opening thread.
 unsafe impl Send for MfCameraCapture {}
 
 struct MediaFoundation;
 impl Drop for MediaFoundation {
     fn drop(&mut self) {
+        // SAFETY: this guard is created only after MFStartup succeeds, and outlives the reader.
         unsafe {
             let _ = MFShutdown();
         }
@@ -37,7 +39,9 @@ impl Drop for MediaFoundation {
 
 impl MfCameraCapture {
     pub(super) fn open() -> Result<Self, LiveError> {
-        // SAFETY: standard Media Foundation webcam initialization.
+        // SAFETY: the caller initialized the opening thread's apartment. The MF
+        // out-pointers are writable, and MFEnumDeviceSources supplies count initialized
+        // COM references in an array that is freed with CoTaskMemFree.
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
             let mf = MediaFoundation;
@@ -106,7 +110,9 @@ impl MfCameraCapture {
     pub(super) fn next_frame(&mut self) -> Result<Option<BgraFrame>, LiveError> {
         let mut flags = 0u32;
         let mut sample = None;
-        // SAFETY: ReadSample on initialized IMFSourceReader.
+        // SAFETY: the reader was initialized for RGB32 and is used on its opening
+        // thread. Row offsets and lengths are checked against the locked buffer
+        // before reading, and the slices are consumed before Unlock.
         unsafe {
             self.reader.ReadSample(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
@@ -137,8 +143,10 @@ impl MfCameraCapture {
             let stride = self.stride.unsigned_abs() as usize;
             let valid = !ptr.is_null()
                 && stride >= row_bytes
-                && self.height > 0
-                && stride * (self.height - 1) + row_bytes <= cur_len as usize;
+                && stride
+                    .checked_mul(self.height - 1)
+                    .and_then(|offset| offset.checked_add(row_bytes))
+                    .is_some_and(|len| len <= cur_len as usize);
             if !valid {
                 let _ = buf.Unlock();
                 return Err(LiveError::Invalid(

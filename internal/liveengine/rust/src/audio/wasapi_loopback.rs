@@ -88,6 +88,9 @@ pub(super) fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<Sourc
             }
 
             let setup = || -> Result<(IAudioClient, IAudioCaptureClient, HANDLE), LiveError> {
+                // SAFETY: COM is initialized on this worker. Activation receives a
+                // VT_BLOB pointing to the loopback params during the call. The client
+                // and event it uses are owned here and cleaned up together on failure.
                 unsafe {
                     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
                         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -225,6 +228,7 @@ pub(super) fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<Sourc
                                     .checked_mul(8)
                                     .filter(|&len| len <= isize::MAX as usize)
                                 else {
+                                    // SAFETY: return the outstanding packet before abandoning capture.
                                     let _ = unsafe { cap.ReleaseBuffer(frames) };
                                     break 'capture Err(LiveError::Invalid(
                                         "invalid WASAPI buffer length",
@@ -241,14 +245,17 @@ pub(super) fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<Sourc
                                     .map(|pair| pair.map(f32::from_le_bytes));
                                 push_stereo(&mut prod, samples, &mut lost);
                             }
+                            // SAFETY: GetBuffer acquired this packet and no borrowed bytes remain.
                             if let Err(err) = unsafe { cap.ReleaseBuffer(frames) } {
                                 break 'capture Err(err.into());
                             }
                         }
                     };
+                    // SAFETY: this worker owns the started client and has returned its packet.
                     let _ = unsafe { client.Stop() };
                     drop(cap);
                     drop(client);
+                    // SAFETY: the worker owns this handle; no wait or client uses it now.
                     let _ = unsafe { CloseHandle(event) };
                     result
                 }
@@ -258,6 +265,7 @@ pub(super) fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<Sourc
                 }
             };
 
+            // SAFETY: balance this worker's successful CoInitializeEx after releasing its COM objects.
             unsafe { CoUninitialize() };
             result
         })?;

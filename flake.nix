@@ -209,6 +209,7 @@
                 delve
                 go
                 gopls
+                rust-analyzer
                 rustc
                 rustfmt
               ]

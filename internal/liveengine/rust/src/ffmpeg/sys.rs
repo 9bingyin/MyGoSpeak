@@ -49,7 +49,7 @@ pub(super) struct LeYuvList {
     pub(super) count: usize,
 }
 
-extern "C" {
+unsafe extern "C" {
     pub(super) fn le_has_encoder(name: *const c_char) -> c_int;
     pub(super) fn le_has_decoder(name: *const c_char) -> c_int;
     pub(super) fn le_has_hw_type(hw_name: *const c_char) -> c_int;
@@ -135,7 +135,7 @@ pub(super) fn c_err_string(buf: &[c_char]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-extern "C" {
+unsafe extern "C" {
     pub(super) fn le_decode_mjpeg_to_bgra(
         src: *const u8,
         size: usize,

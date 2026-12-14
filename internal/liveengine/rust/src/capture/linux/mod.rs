@@ -10,7 +10,7 @@ struct LeLinuxCapture {
     _private: [u8; 0],
 }
 
-extern "C" {
+unsafe extern "C" {
     fn le_linux_capture_open(
         kind: *const c_char,
         target: *const c_char,
@@ -188,6 +188,7 @@ impl AsRef<[u8]> for BgraData {
 }
 impl Drop for BgraData {
     fn drop(&mut self) {
+        // SAFETY: the shim transferred this allocation to us, and Drop releases it only once.
         unsafe { le_capture_free_bytes(self.ptr.as_ptr()) }
     }
 }

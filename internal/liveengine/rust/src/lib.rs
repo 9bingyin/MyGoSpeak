@@ -1,7 +1,8 @@
-#![deny(clippy::unwrap_used, clippy::expect_used)]
-
 #[allow(
     unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks,
+    clippy::redundant_clone,
     unreachable_patterns,
     clippy::all,
     clippy::unwrap_used,
@@ -120,7 +121,7 @@ impl VideoEncoder for ffmpeg::Encoder {
         pts_us: i64,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedPacket>, Error> {
-        Ok(self.encode_bgra(width, height, stride, data, pts_us, force_keyframe)?)
+        Ok(self.encode_bgra(width, height, stride, &data, pts_us, force_keyframe)?)
     }
     fn encode_i420(
         &self,
@@ -139,6 +140,6 @@ impl VideoDecoder for ffmpeg::Decoder {
         Ok(self.close()?)
     }
     fn decode(&self, data: Vec<u8>, pts_us: i64) -> Result<Vec<YUVFrame>, Error> {
-        Ok(self.decode(data, pts_us)?)
+        Ok(self.decode(&data, pts_us)?)
     }
 }

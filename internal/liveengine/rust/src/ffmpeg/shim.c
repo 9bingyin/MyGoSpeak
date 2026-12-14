@@ -1,5 +1,7 @@
 #include "shim.h"
 
+#include <limits.h>
+
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
 #include <libavutil/error.h>
@@ -489,7 +491,7 @@ int le_encoder_encode_bgra(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!enc || !data || width <= 0 || height <= 0 || stride < width * 4) {
+    if (!enc || !data || width <= 0 || height <= 0 || stride < 0 || width > stride / 4) {
         set_err(err_buf, err_cap, "invalid BGRA frame");
         return -1;
     }
@@ -772,6 +774,10 @@ int le_decoder_decode(
     out->items = NULL;
     out->count = 0;
     if (!dec || !data || size == 0) return 0;
+    if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        set_err(err_buf, err_cap, "encoded video packet too large");
+        return -1;
+    }
 
     av_packet_unref(dec->pkt);
     if (av_new_packet(dec->pkt, (int)size) < 0) {
@@ -863,7 +869,7 @@ int le_bgra_to_i420(
 ) {
     init_av_log_once();
     memset(out, 0, sizeof(*out));
-    if (!src_data || src_w <= 0 || src_h <= 0 || src_stride < src_w * 4) {
+    if (!src_data || src_w <= 0 || src_h <= 0 || src_stride < 0 || src_w > src_stride / 4) {
         set_err(err_buf, err_cap, "invalid BGRA input");
         return -1;
     }
@@ -933,7 +939,7 @@ int le_decode_mjpeg_to_bgra(
     *out_bgra = NULL;
     *out_w = 0;
     *out_h = 0;
-    if (!jpeg || jpeg_len == 0) return -1;
+    if (!jpeg || jpeg_len == 0 || jpeg_len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
 
     const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
     if (!codec) return -1;

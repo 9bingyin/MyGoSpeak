@@ -47,8 +47,8 @@ impl Apartment {
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        // The worker explicitly closes on its opening thread, not the FFI finalizer thread.
         if self.check_thread().is_ok() {
+            // SAFETY: this guard owns one successful RoInitialize on the current thread.
             unsafe { RoUninitialize() };
         }
     }
@@ -70,6 +70,7 @@ struct WindowsCapture {
 }
 
 pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, LiveError> {
+    // SAFETY: initialize WinRT on this thread; the guard below balances a successful call.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;
     let apartment = Apartment(thread::current().id());
     let fps = cfg.fps.max(1) as u32;
@@ -80,6 +81,7 @@ pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, Li
                 Ok(dxgi) => WinBackend::Dxgi(dxgi),
                 Err(dxgi_err) => {
                     let hmon = if hmon == 0 {
+                        // SAFETY: the point is passed by value; the flag requests a valid fallback monitor.
                         unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }.0
                             as usize
                     } else {

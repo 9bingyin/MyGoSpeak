@@ -1,8 +1,8 @@
-#![deny(unsafe_code)]
-#![deny(clippy::unwrap_used, clippy::expect_used)]
-
 #[allow(
     unsafe_code,
+    unsafe_op_in_unsafe_fn,
+    clippy::undocumented_unsafe_blocks,
+    clippy::redundant_clone,
     unreachable_patterns,
     clippy::all,
     clippy::unwrap_used,

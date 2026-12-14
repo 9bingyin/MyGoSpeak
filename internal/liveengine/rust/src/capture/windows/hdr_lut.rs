@@ -298,3 +298,34 @@ pub(super) fn read_staging_to_bgra(
     unsafe { ctx.Unmap(staging, 0) };
     Ok(bgra)
 }
+
+#[cfg(test)]
+mod lut_tests {
+    use super::*;
+
+    #[test]
+    fn f16_subnormals_follow_ieee_exponents() {
+        assert_eq!(f16_to_f32(0x0001), 2.0_f32.powi(-24));
+        assert_eq!(f16_to_f32(0x03ff), 1023.0 * 2.0_f32.powi(-24));
+        assert_eq!(f16_to_f32(0x0400), 2.0_f32.powi(-14));
+    }
+
+    #[test]
+    fn lut_maps_linear_midpoint_and_handles_special_values() {
+        let lut = F16SrgbLut::new(false, 80.0);
+        assert_eq!(lut.map(0x3800), 188); // 0.5 linear
+        assert_eq!(lut.map(0x3c00), 255); // 1.0 linear
+        for bits in [0x0000, 0x03ff, 0x8000, 0xbc00, 0x7c00, 0x7e00] {
+            assert_eq!(lut.map(bits), 0, "half bits {bits:#06x}");
+        }
+    }
+
+    #[test]
+    fn hdr_lut_applies_sdr_white_scaling_and_compresses_highlights() {
+        let lut = F16SrgbLut::new(true, 160.0);
+        assert_eq!(lut.map(0x3c00), 188); // Scales 1.0 linear to 0.5.
+        let highlight = lut.map(0x4000);
+        assert!(highlight > 188 && highlight < 255);
+        assert!(lut.map(0x4400) > highlight);
+    }
+}

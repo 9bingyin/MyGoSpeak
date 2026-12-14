@@ -94,7 +94,7 @@ impl Encoder {
         width: i64,
         height: i64,
         stride: i64,
-        data: Vec<u8>,
+        data: &[u8],
         pts_us: i64,
         force_keyframe: bool,
     ) -> Result<Vec<EncodedPacket>, LiveError> {

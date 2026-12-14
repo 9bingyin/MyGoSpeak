@@ -61,7 +61,7 @@ impl Decoder {
         Ok(())
     }
 
-    pub fn decode(&self, data: Vec<u8>, pts_us: i64) -> Result<Vec<YUVFrame>, LiveError> {
+    pub fn decode(&self, data: &[u8], pts_us: i64) -> Result<Vec<YUVFrame>, LiveError> {
         let guard = self
             .inner
             .lock()
@@ -94,7 +94,8 @@ impl Decoder {
             // SAFETY: out.items has out.count initialized items.
             let items = unsafe { std::slice::from_raw_parts(out.items, out.count) };
             for item in items {
-                frames.push(yuv_frame(item));
+                // SAFETY: the successful decode owns each initialized plane until the list is freed.
+                frames.push(unsafe { yuv_frame(item) });
             }
         }
         // SAFETY: frees C-allocated YUV planes and array.

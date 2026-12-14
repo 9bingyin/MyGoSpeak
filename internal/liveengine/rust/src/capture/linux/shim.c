@@ -146,13 +146,14 @@ static void pw_on_process(void *userdata) {
         if (stride >= w * 4) {
             const struct spa_data *plane = &buf->datas[0];
             size_t offset = plane->chunk->offset;
-            size_t needed_bytes = (size_t)stride * (h - 1) + (size_t)w * 4;
-            if (offset <= plane->maxsize && needed_bytes <= plane->maxsize - offset &&
-                needed_bytes <= plane->chunk->size) {
+            size_t available = offset <= plane->maxsize ? plane->maxsize - offset : 0;
+            if (available > plane->chunk->size) available = plane->chunk->size;
+            size_t row_bytes = (size_t)w * 4;
+            if (available >= row_bytes && (size_t)(h - 1) <= (available - row_bytes) / (size_t)stride) {
                 const uint8_t *src = (const uint8_t *)plane->data + offset;
                 int swap_rb = (c->pw_format.format == SPA_VIDEO_FORMAT_RGBA || c->pw_format.format == SPA_VIDEO_FORMAT_RGBx);
                 pthread_mutex_lock(&c->pw_mu);
-                size_t needed = (size_t)w * (size_t)h * 4;
+                size_t needed = row_bytes * (size_t)h;
                 if (c->pw_w != w || c->pw_h != h || !c->pw_frame) {
                     free(c->pw_frame);
                     c->pw_frame = (uint8_t *)malloc(needed);
@@ -163,9 +164,9 @@ static void pw_on_process(void *userdata) {
                 if (c->pw_frame) {
                     for (int row = 0; row < h; row++) {
                         const uint8_t *srow = src + (size_t)row * (size_t)stride;
-                        uint8_t *drow = c->pw_frame + (size_t)row * (size_t)(w * 4);
+                        uint8_t *drow = c->pw_frame + (size_t)row * row_bytes;
                         if (!swap_rb) {
-                            memcpy(drow, srow, (size_t)w * 4);
+                            memcpy(drow, srow, row_bytes);
                         } else {
                             for (int x = 0; x < w; x++) {
                                 drow[x * 4 + 0] = srow[x * 4 + 2];

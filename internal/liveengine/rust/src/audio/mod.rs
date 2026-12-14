@@ -11,7 +11,10 @@ use app::{Source, start_app_source};
 use app_audio_capture::{FRAME_SAMPLES, SAMPLE_RATE, targets};
 use discovery::Discovery;
 use opus2::{Application, Bitrate, Channels, Encoder};
-use ringbuf::traits::{Consumer, Observer};
+use ringbuf::{
+    HeapCons,
+    traits::{Consumer, Observer},
+};
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -19,7 +22,14 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(target_os = "windows")]
-use wasapi_loopback::start_windows_system_exclude_pid;
+use wasapi_loopback::start_windows_system_exclude_pid as start_system_loopback;
+
+#[cfg(not(target_os = "windows"))]
+fn start_system_loopback(_exclude_pid: u32) -> Result<Source, LiveError> {
+    Err(LiveError::Invalid(
+        "process-tree loopback is not supported on this platform",
+    ))
+}
 
 const PERIOD: Duration = Duration::from_millis(20);
 
@@ -87,6 +97,31 @@ impl Mixer {
     }
 }
 
+fn mix_frame<'a>(
+    sources: impl IntoIterator<Item = (&'a mut HeapCons<[f32; 2]>, f32)>,
+    master_gain: f32,
+) -> [f32; FRAME_SAMPLES * 2] {
+    let mut pcm = [0.0; FRAME_SAMPLES * 2];
+    for (frames, gain) in sources {
+        let stale = frames.occupied_len().saturating_sub(2 * FRAME_SAMPLES);
+        if stale > 0 {
+            frames.skip(stale);
+        }
+        let gain = gain * master_gain;
+        for pair in pcm.as_chunks_mut::<2>().0 {
+            let Some([l, r]) = frames.try_pop() else {
+                break;
+            };
+            pair[0] += l * gain;
+            pair[1] += r * gain;
+        }
+    }
+    for sample in &mut pcm {
+        *sample = sample.clamp(-1.0, 1.0);
+    }
+    pcm
+}
+
 pub struct Session {
     inner: Mutex<Mixer>,
 }
@@ -101,12 +136,7 @@ impl Session {
         let mut discovery = None;
         let mut sources = Vec::new();
         if cfg.system_exclude_pid != 0 {
-            #[cfg(target_os = "windows")]
-            sources.push(start_windows_system_exclude_pid(cfg.system_exclude_pid)?);
-            #[cfg(not(target_os = "windows"))]
-            return Err(LiveError::Invalid(
-                "process-tree loopback is not supported on this platform",
-            ));
+            sources.push(start_system_loopback(cfg.system_exclude_pid)?);
         } else if cfg.discover_pid != 0 {
             let d = Discovery {
                 pid: cfg.discover_pid,
@@ -183,25 +213,11 @@ impl Session {
                 let now = Instant::now();
                 if now >= g.next_tick {
                     g.refresh_sources(now)?;
-                    let mut pcm = [0.0f32; FRAME_SAMPLES * 2];
-                    let master = g.master_gain;
-                    for src in &mut g.sources {
-                        let stale = src.frames.occupied_len().saturating_sub(2 * FRAME_SAMPLES);
-                        if stale > 0 {
-                            src.frames.skip(stale);
-                        }
-                        let gain = src.gain * master;
-                        for i in 0..FRAME_SAMPLES {
-                            let Some([l, r]) = src.frames.try_pop() else {
-                                break;
-                            };
-                            pcm[i * 2] += l * gain;
-                            pcm[i * 2 + 1] += r * gain;
-                        }
-                    }
-                    for sample in &mut pcm {
-                        *sample = sample.clamp(-1.0, 1.0);
-                    }
+                    let master_gain = g.master_gain;
+                    let pcm = mix_frame(
+                        g.sources.iter_mut().map(|src| (&mut src.frames, src.gain)),
+                        master_gain,
+                    );
                     let mut out = vec![0u8; 1200];
                     let n = g.encoder.encode_float(&pcm, &mut out)?;
                     out.truncate(n);
@@ -227,5 +243,45 @@ impl Session {
             };
             thread::sleep(sleep_dur);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::{
+        HeapRb,
+        traits::{Producer, Split},
+    };
+
+    fn buffered(frames: &[[f32; 2]]) -> HeapCons<[f32; 2]> {
+        let (mut prod, cons) = HeapRb::new(frames.len()).split();
+        assert_eq!(prod.push_slice(frames), frames.len());
+        cons
+    }
+
+    #[test]
+    fn mix_preserves_left_right_and_applies_both_gains() {
+        let mut first = buffered(&[[0.5, -0.5], [0.25, 0.0]]);
+        let mut second = buffered(&[[0.125, 0.25]]);
+        let pcm = mix_frame([(&mut first, 0.5), (&mut second, 2.0)], 0.5);
+        assert_eq!(&pcm[..4], &[0.25, 0.125, 0.0625, 0.0]);
+        assert!(pcm[4..].iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn mix_clips_both_channels_after_summing() {
+        let mut first = buffered(&[[0.75, -0.75]]);
+        let mut second = buffered(&[[0.5, -0.5]]);
+        let pcm = mix_frame([(&mut first, 1.0), (&mut second, 1.0)], 1.0);
+        assert_eq!(&pcm[..2], &[1.0, -1.0]);
+    }
+
+    #[test]
+    fn zero_master_gain_silences_output_without_retaining_audio() {
+        let mut source = buffered(&[[0.75, -0.75]]);
+        let pcm = mix_frame([(&mut source, 4.0)], 0.0);
+        assert_eq!(pcm, [0.0; FRAME_SAMPLES * 2]);
+        assert!(source.is_empty());
     }
 }

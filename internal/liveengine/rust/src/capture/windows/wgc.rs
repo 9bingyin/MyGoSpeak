@@ -229,6 +229,8 @@ impl WgcCapture {
                             desc.Format,
                         )
                         .and_then(|staging| {
+                            // SAFETY: staging matches the source texture, which is still live;
+                            // the mutex gives exclusive access to the immediate context.
                             unsafe { wgc.ctx.CopyResource(&staging, &tex) };
                             read_staging_to_bgra(&wgc.ctx, &staging, cw, ch, desc.Format, &cb_lut)
                         });

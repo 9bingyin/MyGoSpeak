@@ -9,3 +9,13 @@ publish = false
 capture-system-or-process-audio = "1.4"
 ringbuf = "0.4"
 thiserror = "2"
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+redundant_clone = "deny"

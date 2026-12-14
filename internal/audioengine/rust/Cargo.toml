@@ -28,3 +28,13 @@ opus2 = { version = "0.4", default-features = false, features = ["dynamic"] }
 
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 opus2 = { version = "0.4", default-features = false, features = ["static", "bundled"] }
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+redundant_clone = "deny"

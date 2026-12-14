@@ -1,6 +1,16 @@
 use std::env;
 use std::path::PathBuf;
 
+fn shim(source: &str, target_os: &str) -> cc::Build {
+    let mut build = cc::Build::new();
+    build.file(source).warnings(true).extra_warnings(true);
+    if target_os == "linux" && env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        // glibc's _FORTIFY_SOURCE requires optimization even in debug builds.
+        build.opt_level(1);
+    }
+    build
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/ffmpeg/shim.h");
     println!("cargo:rerun-if-changed=src/ffmpeg/shim.c");
@@ -9,8 +19,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=LIVEENGINE_FFMPEG_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let mut ff_build = cc::Build::new();
-    ff_build.file("src/ffmpeg/shim.c").warnings(false);
+    let mut ff_build = shim("src/ffmpeg/shim.c", &target_os);
 
     let ffmpeg_env = env::var("LIVEENGINE_FFMPEG_DIR").ok();
     if let Some(ref ffmpeg_dir) = ffmpeg_env {
@@ -54,8 +63,7 @@ fn main() {
     }
 
     if target_os == "linux" {
-        let mut cap_build = cc::Build::new();
-        cap_build.file("src/capture/linux/shim.c").warnings(false);
+        let mut cap_build = shim("src/capture/linux/shim.c", &target_os);
         for lib in ["libpipewire-0.3", "x11"] {
             let info = pkg_config::Config::new()
                 .cargo_metadata(false)
