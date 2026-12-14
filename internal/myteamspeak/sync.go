@@ -38,11 +38,21 @@ type Snapshot struct {
 }
 
 func (a *Account) exchange(ctx context.Context, method, version string, classes ...message) (message, error) {
-	req := message{}.text(1, a.session)
-	for _, class := range classes {
-		req = req.add(2, class)
+	send := func(session string) (message, error) {
+		req := message{}.text(1, session)
+		for _, class := range classes {
+			req = req.add(2, class)
+		}
+		return call(ctx, "synchronization", method, req.text(3, version).number(4, 1))
 	}
-	reply, err := call(ctx, "synchronization", method, req.text(3, version).number(4, 1))
+	session := a.sessionID()
+	reply, err := send(session)
+	if err == nil && reply.num(1) == 102 {
+		if err := a.renew(ctx, session); err != nil {
+			return nil, err
+		}
+		reply, err = send(a.sessionID())
+	}
 	if err != nil {
 		return nil, err
 	}

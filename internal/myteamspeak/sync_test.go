@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -138,10 +137,100 @@ func TestPullDisplayedBadgesAfterTimeout(t *testing.T) {
 		if snap.DisplayedBadges != "dragon" || snap.ChatUserID != "@alice:chat-2.tmspk.net" || len(snap.Items) != 0 {
 			t.Fatal("unexpected badge selection or stored CONFIG")
 		}
-		if err := a.RedeemBadge(t.Context(), "test"); !errors.Is(err, os.ErrDeadlineExceeded) || !IsUnavailable(t.Context(), err) || attempts != 3 {
+		if err := a.RedeemBadge(t.Context(), "test"); err != os.ErrDeadlineExceeded || !IsUnavailable(t.Context(), err) || attempts != 3 {
 			t.Fatalf("redeem: %v, total requests: %d", err, attempts)
 		}
 	})
+}
+
+func TestBadgeRedemptionChecksSessionBeforeLogout(t *testing.T) {
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	const email = "test@example.invalid"
+	proof := bytes.Repeat([]byte{42}, 48)
+	for _, tc := range []struct {
+		name               string
+		auth               uint64
+		redeemError, renew bool
+		want               error
+	}{
+		{"refresh", 102, false, false, nil},
+		{"expired with saved credential", 103, false, true, nil},
+		{"expired", 103, false, false, ErrSessionExpired},
+		{"unavailable", 104, false, false, ErrUnavailable},
+		{"ambiguous redemption", 102, true, false, ErrBadgeUnconfirmed},
+		{"expired redemption", 103, true, false, ErrSessionExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := message{}.text(1, "test").text(2, "owner").add(3, make([]byte, 32)).text(4, email)
+			if tc.renew {
+				data = data.add(10, proof)
+			}
+			user, err := Resume(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var writes, reads, checks, logins int
+			client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					return nil, err
+				}
+				end := 1 + int(raw[0])
+				req := message(raw[end:])
+				var reply message
+				switch string(raw[1:end]) {
+				case "redeemBadgeCode":
+					writes++
+					if req.str(1) != "Auto Assign" || req.str(2) != "test" {
+						t.Fatal("incorrect redemption request")
+					}
+					reply = message{}.number(1, 1).text(4, "new")
+					if tc.redeemError {
+						reply = message{}.number(3, 109)
+					}
+				case "getBadges":
+					reads++
+					reply = message{}.number(2, 109)
+					if reads == 2 && (!tc.renew || req.str(1) == "renewed") {
+						reply = message{}.add(1, message{}.text(1, "new"))
+					}
+				case "session":
+					if r.URL.Path != "/authentication" || req.str(1) != "test" {
+						t.Fatal("wrong session check")
+					}
+					checks++
+					reply = message{}.number(1, tc.auth)
+				case "login":
+					logins++
+					if !tc.renew || logins != 1 || req.str(1) != email || req.str(2) != base64.StdEncoding.EncodeToString(proof) {
+						t.Fatal("unexpected login")
+					}
+					reply = reply.number(5, 200).text(2, "renewed").text(4, "owner")
+				default:
+					t.Fatal("unexpected request")
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+			})
+			err = user.RedeemBadge(t.Context(), "Auto Assign")
+			var ids []string
+			if err == nil {
+				ids, err = user.BadgeIDs(t.Context())
+			}
+			if writes != 1 || checks != 1 || err != tc.want {
+				t.Fatalf("writes=%d checks=%d: got %v, want %v", writes, checks, err, tc.want)
+			}
+			if tc.renew {
+				resumed, err := Resume(user.SessionData())
+				if err != nil || resumed.session != "renewed" || !bytes.Equal(resumed.itemKey, user.itemKey) {
+					t.Fatal("renewed session or account key lost")
+				}
+			}
+			if err == nil && (len(ids) != 1 || ids[0] != "new") {
+				t.Fatal("missing redeemed badge after refresh")
+			}
+		})
+	}
 }
 
 func TestCachedSyncReplacesOnlyReturnedClasses(t *testing.T) {

@@ -145,6 +145,9 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 	var profile storage.Profile
 	var dirty bool
 	if err == nil {
+		user.SetSessionSaver(func(data []byte) {
+			w.notifyError("保存新会话失败", mygo.Secrets.Set(accountSecret, data))
+		})
 		base, profile, err = user.Restore(w.store)
 		dirty = base != nil
 	}
@@ -365,6 +368,7 @@ func (w *Window) endAccount(reason error) {
 		if stopSync != nil {
 			stopSync()
 		}
+		user.SetSessionSaver(nil)
 		w.notifyError("清除账户缓存失败", user.Cache(w.store, nil))
 		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, mygo.ErrSecretNotFound) {
 			w.notifyError("清除本机登录信息失败", err)
@@ -628,11 +632,17 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 						return
 					}
 					busy.Set(false)
-					if err != nil {
+					switch {
+					case err == nil:
+						code.Set("")
+					case errors.Is(err, myteamspeak.ErrBadgeUnconfirmed):
+						ui.Current().Toast(err.Error())
+					case myteamspeak.IsUnavailable(ctx, err):
+						w.notifyError("未能确认兑换结果", err)
+					default:
 						w.notifyError("兑换失败", err)
 						return
 					}
-					code.Set("")
 					ui.Refresh(ids)
 				})
 			}()

@@ -43,7 +43,7 @@ func (a *Account) fileInfo(ctx context.Context, serverUID, user, id string) (mes
 		return nil, errors.New("无法获取服务器标识")
 	}
 	method := "requestUploadFile"
-	req := message{}.text(1, a.session).text(2, local).text(3, strings.ToUpper(hex.EncodeToString(uid)))
+	req := message{}.text(1, a.sessionID()).text(2, local).text(3, strings.ToUpper(hex.EncodeToString(uid)))
 	if id != "" {
 		method = "requestDownloadFile"
 		req = req.text(4, id)

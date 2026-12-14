@@ -30,14 +30,42 @@ func Badges(ctx context.Context) (map[string]Badge, error) {
 	return result, nil
 }
 
+// A badge service error alone must not invalidate the local account.
+func (a *Account) checkSession(ctx context.Context, session string) error {
+	reply, err := call(ctx, "authentication", "session", message{}.text(1, session))
+	if err != nil {
+		return err
+	}
+	switch status := reply.num(1); status {
+	case 102:
+		return nil
+	case 103:
+		return a.renew(ctx, session)
+	case 104:
+		return ErrUnavailable
+	default:
+		return fmt.Errorf("验证登录状态失败（%d）", status)
+	}
+}
+
+func (a *Account) readBadges(ctx context.Context, method string) (message, error) {
+	session := a.sessionID()
+	reply, err := call(ctx, "user", method, message{}.text(1, session))
+	if err != nil || reply.num(2) != 109 {
+		return reply, err
+	}
+	if err := a.checkSession(ctx, session); err != nil {
+		return nil, err
+	}
+	return call(ctx, "user", method, message{}.text(1, a.sessionID()))
+}
+
 func (a *Account) BadgeIDs(ctx context.Context) ([]string, error) {
-	reply, err := call(ctx, "user", "getBadges", message{}.text(1, a.session))
+	reply, err := a.readBadges(ctx, "getBadges")
 	if err != nil {
 		return nil, err
 	}
-	if code := reply.num(2); code == 109 {
-		return nil, ErrSessionExpired
-	} else if code != 0 {
+	if code := reply.num(2); code != 0 {
 		return nil, fmt.Errorf("读取徽章失败（%d）", code)
 	}
 	var ids []string
@@ -47,8 +75,11 @@ func (a *Account) BadgeIDs(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
+var ErrBadgeUnconfirmed = errors.New("未能确认兑换结果，请查看徽章列表")
+
 func (a *Account) RedeemBadge(ctx context.Context, code string) error {
-	reply, err := call(ctx, "user", "redeemBadgeCode", message{}.text(1, code).text(2, a.session))
+	session := a.sessionID()
+	reply, err := call(ctx, "user", "redeemBadgeCode", message{}.text(1, code).text(2, session))
 	if err != nil {
 		return err
 	}
@@ -57,7 +88,11 @@ func (a *Account) RedeemBadge(ctx context.Context, code string) error {
 	}
 	switch reply.num(3) {
 	case 109:
-		return ErrSessionExpired
+		if err := a.checkSession(ctx, session); err != nil {
+			return err
+		}
+		// Never replay a redemption: the server may have already consumed the code.
+		return ErrBadgeUnconfirmed
 	case 110:
 		return errors.New("兑换码无效")
 	case 112:
@@ -84,13 +119,11 @@ func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProf
 		profile.Badges = []byte{}
 		return profile, nil
 	}
-	reply, err := call(ctx, "user", "getSignedBadges", message{}.text(1, a.session))
+	reply, err := a.readBadges(ctx, "getSignedBadges")
 	if err != nil {
 		return profile, err
 	}
-	if code := reply.num(2); code == 109 {
-		return profile, ErrSessionExpired
-	} else if code != 0 {
+	if code := reply.num(2); code != 0 {
 		return profile, fmt.Errorf("读取签名徽章失败（%d）", code)
 	}
 	signed := make(map[string]message)

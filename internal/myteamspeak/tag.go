@@ -17,7 +17,19 @@ func (a *Account) UserTag(ctx context.Context, matrix string) (string, error) {
 	if matrix == "" {
 		return "", nil
 	}
-	request := message{}.text(1, a.session).text(2, matrix)
+	session := a.sessionID()
+	tag, err := userTag(ctx, session, matrix)
+	if err != ErrSessionExpired {
+		return tag, err
+	}
+	if err := a.renew(ctx, session); err != nil {
+		return "", err
+	}
+	return userTag(ctx, a.sessionID(), matrix)
+}
+
+func userTag(ctx context.Context, session, matrix string) (string, error) {
+	request := message{}.text(1, session).text(2, matrix)
 	reply, err := call(ctx, "tschat", "getActiveIdentifierList", request)
 	if err != nil {
 		return "", err

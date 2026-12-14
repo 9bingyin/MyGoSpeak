@@ -17,6 +17,8 @@ import (
 	"math/bits"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 )
@@ -24,11 +26,17 @@ import (
 type Account struct {
 	Name, Email, Avatar                  string
 	voiceData, certificate, signedAvatar message
-	session                              string
 	owner                                string
 	itemKey                              []byte
 	pending                              cipher.AEAD
 	block                                cipher.Block
+
+	sessionMu   sync.Mutex
+	session     string
+	credential  []byte
+	saveSession func([]byte)
+	lastAttempt time.Time
+	lastFailure error
 }
 
 func Login(ctx context.Context, email, password string) (*Account, error) {
@@ -46,22 +54,11 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
-	reply, err := call(ctx, "authentication", "login", message{}.text(1, email).text(2, base64.StdEncoding.EncodeToString(token)))
+	reply, err := authenticate(ctx, email, token)
 	if err != nil {
 		return nil, err
 	}
-	switch code := reply.num(5); code {
-	case 200:
-	case 201:
-		return nil, ErrUnavailable
-	case 202:
-		return nil, errors.New("登录失败，请检查邮箱、密码及账号验证方式")
-	case 203:
-		return nil, errors.New("请先验证账户邮箱")
-	default:
-		return nil, fmt.Errorf("myTeamSpeak 登录失败（%d）", code)
-	}
-	a := &Account{Name: reply.str(8), Email: email, session: reply.str(2), owner: reply.str(4)}
+	a := &Account{Name: reply.str(8), Email: email, session: reply.str(2), owner: reply.str(4), credential: token}
 	a.voiceData = bytes.Clone(reply.get(9))
 	a.certificate = bytes.Clone(reply.get(10).get(1))
 	a.signedAvatar = bytes.Clone(reply.get(11))
@@ -72,9 +69,6 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 				break
 			}
 		}
-	}
-	if a.session == "" || a.owner == "" {
-		return nil, errors.New("myTeamSpeak 未返回会话")
 	}
 	key, err := derive("ts3Encryption", 32)
 	if err != nil {
@@ -90,19 +84,110 @@ func Login(ctx context.Context, email, password string) (*Account, error) {
 	return a.unlock(itemKey)
 }
 
-// SessionData contains the cloud decryption key. Store it only in the OS keyring.
+func authenticate(ctx context.Context, email string, token []byte) (message, error) {
+	reply, err := call(ctx, "authentication", "login", message{}.text(1, email).text(2, base64.StdEncoding.EncodeToString(token)))
+	if err != nil {
+		return nil, err
+	}
+	switch code := reply.num(5); code {
+	case 200:
+		if reply.str(2) == "" || reply.str(4) == "" {
+			return nil, errors.New("myTeamSpeak 未返回会话")
+		}
+		return reply, nil
+	case 201:
+		return nil, ErrUnavailable
+	case 202:
+		return reply, errors.New("登录失败，请检查邮箱、密码及账号验证方式")
+	case 203:
+		return reply, errors.New("请先验证账户邮箱")
+	default:
+		return reply, fmt.Errorf("myTeamSpeak 登录失败（%d）", code)
+	}
+}
+
+func (a *Account) sessionID() string {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	return a.session
+}
+
+// SessionData includes a reusable login credential and the cloud key. Store only in the OS keyring.
 func (a *Account) SessionData() []byte {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	return a.sessionDataLocked()
+}
+
+func (a *Account) sessionDataLocked() []byte {
 	return message{}.text(1, a.session).text(2, a.owner).add(3, a.itemKey).
-		text(4, a.Email).text(5, a.Name).text(6, a.Avatar).add(7, a.certificate).add(8, a.signedAvatar).add(9, a.voiceData)
+		text(4, a.Email).text(5, a.Name).text(6, a.Avatar).add(7, a.certificate).add(8, a.signedAvatar).add(9, a.voiceData).add(10, a.credential)
+}
+
+// SetSessionSaver binds renewed sessions to the keyring. Detach before deleting the entry on logout.
+func (a *Account) SetSessionSaver(save func([]byte)) {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	a.saveSession = save
+	if save == nil {
+		a.credential = nil
+	}
+}
+
+func (a *Account) renew(ctx context.Context, expired string) error {
+	a.sessionMu.Lock()
+	defer a.sessionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if a.session != expired {
+		return nil
+	}
+	if len(a.credential) == 0 {
+		return ErrSessionExpired
+	}
+	// Don't let concurrent callers repeat a failed login.
+	if a.lastFailure != nil && time.Since(a.lastAttempt) < 10*time.Second {
+		return a.lastFailure
+	}
+	reply, err := authenticate(ctx, a.Email, a.credential)
+	if err != nil && ctx.Err() != nil {
+		return err
+	}
+	a.lastAttempt, a.lastFailure = time.Now(), err
+	if err != nil {
+		switch reply.num(5) {
+		case 202, 203, 208:
+			a.credential = nil
+			return ErrSessionExpired
+		}
+		return err
+	}
+	if reply.str(4) != a.owner {
+		a.credential = nil
+		other := Account{session: reply.str(2)}
+		if err := other.Logout(ctx); err != nil {
+			return errors.Join(ErrSessionExpired, err)
+		}
+		return ErrSessionExpired
+	}
+	a.session = reply.str(2)
+	if a.saveSession != nil {
+		a.saveSession(a.sessionDataLocked())
+	}
+	return nil
 }
 
 func Resume(data []byte) (*Account, error) {
 	m := message(data)
-	if !m.valid() || m.str(1) == "" || m.str(2) == "" || len(m.get(3)) != 32 {
+	credential := m.get(10)
+	if !m.valid() || m.str(1) == "" || m.str(2) == "" || len(m.get(3)) != 32 ||
+		(len(credential) != 0 && (len(credential) != 48 || m.str(4) == "")) {
 		return nil, errors.New("保存的登录信息损坏，请重新登录")
 	}
 	a := &Account{session: m.str(1), owner: m.str(2), Email: m.str(4), Name: m.str(5), Avatar: AvatarURL(m.str(6))}
 	a.certificate, a.signedAvatar, a.voiceData = m.get(7), m.get(8), m.get(9)
+	a.credential = credential
 	return a.unlock(m.get(3))
 }
 
@@ -165,7 +250,7 @@ func (a *Account) VoiceOption() (tsclient.Option, error) {
 }
 
 func (a *Account) Logout(ctx context.Context) error {
-	reply, err := call(ctx, "authentication", "deleteSession", message{}.text(1, a.session))
+	reply, err := call(ctx, "authentication", "deleteSession", message{}.text(1, a.sessionID()))
 	if err != nil {
 		return err
 	}
