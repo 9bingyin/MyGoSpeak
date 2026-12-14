@@ -344,7 +344,10 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 	}
 
 	w.video = newVideoState()
-	w.sounds = soundEffects{volume: ui.NewSignal(100.0), disabled: ui.NewSet[string](), play: w.playSound}
+	w.sounds = soundEffects{
+		volume: ui.NewSignal(100.0), disabled: ui.NewSet[string](), spoken: ui.NewSet[string](),
+		play: w.playSound, speak: w.speakSound,
+	}
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
 	if store != nil {
 		w.loadPreferences()
@@ -393,6 +396,7 @@ func (w *Window) Close() {
 		w.flushPreferences()
 	}
 	w.closed.Store(true)
+	w.sounds.stopSpeech()
 	if w.sounds.player != nil {
 		w.sounds.player.Stop()
 		w.sounds.player = nil
@@ -888,6 +892,7 @@ func (w *Window) loadPreferences() {
 	w.memberVolumes.Set(prefs.MemberVolumes)
 	w.sounds.volume.Set(max(0, min(150, prefs.SoundVolume)))
 	w.sounds.disabled.Replace(prefs.DisabledSounds...)
+	w.sounds.spoken.Replace(prefs.SpokenSounds...)
 	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
 	// Apply manual mute before the first connection can start capturing audio.
 	if prefs.MicrophoneMuted || prefs.SpeakerMuted {
@@ -916,6 +921,7 @@ func (w *Window) watchPreferences() {
 			ShareClientInfo:    w.settings.shareClientInfo.Get(),
 			SoundVolume:        w.sounds.volume.Get(),
 			DisabledSounds:     w.sounds.disabled.Keys(),
+			SpokenSounds:       w.sounds.spoken.Keys(),
 		}
 	}, func(next, prev storage.Preferences) {
 		if first {

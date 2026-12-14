@@ -30,6 +30,7 @@ type Preferences struct {
 	ShareClientInfo    bool                    `json:"share_client_info,omitempty"`
 	SoundVolume        float64                 `json:"sound_volume"`
 	DisabledSounds     []string                `json:"disabled_sounds,omitempty"`
+	SpokenSounds       []string                `json:"spoken_sounds,omitempty"`
 }
 
 func (s *ProfileStore) LoadPreferences() (Preferences, error) {

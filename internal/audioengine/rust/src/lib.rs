@@ -22,7 +22,10 @@ mod jitter;
 mod leveler;
 mod mixer;
 mod resampler;
+mod speech;
 mod stats;
+
+pub use speech::make_speech;
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender, SyncSender};

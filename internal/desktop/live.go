@@ -13,6 +13,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/live"
@@ -46,6 +47,7 @@ type liveSession struct {
 	camera     bool
 	title      string
 	streamID   stream.ID
+	viewers    map[ts.ClientID]string
 	fps        int
 	ready      *ui.Signal[bool]
 }
@@ -53,6 +55,23 @@ type liveSession struct {
 type watchRequest struct {
 	name     string
 	response chan bool
+}
+
+func (s *liveSession) viewerChanged(fx *soundEffects, view tsclient.ServerView, id ts.ClientID, joined bool) {
+	member, _ := view.Client(id)
+	name := member.Nickname
+	if joined {
+		if s.viewers == nil {
+			s.viewers = make(map[ts.ClientID]string)
+		}
+		s.viewers[id] = name
+	} else {
+		if name == "" {
+			name = s.viewers[id]
+		}
+		delete(s.viewers, id)
+	}
+	fx.event(ternaryString(joined, "stream_user_joined", "stream_user_left"), name)
 }
 
 func (w *Window) stopLive() {
@@ -114,10 +133,10 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 						}
 					})
 				},
-				ViewerChanged: func(joined bool) {
+				ViewerChanged: func(id ts.ClientID, joined bool) {
 					w.dispatch(func() {
 						if w.video.current.Peek() == session {
-							w.sounds.notify(ternaryString(joined, "stream_user_joined", "stream_user_left"))
+							session.viewerChanged(&w.sounds, w.snapshot.Peek().View, id, joined)
 						}
 					})
 				},

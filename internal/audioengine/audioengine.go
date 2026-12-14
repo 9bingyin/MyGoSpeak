@@ -73,6 +73,15 @@ type AudioApp struct {
 	Active bool
 }
 
+// Speech uses the system voice independently of the call audio device.
+//
+//mygo:native
+type Speech interface {
+	io.Closer
+	SetLanguage(language string) error
+	Speak(text string, volume float64, interrupt bool) error
+}
+
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
 //
 //mygo:native

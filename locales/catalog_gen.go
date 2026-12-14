@@ -5410,13 +5410,13 @@ func (msgs Messages) Preparing() string {
 	return Catalog.Format(msgs.locale, "preparing", nil)
 }
 
-// PreviewEffect says "预览音效"
+// PreviewEffect says "试听"
 // in the language the app shows.
 func PreviewEffect() string {
 	return i18n.Say(func(l string) string { return In(l).PreviewEffect() })
 }
 
-// PreviewEffect says "预览音效"
+// PreviewEffect says "试听"
 // in the language of msgs.
 func (msgs Messages) PreviewEffect() string {
 	return Catalog.Format(msgs.locale, "previewEffect", nil)
@@ -6778,6 +6778,30 @@ func (msgs Messages) SizeMismatch() string {
 	return Catalog.Format(msgs.locale, "sizeMismatch", nil)
 }
 
+// SoundEffect says "提示音"
+// in the language the app shows.
+func SoundEffect() string {
+	return i18n.Say(func(l string) string { return In(l).SoundEffect() })
+}
+
+// SoundEffect says "提示音"
+// in the language of msgs.
+func (msgs Messages) SoundEffect() string {
+	return Catalog.Format(msgs.locale, "soundEffect", nil)
+}
+
+// SoundMode says "{name}播放方式"
+// in the language the app shows.
+func SoundMode(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SoundMode(name) })
+}
+
+// SoundMode says "{name}播放方式"
+// in the language of msgs.
+func (msgs Messages) SoundMode(name string) string {
+	return Catalog.Format(msgs.locale, "soundMode", map[string]any{"name": name})
+}
+
 // SoundVolume says "提示音音量"
 // in the language the app shows.
 func SoundVolume() string {
@@ -6802,13 +6826,13 @@ func (msgs Messages) Sounds() string {
 	return Catalog.Format(msgs.locale, "sounds", nil)
 }
 
-// SoundsSearch says "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"
+// SoundsSearch says "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound 语音播报 朗读 tts"
 // in the language the app shows.
 func SoundsSearch() string {
 	return i18n.Say(func(l string) string { return In(l).SoundsSearch() })
 }
 
-// SoundsSearch says "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"
+// SoundsSearch says "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound 语音播报 朗读 tts"
 // in the language of msgs.
 func (msgs Messages) SoundsSearch() string {
 	return Catalog.Format(msgs.locale, "soundsSearch", nil)
@@ -6860,6 +6884,138 @@ func Speakers() string {
 // in the language of msgs.
 func (msgs Messages) Speakers() string {
 	return Catalog.Format(msgs.locale, "speakers", nil)
+}
+
+// SpeechConnected says "已连接到{name}"
+// in the language the app shows.
+func SpeechConnected(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SpeechConnected(name) })
+}
+
+// SpeechConnected says "已连接到{name}"
+// in the language of msgs.
+func (msgs Messages) SpeechConnected(name string) string {
+	return Catalog.Format(msgs.locale, "speechConnected", map[string]any{"name": name})
+}
+
+// SpeechDisconnected says "已断开服务器连接"
+// in the language the app shows.
+func SpeechDisconnected() string {
+	return i18n.Say(func(l string) string { return In(l).SpeechDisconnected() })
+}
+
+// SpeechDisconnected says "已断开服务器连接"
+// in the language of msgs.
+func (msgs Messages) SpeechDisconnected() string {
+	return Catalog.Format(msgs.locale, "speechDisconnected", nil)
+}
+
+// SpeechFailed says "语音播报不可用"
+// in the language the app shows.
+func SpeechFailed() string {
+	return i18n.Say(func(l string) string { return In(l).SpeechFailed() })
+}
+
+// SpeechFailed says "语音播报不可用"
+// in the language of msgs.
+func (msgs Messages) SpeechFailed() string {
+	return Catalog.Format(msgs.locale, "speechFailed", nil)
+}
+
+// SpeechMemberJoined says "{name}进入当前频道"
+// in the language the app shows.
+func SpeechMemberJoined(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SpeechMemberJoined(name) })
+}
+
+// SpeechMemberJoined says "{name}进入当前频道"
+// in the language of msgs.
+func (msgs Messages) SpeechMemberJoined(name string) string {
+	return Catalog.Format(msgs.locale, "speechMemberJoined", map[string]any{"name": name})
+}
+
+// SpeechMemberLeft says "{name}离开当前频道"
+// in the language the app shows.
+func SpeechMemberLeft(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SpeechMemberLeft(name) })
+}
+
+// SpeechMemberLeft says "{name}离开当前频道"
+// in the language of msgs.
+func (msgs Messages) SpeechMemberLeft(name string) string {
+	return Catalog.Format(msgs.locale, "speechMemberLeft", map[string]any{"name": name})
+}
+
+// SpeechSampleName says "小明"
+// in the language the app shows.
+func SpeechSampleName() string {
+	return i18n.Say(func(l string) string { return In(l).SpeechSampleName() })
+}
+
+// SpeechSampleName says "小明"
+// in the language of msgs.
+func (msgs Messages) SpeechSampleName() string {
+	return Catalog.Format(msgs.locale, "speechSampleName", nil)
+}
+
+// SpeechSampleServer says "游戏大厅"
+// in the language the app shows.
+func SpeechSampleServer() string {
+	return i18n.Say(func(l string) string { return In(l).SpeechSampleServer() })
+}
+
+// SpeechSampleServer says "游戏大厅"
+// in the language of msgs.
+func (msgs Messages) SpeechSampleServer() string {
+	return Catalog.Format(msgs.locale, "speechSampleServer", nil)
+}
+
+// SpeechSomeone says "有人"
+// in the language the app shows.
+func SpeechSomeone() string {
+	return i18n.Say(func(l string) string { return In(l).SpeechSomeone() })
+}
+
+// SpeechSomeone says "有人"
+// in the language of msgs.
+func (msgs Messages) SpeechSomeone() string {
+	return Catalog.Format(msgs.locale, "speechSomeone", nil)
+}
+
+// SpeechViewerJoined says "{name}正在观看你的直播"
+// in the language the app shows.
+func SpeechViewerJoined(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SpeechViewerJoined(name) })
+}
+
+// SpeechViewerJoined says "{name}正在观看你的直播"
+// in the language of msgs.
+func (msgs Messages) SpeechViewerJoined(name string) string {
+	return Catalog.Format(msgs.locale, "speechViewerJoined", map[string]any{"name": name})
+}
+
+// SpeechViewerLeft says "{name}离开了你的直播"
+// in the language the app shows.
+func SpeechViewerLeft(name string) string {
+	return i18n.Say(func(l string) string { return In(l).SpeechViewerLeft(name) })
+}
+
+// SpeechViewerLeft says "{name}离开了你的直播"
+// in the language of msgs.
+func (msgs Messages) SpeechViewerLeft(name string) string {
+	return Catalog.Format(msgs.locale, "speechViewerLeft", map[string]any{"name": name})
+}
+
+// SpokenNotification says "语音播报"
+// in the language the app shows.
+func SpokenNotification() string {
+	return i18n.Say(func(l string) string { return In(l).SpokenNotification() })
+}
+
+// SpokenNotification says "语音播报"
+// in the language of msgs.
+func (msgs Messages) SpokenNotification() string {
+	return Catalog.Format(msgs.locale, "spokenNotification", nil)
 }
 
 // StartCamera says "开启摄像头"

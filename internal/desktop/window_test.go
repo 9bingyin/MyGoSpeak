@@ -902,8 +902,26 @@ func TestNotificationSounds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, ok := tester.Find("预览语音连接成功"); !ok {
-		t.Fatal("missing expanded sound controls")
+	for _, label := range []string{"语音连接成功", "语音连接断开", "成员加入当前频道", "成员离开当前频道", "观众加入直播", "观众离开直播"} {
+		if _, ok := tester.Find(label + "播放方式"); !ok {
+			t.Errorf("missing notification selector for %s", label)
+		}
+	}
+	if err := tester.Click("语音连接成功播放方式"); err != nil {
+		t.Fatal(err)
+	}
+	if !tester.HasExactText("关闭") || !tester.HasExactText("提示音") || !tester.HasExactText("语音播报") {
+		t.Fatal("expected off, sound and speech choices")
+	}
+	var spoken []string
+	w.sounds.speak = func(_, text string, _ bool) { spoken = append(spoken, text) }
+	for _, label := range []string{"语音播报", "预览语音连接成功"} {
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(spoken, []string{"已连接到游戏大厅"}) {
+		t.Fatalf("speech preview: %v", spoken)
 	}
 	snap.MicrophoneMuted = true
 	snap.Messages = []teamspeak.ChatMessage{{ID: 1, SenderID: 1}, {ID: 2, System: true}}
@@ -921,6 +939,29 @@ func TestNotificationSounds(t *testing.T) {
 	prefs, err := store.LoadPreferences()
 	if err != nil || !slices.Equal(prefs.DisabledSounds, []string{"mute"}) {
 		t.Fatalf("disabled sounds: %v, %v", prefs.DisabledSounds, err)
+	}
+	restarted, _, _ := newTestHarness(t, newFakeService(snap), store)
+	restarted.sounds.speak = w.sounds.speak
+	snap.View.Server.Name = "测试服"
+	restarted.sounds.onSnapshot(teamspeak.ServerSnapshot{}, snap, true)
+	if !slices.Equal(spoken, []string{"已连接到游戏大厅", "已连接到测试服"}) {
+		t.Fatalf("speech after restart: %v", spoken)
+	}
+}
+
+func TestChannelSpeech(t *testing.T) {
+	w, _, _ := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), nil)
+	fx := &w.sounds
+	fx.spoken.Replace("user_join", "user_leave")
+	var spoken []string
+	fx.speak = func(_, text string, _ bool) { spoken = append(spoken, text) }
+	fx.channelChanges(
+		[]ts.ClientEntry{{ID: 2, Nickname: "小明"}, {ID: 3, Nickname: "Bob"}, {ID: 4, Nickname: "Alex"}},
+		[]ts.ClientEntry{{ID: 1}, {ID: 3, Nickname: "Robert"}, {ID: 5, Nickname: "Alice"}, {ID: 6, Nickname: "小白"}},
+		1,
+	)
+	if !slices.Equal(spoken, []string{"小明离开当前频道", "Alex离开当前频道", "Alice进入当前频道", "小白进入当前频道"}) {
+		t.Fatalf("speech: %v", spoken)
 	}
 }
 

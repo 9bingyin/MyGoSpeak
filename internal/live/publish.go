@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	ts "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/webrtc/v4"
 
@@ -18,7 +19,7 @@ import (
 type Events struct {
 	Started       func()
 	Approve       func(context.Context, stream.Viewer) bool
-	ViewerChanged func(joined bool)
+	ViewerChanged func(id ts.ClientID, joined bool)
 }
 
 func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
@@ -191,12 +192,12 @@ published:
 	if events.ViewerChanged != nil {
 		defer s.OnViewerJoined(func(ev stream.ViewerEvent) {
 			if ev.Info.ID == pub.ID() {
-				events.ViewerChanged(true)
+				events.ViewerChanged(ev.ClientID, true)
 			}
 		})()
 		defer s.OnViewerLeft(func(ev stream.ViewerEvent) {
 			if ev.Info.ID == pub.ID() {
-				events.ViewerChanged(false)
+				events.ViewerChanged(ev.ClientID, false)
 			}
 		})()
 	}
