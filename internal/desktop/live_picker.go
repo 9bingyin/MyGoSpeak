@@ -213,16 +213,22 @@ func liveRow(label string, controls func()) {
 	})
 }
 
-func streamStepper(value *ui.Signal[int], minValue, maxValue, step int, unit string) {
-	ui.Button("−").Label("减少" + unit).Disabled(func() bool { return value.Get() <= minValue }).OnClick(func() { value.Set(max(minValue, value.Peek()-step)) })
-	ui.Text(func() string {
-		n := value.Get()
-		if n == 0 {
-			return "不限"
+func liveChoice(selected *ui.Signal[int], label string, labels [2]string, icons [2]*ui.SVG) {
+	parts := ui.SegmentedBase(selected)
+	parts.Group.Label(label).Style(
+		s.Direction(s.Horizontal), s.Padding(3), s.Gap(2), s.Radius(10), s.Background(colorRowSelectFill),
+	).Children(func() {
+		for i, name := range labels {
+			parts.Segment().Label(name).Style(
+				s.Padding(6, 12), s.Radius(7), s.Gap(6), s.Align(s.Center), controlMotion,
+				s.Hover(s.Background(colorRowSelectFill)),
+				s.Checked(s.Background(colorActiveChannelFill), s.TextColor(s.Palette.Accent)),
+			).Children(func() {
+				ui.Icon(icons[i]).Style(s.FontSize(15))
+				ui.Text(name).Style(s.FontSize(13), s.FontWeight(s.Medium))
+			})
 		}
-		return fmt.Sprintf("%d %s", n, unit)
-	}).Style(s.FontSize(13), s.FontFeatures("tnum"))
-	ui.Button("+").Label("增加" + unit).Disabled(func() bool { return value.Get() >= maxValue }).OnClick(func() { value.Set(min(maxValue, value.Peek()+step)) })
+	})
 }
 
 func streamLabels(values []int) []string {
@@ -244,40 +250,91 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	height := ui.NewSignal(max(0, slices.Index(live.Heights, settings.Height)))
 	fps := ui.NewSignal(slices.Index(live.FrameRates, settings.FPS))
 	codec := ui.NewSignal(slices.Index(live.Codecs, settings.Codec))
-	kbps := ui.NewSignal(settings.Kbps)
+	kbps := ui.NewSignal(float64(settings.Kbps))
 	audio := ui.NewSignal(max(0, slices.Index(live.AudioBitrates, settings.AudioKbps)))
-	limit := ui.NewSignal(settings.Limit)
+	limit := ui.NewSignal(float64(settings.Limit))
 	advanced := ui.NewSignal(false)
 	privacy := ui.NewSignal(0)
-	preset := ui.NewSignal(height.Peek())
+	preset := ui.NewSignal(-1)
+	ui.Watch(func() int {
+		for i, v := range live.Presets {
+			if live.Heights[height.Get()] == v.Height && live.FrameRates[fps.Get()] == live.PresetFPS && int(kbps.Get()) == v.Kbps {
+				return i
+			}
+		}
+		return -1
+	}, func(index, _ int) { preset.Set(index) })
 	var getAudio func() (live.AudioMix, error)
 	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Grow(1)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 14, 8, 0)).Children(func() {
-			liveRow("预设", func() {
-				ui.Segmented(preset, append(heightLabels, "演示")...).OnChange(func() {
-					i := preset.Peek()
-					height.Set(min(i, len(live.Heights)-1))
-					fps.Set(1)
-					kbps.Set([]int{800, 1500, 6000, 8500, 12000, 16000, 2500}[i])
-					if i == len(live.Heights) {
-						fps.Set(0)
-					}
+		ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(0, 12, 8, 0), panelMotion).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+				ui.Text("直播画质").Style(s.FontWeight(s.Semibold), s.FontSize(14))
+				ui.Spacer()
+				ui.Show(func() bool { return preset.Get() < 0 }, func() {
+					ui.Text(func() string {
+						return fmt.Sprintf("自定义 · %s · %d fps · %d Kbps", heightLabels[height.Get()], live.FrameRates[fps.Get()], int(kbps.Get()))
+					}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 			})
-			liveRow("视频编码", func() { ui.Segmented(codec, "H.264", "HEVC", "AV1") })
-			getAudio = w.renderLiveAudio(src)
-			liveRow("观看权限", func() { ui.Segmented(privacy, "公开", "需要批准") })
-			ui.Divider()
-			ui.ButtonBase().Style(s.Width(s.Fill), s.Height(32)).OnClick(func() { advanced.Set(!advanced.Peek()) }).Children(func() {
-				ui.Text(func() string { return ternaryString(advanced.Get(), "收起高级设置", "高级设置") }).Style(s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent))
+			cards := ui.SegmentedBase(preset)
+			cards.Group.Label("画质预设").Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Gap(10)).OnChange(func() {
+				v := live.Presets[preset.Peek()]
+				height.Set(slices.Index(live.Heights, v.Height))
+				fps.Set(slices.Index(live.FrameRates, live.PresetFPS))
+				kbps.Set(float64(v.Kbps))
+			}).Children(func() {
+				for _, v := range live.Presets {
+					name := fmt.Sprintf("%dp", v.Height)
+					cards.Segment().Label(name).Style(
+						s.Width(0), s.Grow(1), s.Height(64), s.Direction(s.Vertical), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+						s.Background(colorRowHoverSoft), s.Radius(10), s.BorderWidth(1), s.BorderColor(colorHairline), controlMotion,
+						s.Hover(s.Y(-1), s.Background(colorRowSelectFill)), s.Pressed(s.Scale(0.98)),
+						s.Checked(s.Background(colorActiveChannelFill), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent)),
+					).Children(func() {
+						ui.Text(name).Style(s.FontWeight(s.Semibold), s.FontSize(16))
+						ui.Text(fmt.Sprintf("%d fps · %g Mbps", live.PresetFPS, float64(v.Kbps)/1000)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+				}
 			})
-			ui.Show(advanced, func() {
+			getAudio = w.renderLiveAudio(src)
+			liveRow("观看权限", func() {
+				liveChoice(privacy, "观看权限", [2]string{"公开", "需要批准"}, [2]*ui.SVG{iconGlobe, iconLock})
+			})
+			ui.Divider()
+			details := ui.CollapsibleBase(advanced)
+			details.Trigger.Label("高级设置").Style(
+				s.Width(s.Fill), s.Height(34), s.Gap(8), s.Radius(8), s.Padding(0, 8), controlMotion,
+				s.Hover(s.Background(colorRowSelectFill)),
+			).Children(func() {
+				ui.Icon(iconSettings).Style(s.FontSize(16))
+				ui.Text("高级设置").Style(s.FontWeight(s.Medium), s.FontSize(13))
+				ui.Spacer()
+				ui.Icon(iconChevronDown).Style(s.FontSize(15), chevronMotion, s.When(advanced.Get, s.Rotate(180)))
+			})
+			details.Panel(func(panel ui.Element) {
+				panel.Style(
+					s.Width(s.Fill), s.Gap(10), s.Padding(12), s.Background(colorRowHoverSoft), s.Radius(10),
+					ui.Animate(&ui.Transition{Animation: quickMotion}), s.Enter(s.Collapse(true)), s.Exit(s.Collapse(true)),
+				)
+				liveRow("视频编码", func() { ui.Segmented(codec, "H.264", "HEVC", "AV1") })
 				liveRow("分辨率", func() { ui.Segmented(height, heightLabels...) })
 				liveRow("帧率", func() { ui.Segmented(fps, streamLabels(live.FrameRates)...) })
-				liveRow("视频码率", func() { streamStepper(kbps, 100, 100000, 100, "Kbps") })
+				liveRow("视频码率 (Kbps)", func() {
+					ui.NumberInput(kbps, 100, 100000, 100).Label("视频码率")
+				})
 				liveRow("音频码率 (Kbps)", func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
-				liveRow("观众上限", func() { streamStepper(limit, 0, 65535, 1, "人") })
-				liveRow("连接模式", func() { ui.Text("P2P") })
+				liveRow("观众上限", func() {
+					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge("不限") })
+					ui.NumberInput(limit, 0, 65535, 1).Label("观众上限").Tooltip("设为 0 时不限人数")
+				})
+				liveRow("连接模式", func() {
+					ui.Row().Tooltip("观众直接连接到你的设备").Style(
+						s.Background(colorRowSelectFill), s.Radius(8), s.Padding(6, 12), s.Align(s.Center), s.Gap(6),
+					).Children(func() {
+						ui.Icon(iconPeers).Style(s.FontSize(16))
+						ui.Text("P2P 直连").Style(s.FontSize(13))
+					})
+				})
 			})
 		})
 	})
@@ -294,9 +351,9 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 			settings.Codec = live.Codecs[codec.Peek()]
 			settings.Height = live.Heights[height.Peek()]
 			settings.FPS = live.FrameRates[fps.Peek()]
-			settings.Kbps = kbps.Peek()
+			settings.Kbps = int(kbps.Peek())
 			settings.AudioKbps = live.AudioBitrates[audio.Peek()]
-			settings.Limit = limit.Peek()
+			settings.Limit = int(limit.Peek())
 			config := live.Config{Settings: settings, Source: src, Private: privacy.Peek() == 1, Audio: mix}
 			p.starting.Set(true)
 			done := p.previewDone
@@ -334,35 +391,60 @@ func liveGain(label string, db *ui.Signal[float64]) {
 }
 
 func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) {
-	enabled := ui.NewSignal(false)
-	mode := ui.NewSignal(0)
+	enabled := ui.NewSignal(true)
+	initialMode := 0
+	if src.Kind == stream.SourceScreen {
+		initialMode = 1
+	}
+	mode := ui.NewSignal(initialMode)
 	master := ui.NewSignal(0.0)
 	var apps []audioSource
 	liveRow("应用程序音频", func() {
-		ui.Show(enabled, func() { ui.Segmented(mode, "所选应用", "排除所选", "全部应用") })
+		ui.Show(enabled, func() {
+			liveChoice(mode, "音频来源", [2]string{"所选应用", "全部应用"}, [2]*ui.SVG{iconMusic, iconVolume})
+		})
 		ui.Switch(enabled, "").Label("共享应用音频")
 	})
-	ui.Show(enabled, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Background(colorRowSelectFill), s.Radius(9), s.Padding(9, 12), s.Gap(5)).Children(func() {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Background(colorRowHoverSoft), s.Radius(10), s.Padding(8, 12), s.Gap(5),
+		ui.Animate(&ui.Transition{Animation: quickMotion}), s.Collapse(func() bool { return !enabled.Get() }),
+	).Children(func() {
+		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
 			liveRow("主音量", func() { liveGain("直播主音量", master) })
-			loadLiveOptions("正在查找应用…", live.AudioApps, func(list []live.AudioApp) {
-				apps = make([]audioSource, 0, len(list))
-				ui.OnCleanup(func() { apps = nil })
-				for _, app := range list {
-					match := src.PID != 0 && src.PID == app.PID
-					apps = append(apps, audioSource{app, ui.NewSignal(match), ui.NewSignal(0.0)})
+		})
+		loadLiveOptions("正在查找应用…", live.AudioApps, func(list []live.AudioApp) {
+			apps = make([]audioSource, 0, len(list))
+			ui.OnCleanup(func() { apps = nil })
+			for _, app := range list {
+				match := src.Kind == stream.SourceWindow && src.PID != 0 && src.PID == app.PID
+				apps = append(apps, audioSource{app, ui.NewSignal(match), ui.NewSignal(0.0)})
+			}
+			ui.Show(func() bool { return mode.Get() == 0 || runtime.GOOS != "windows" }, func() {
+				ui.Show(func() bool {
+					return mode.Get() == 0 && !slices.ContainsFunc(apps, func(a audioSource) bool { return a.selected.Get() })
+				}, func() {
+					ui.Text("请选择要共享声音的应用，或关闭音频共享").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				})
+				if len(apps) == 0 {
+					return
 				}
-				ui.Show(func() bool { return mode.Get() != 2 || runtime.GOOS != "windows" }, func() {
-					if len(apps) == 0 {
-						ui.Text("未找到可共享音频的应用").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-					}
-					for _, row := range apps {
-						ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.MinHeight(30)).Children(func() {
-							ui.Show(func() bool { return mode.Get() != 2 }, func() { ui.Checkbox(row.selected, "").Label(row.app.Name) })
-							ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
-							liveGain(row.app.Name+" 音量", row.db)
-						})
-					}
+				ui.Divider()
+				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(128)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
+						for _, row := range apps {
+							ui.Row().Style(
+								s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.Height(32), s.Radius(6),
+								s.Hover(s.Background(colorRowSelectFill)),
+							).Children(func() {
+								ui.Show(func() bool { return mode.Get() == 0 }, func() {
+									ui.Checkbox(row.selected, row.app.Name).Style(s.FontSize(13), s.Width(0), s.Grow(1), s.Overflow(s.Clip))
+								}, func() {
+									ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
+								})
+								liveGain(row.app.Name+" 音量", row.db)
+							})
+						}
+					})
 				})
 			})
 		})
@@ -371,17 +453,14 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 		if !enabled.Peek() {
 			return live.AudioMix{}, nil
 		}
-		mix := live.AudioMix{Volume: linearGain(master.Peek()), System: mode.Peek() == 2 && runtime.GOOS == "windows"}
+		all := mode.Peek() == 1
+		mix := live.AudioMix{Volume: linearGain(master.Peek()), System: all && runtime.GOOS == "windows"}
 		if mix.System {
 			return mix, nil
 		}
-		mix.Dynamic = mode.Peek() != 0
+		mix.Dynamic = all
 		for _, row := range apps {
-			if mode.Peek() == 1 && row.selected.Peek() {
-				mix.Excluded = append(mix.Excluded, row.app.ID)
-				continue
-			}
-			if mix.Dynamic || row.selected.Peek() {
+			if all || row.selected.Peek() {
 				mix.IDs = append(mix.IDs, row.app.ID)
 				mix.Gains = append(mix.Gains, linearGain(row.db.Peek()))
 			}

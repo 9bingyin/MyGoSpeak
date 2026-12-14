@@ -24,6 +24,22 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+func TestBroadcastDefaults(t *testing.T) {
+	for height, kbps := range map[int]int{480: 1500, 720: 3000, 1080: 5000} {
+		got := Settings{Height: height}.Normalize()
+		if got.Height != height || got.FPS != 30 || got.Kbps != kbps {
+			t.Errorf("%dp: got %+v", height, got)
+		}
+	}
+	if got := (Settings{}).Normalize(); got.Height != 720 || got.Kbps != 3000 {
+		t.Errorf("default: %+v", got)
+	}
+	custom := Settings{Height: 1080, FPS: 60, Kbps: 8700, Codec: HEVC, AudioKbps: 192}
+	if got := custom.Normalize(); got != custom {
+		t.Errorf("custom settings changed: %+v", got)
+	}
+}
+
 func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

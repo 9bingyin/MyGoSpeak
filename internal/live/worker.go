@@ -666,7 +666,6 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		la, err := eng.OpenLiveAudio(liveengine.LiveAudioConfig{
 			SystemExcludePID: excludePID,
 			DiscoverPID:      discoverPID,
-			ExcludedApps:     req.Audio.Excluded,
 			Apps:             req.Audio.IDs,
 			Gains:            req.Audio.Gains,
 			MasterGain:       req.Audio.Volume,

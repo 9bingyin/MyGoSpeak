@@ -417,7 +417,6 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
 
 struct Discovery {
     pid: u32,
-    excluded: HashSet<String>,
     gains: HashMap<String, f32>,
 }
 
@@ -426,10 +425,7 @@ impl Discovery {
         let mut sources = Vec::new();
         for target in audio_targets(self.pid)? {
             let id = target.logical_id();
-            if self.excluded.contains(id)
-                || !known.insert(id.to_owned())
-                || target.active_audio() == Some(false)
-            {
+            if !known.insert(id.to_owned()) || target.active_audio() == Some(false) {
                 continue;
             }
             let gain = self.gains.get(id).copied().unwrap_or(1.0);
@@ -518,7 +514,6 @@ impl NativeLiveAudio {
         } else if cfg.discover_pid != 0 {
             let d = Discovery {
                 pid: cfg.discover_pid,
-                excluded: cfg.excluded_apps.into_iter().collect(),
                 gains: cfg
                     .apps
                     .into_iter()

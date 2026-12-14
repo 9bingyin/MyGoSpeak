@@ -87,7 +87,6 @@ type AudioApp struct {
 type LiveAudioConfig struct {
 	SystemExcludePID uint32
 	DiscoverPID      uint32
-	ExcludedApps     []string
 	Apps             []string
 	Gains            []float64
 	MasterGain       float64

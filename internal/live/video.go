@@ -22,6 +22,8 @@ const (
 	H264 = "H264"
 	HEVC = "H265"
 	AV1  = "AV1"
+
+	PresetFPS = 30
 )
 
 var (
@@ -29,6 +31,7 @@ var (
 	Heights       = []int{360, 480, 720, 1080, 1440, -1}
 	FrameRates    = []int{5, 30, 60}
 	AudioBitrates = []int{64, 96, 128, 192, 256, 320}
+	Presets       = []struct{ Height, Kbps int }{{480, 1500}, {720, 3000}, {1080, 5000}}
 )
 
 type CodecOptions struct{ Encoder, Decoder string }
@@ -49,10 +52,16 @@ func (s Settings) Normalize() Settings {
 		s.Height = 720
 	}
 	if !slices.Contains(FrameRates, s.FPS) {
-		s.FPS = 30
+		s.FPS = PresetFPS
 	}
 	if s.Kbps < 100 || s.Kbps > 100000 {
-		s.Kbps = 6000
+		s.Kbps = 3000
+		for _, preset := range Presets {
+			if s.Height == preset.Height {
+				s.Kbps = preset.Kbps
+				break
+			}
+		}
 	}
 	if !slices.Contains(AudioBitrates, s.AudioKbps) {
 		s.AudioKbps = 128
@@ -102,12 +111,11 @@ type AudioApp struct {
 
 // AudioMix configures the independent live broadcast audio source.
 type AudioMix struct {
-	IDs      []string
-	Gains    []float64
-	System   bool
-	Dynamic  bool
-	Excluded []string
-	Volume   float64
+	IDs     []string
+	Gains   []float64
+	System  bool
+	Dynamic bool
+	Volume  float64
 }
 
 func (m AudioMix) Enabled() bool {
