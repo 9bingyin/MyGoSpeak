@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "windows")]
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,8 +34,7 @@ fn app_discovery_query() -> DiscoveryQuery {
 }
 
 fn audio_targets(exclude_pid: u32) -> Result<Vec<CaptureTarget>, Error> {
-    let catalog =
-        discover_query(&app_discovery_query()).map_err(|e| Error::other(e.to_string()))?;
+    let catalog = discover_query(&app_discovery_query()).map_err(Error::other)?;
     let self_pid = std::process::id();
     let mut seen = HashSet::new();
     let mut apps = Vec::new();
@@ -75,27 +74,16 @@ pub fn list_audio_apps(exclude_pid: u32) -> Result<Vec<AudioApp>, Error> {
     Ok(apps)
 }
 
-struct AliveGuard(Arc<AtomicBool>);
-impl Drop for AliveGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 struct AudioCaptureSource {
     id: String,
-    alive: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
     cancel: Cancellation,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<(), String>>>,
     frames: HeapCons<[f32; 2]>,
     gain: f32,
 }
 
 impl Drop for AudioCaptureSource {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        self.stop.store(true, Ordering::Release);
         self.cancel.cancel();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
@@ -128,28 +116,26 @@ fn start_app_source(target: CaptureTarget, gain: f32) -> Result<AudioCaptureSour
         2,
         Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
     )
-    .map_err(|e| Error::other(format!("format: {e:?}")))?;
+    .map_err(|e| Error::other(format!("{e:?}")))?;
 
     let req = request(vec![target]).with_output_converter(Some(OutputConverterConfig::new(
         stereo_48k,
         DitherMode::None,
     )));
-    let mut manager = CaptureManager::open(req).map_err(|e| Error::other(e.to_string()))?;
+    let mut manager = CaptureManager::open(req).map_err(Error::other)?;
 
     let (mut prod, cons) = HeapRb::<[f32; 2]>::new(FRAME_SAMPLES * 8).split();
-    let alive = Arc::new(AtomicBool::new(true));
-    let worker_alive = Arc::clone(&alive);
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = Arc::clone(&stop);
     let cancel = Cancellation::new();
     let worker_cancel = cancel.clone();
 
     let worker = thread::Builder::new()
         .name("liveengine-appcap".to_string())
         .spawn(move || {
-            let _guard = AliveGuard(worker_alive);
             let mut lost = 0;
-            while !worker_stop.load(Ordering::Acquire) && !worker_cancel.is_cancelled() {
+            let result = loop {
+                if worker_cancel.is_cancelled() {
+                    break Ok(());
+                }
                 match manager.read_with_cancel(FRAME_SAMPLES, READ_TIMEOUT, worker_cancel.clone()) {
                     Ok(result) => {
                         for chunk in &result.chunks {
@@ -164,31 +150,23 @@ fn start_app_source(target: CaptureTarget, gain: f32) -> Result<AudioCaptureSour
                                 &mut lost,
                             );
                         }
-                        if matches!(
-                            result.reason,
-                            PartialReason::Eof
-                                | PartialReason::Cancelled
-                                | PartialReason::Failure(_)
-                        ) {
-                            eprintln!("直播应用音频结束: {:?}", result.reason);
-                            break;
+                        match result.reason {
+                            PartialReason::Eof | PartialReason::Cancelled => break Ok(()),
+                            PartialReason::Failure(err) => break Err(format!("{err:?}")),
+                            _ => {}
                         }
                     }
-                    Err(err) => {
-                        eprintln!("直播应用音频读取失败: {err:?}");
-                        break;
-                    }
+                    Err(err) => break Err(format!("{err:?}")),
                 }
-            }
+            };
             manager.stop(Stop::Abort);
             let _ = manager.wait_cleanup(Duration::from_millis(500));
+            result
         })
-        .map_err(|e| Error::other(e.to_string()))?;
+        .map_err(Error::other)?;
 
     Ok(AudioCaptureSource {
         id,
-        alive,
-        stop,
         cancel,
         worker: Some(worker),
         frames: cons,
@@ -238,21 +216,18 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
 
     let (mut prod, cons): (HeapProd<[f32; 2]>, HeapCons<[f32; 2]>) =
         HeapRb::<[f32; 2]>::new(FRAME_SAMPLES * 8).split();
-    let alive = Arc::new(AtomicBool::new(true));
-    let worker_alive = Arc::clone(&alive);
-    let stop = Arc::new(AtomicBool::new(false));
-    let worker_stop = Arc::clone(&stop);
+    let cancel = Cancellation::new();
+    let worker_cancel = cancel.clone();
 
     let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     let worker = thread::Builder::new()
         .name("liveengine-wasapi-sys".to_string())
         .spawn(move || {
-            let _guard = AliveGuard(worker_alive);
             // SAFETY: thread-owned COM MTA initialization paired with CoUninitialize on exit.
             if let Err(err) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() } {
-                let _ = init_tx.send(Err(format!("WASAPI COM 初始化失败: {err}")));
-                return;
+                let _ = init_tx.send(Err(err.to_string()));
+                return Ok(());
             }
 
             let setup = || -> Result<(IAudioClient, IAudioCaptureClient, HANDLE), String> {
@@ -287,7 +262,7 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
                         Some(&*variant),
                         &handler,
                     )
-                    .map_err(|e| format!("ActivateAudioInterfaceAsync 失败: {e}"))?;
+                    .map_err(|e| format!("ActivateAudioInterfaceAsync: {e}"))?;
 
                     let (mu, cv) = &*state;
                     let guard = mu.lock().map_err(|_| "wasapi lock poisoned".to_string())?;
@@ -302,14 +277,14 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
                     let mut hr = HRESULT(0);
                     let mut iface = None;
                     op.GetActivateResult(&mut hr, &mut iface)
-                        .map_err(|e| format!("GetActivateResult 失败: {e}"))?;
+                        .map_err(|e| format!("GetActivateResult: {e}"))?;
                     hr.ok().map_err(|e| {
                         format!("系统音频环回初始化失败 (需要 Windows 10 20348+ / Win11): {e}")
                     })?;
                     let client: IAudioClient = iface
                         .ok_or_else(|| "未返回 IAudioClient".to_string())?
                         .cast()
-                        .map_err(|e| format!("cast IAudioClient 失败: {e}"))?;
+                        .map_err(|e| format!("cast IAudioClient: {e}"))?;
 
                     const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
                     let wfx = WAVEFORMATEX {
@@ -328,42 +303,44 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
                         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                     client
                         .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200_000, 0, &wfx, None)
-                        .map_err(|e| format!("IAudioClient::Initialize 失败: {e}"))?;
+                        .map_err(|e| format!("IAudioClient::Initialize: {e}"))?;
 
                     let event = CreateEventW(None, false, false, None)
-                        .map_err(|e| format!("CreateEventW 失败: {e}"))?;
+                        .map_err(|e| format!("CreateEventW: {e}"))?;
                     if let Err(e) = client.SetEventHandle(event) {
                         let _ = CloseHandle(event);
-                        return Err(format!("SetEventHandle 失败: {e}"));
+                        return Err(format!("SetEventHandle: {e}"));
                     }
                     let cap: IAudioCaptureClient = match client.GetService() {
                         Ok(c) => c,
                         Err(e) => {
                             let _ = CloseHandle(event);
-                            return Err(format!("GetService(IAudioCaptureClient) 失败: {e}"));
+                            return Err(format!("GetService(IAudioCaptureClient): {e}"));
                         }
                     };
                     if let Err(e) = client.Start() {
                         let _ = CloseHandle(event);
-                        return Err(format!("IAudioClient::Start 失败: {e}"));
+                        return Err(format!("IAudioClient::Start: {e}"));
                     }
                     Ok((client, cap, event))
                 }
             };
 
-            match setup() {
+            let result = match setup() {
                 Ok((client, cap, event)) => {
                     let _ = init_tx.send(Ok(()));
                     let mut lost = 0;
-                    'capture: while !worker_stop.load(Ordering::Acquire) {
+                    let result = 'capture: loop {
+                        if worker_cancel.is_cancelled() {
+                            break Ok(());
+                        }
                         // SAFETY: event is valid until CloseHandle after the loop.
                         let wait = unsafe { WaitForSingleObject(event, 40) };
                         if wait == WAIT_TIMEOUT {
                             continue;
                         }
                         if wait != WAIT_OBJECT_0 {
-                            eprintln!("WASAPI 事件等待失败: {wait:?}");
-                            break;
+                            break Err(format!("WASAPI wait: {wait:?}"));
                         }
                         loop {
                             let mut ptr = std::ptr::null_mut();
@@ -374,8 +351,7 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
                                 cap.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None)
                             };
                             if let Err(err) = hr {
-                                eprintln!("WASAPI GetBuffer: {err}");
-                                break 'capture;
+                                break 'capture Err(format!("WASAPI GetBuffer: {err}"));
                             }
                             if frames == 0 {
                                 break;
@@ -398,32 +374,32 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
                                 push_stereo(&mut prod, samples.iter().copied(), &mut lost);
                             }
                             if let Err(err) = unsafe { cap.ReleaseBuffer(frames) } {
-                                eprintln!("WASAPI ReleaseBuffer: {err}");
-                                break 'capture;
+                                break 'capture Err(format!("WASAPI ReleaseBuffer: {err}"));
                             }
                         }
-                    }
+                    };
                     // SAFETY: stop client and close event handle on worker shutdown.
                     unsafe {
                         let _ = client.Stop();
                         let _ = CloseHandle(event);
                     }
+                    result
                 }
                 Err(msg) => {
                     let _ = init_tx.send(Err(msg));
+                    Ok(())
                 }
-            }
+            };
 
             unsafe { CoUninitialize() };
+            result
         })
-        .map_err(|e| Error::other(e.to_string()))?;
+        .map_err(Error::other)?;
 
     match init_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(AudioCaptureSource {
             id: String::new(),
-            alive,
-            stop,
-            cancel: Cancellation::new(),
+            cancel,
             worker: Some(worker),
             frames: cons,
             gain: 1.0,
@@ -433,8 +409,8 @@ fn start_windows_system_exclude_pid(exclude_pid: u32) -> Result<AudioCaptureSour
             Err(Error::other(msg))
         }
         Err(err) => {
-            stop.store(true, Ordering::Release);
-            Err(Error::other(format!("WASAPI 采集线程启动失败: {err}")))
+            cancel.cancel();
+            Err(Error::other(err))
         }
     }
 }
@@ -479,10 +455,27 @@ struct LiveAudioInner {
 
 impl LiveAudioInner {
     fn refresh_sources(&mut self, now: Instant) -> Result<(), Error> {
-        self.sources.retain(|s| s.alive.load(Ordering::Acquire));
+        let mut failures = Vec::new();
+        self.sources.retain_mut(|source| {
+            let Some(worker) = source.worker.take_if(|w| w.is_finished()) else {
+                return true;
+            };
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => failures.push(err),
+                Err(_) => failures.push("audio capture thread panicked".into()),
+            }
+            false
+        });
+        if !failures.is_empty() && self.discovery.is_none() && self.sources.is_empty() {
+            return Err(Error::other(failures.join("; ")));
+        }
+        for err in failures {
+            eprintln!("audio capture: {err}");
+        }
         let Some(discovery) = &self.discovery else {
             if self.sources.is_empty() {
-                return Err(Error::other("直播音频来源已关闭或失效"));
+                return Err(Error::other("live audio source closed"));
             }
             return Ok(());
         };
@@ -549,12 +542,12 @@ impl NativeLiveAudio {
         }
 
         let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Stereo, Application::Audio)
-            .map_err(|e| Error::other(format!("创建 Opus 编码器失败: {e}")))?;
+            .map_err(Error::other)?;
         let bps = (cfg.bitrate_kbps.clamp(32, 510) as i32) * 1000;
         encoder
             .set_bitrate(Bitrate::Bits(bps))
             .and_then(|_| encoder.set_inband_fec(true))
-            .map_err(|e| Error::other(format!("Opus 参数设置失败: {e}")))?;
+            .map_err(Error::other)?;
 
         Ok(Self {
             inner: Mutex::new(LiveAudioInner {
@@ -619,7 +612,7 @@ impl LiveAudio for NativeLiveAudio {
                     let n = g
                         .encoder
                         .encode_float(&pcm, &mut out)
-                        .map_err(|e| Error::other(format!("Opus 编码失败: {e}")))?;
+                        .map_err(Error::other)?;
                     out.truncate(n);
                     g.next_tick += PERIOD;
                     if g.next_tick <= now {

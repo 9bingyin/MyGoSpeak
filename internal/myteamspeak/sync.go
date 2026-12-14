@@ -116,7 +116,7 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 			if kind == identities {
 				key, err := storage.ParseKey(content.str(1))
 				if err != nil {
-					return nil, errors.New("无法读取云端身份")
+					return nil, err
 				}
 				snap.Profile.Identities = append(snap.Profile.Identities, storage.Identity{ID: id, Key: key.Export(), Name: content.str(2), Nickname: content.str(3), Default: content.num(5) != 0})
 			}

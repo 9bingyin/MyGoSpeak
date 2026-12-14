@@ -51,10 +51,14 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 				if err := dbus.Store(msg.Body, &status, &data); err != nil {
 					return nil, err
 				}
-				if status != 0 {
+				switch status {
+				case 0:
+					return data, nil
+				case 1:
 					return nil, context.Canceled
+				default:
+					return nil, fmt.Errorf("ScreenCast.%s: portal response %d", method, status)
 				}
-				return data, nil
 			}
 		}
 	}
@@ -87,7 +91,10 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		ID         uint32
 		Properties map[string]dbus.Variant
 	}
-	if err = dbus.Store([]any{result["streams"].Value()}, &nodes); err != nil || len(nodes) == 0 {
+	if err = dbus.Store([]any{result["streams"].Value()}, &nodes); err != nil {
+		return src, nil, err
+	}
+	if len(nodes) == 0 {
 		return src, nil, errors.New("系统未返回共享来源")
 	}
 	if actual, ok := nodes[0].Properties["source_type"].Value().(uint32); ok && actual != kind {

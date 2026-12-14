@@ -2,8 +2,10 @@ package myteamspeak
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"testing"
@@ -124,7 +126,7 @@ func TestPullDisplayedBadgesAfterTimeout(t *testing.T) {
 		if snap.DisplayedBadges != "dragon" || snap.ChatUserID != "@alice:chat-2.tmspk.net" || len(snap.Items) != 0 {
 			t.Fatal("unexpected badge selection or stored CONFIG")
 		}
-		if err := a.RedeemBadge(t.Context(), "test"); !errors.Is(err, ErrUnavailable) || attempts != 3 {
+		if err := a.RedeemBadge(t.Context(), "test"); !errors.Is(err, os.ErrDeadlineExceeded) || !IsUnavailable(t.Context(), err) || attempts != 3 {
 			t.Fatalf("redeem: %v, total requests: %d", err, attempts)
 		}
 	})
@@ -157,6 +159,27 @@ func TestVoiceProfileOnlyPublishesWornBadges(t *testing.T) {
 	}
 	if _, err := user.VoiceProfile(t.Context(), "missing"); err == nil {
 		t.Fatal("accepted an unsigned badge")
+	}
+}
+
+func TestFileRequestPreservesCauseWithoutSignature(t *testing.T) {
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	const signed = "https://example.org/?signature=private"
+	dns := &net.DNSError{IsNotFound: true, Name: "example.org"}
+	client.Transport = testTransport(func(*http.Request) (*http.Response, error) { return nil, dns })
+	if _, err := sendFileRequest(t.Context(), http.MethodGet, signed, nil); err != dns || IsUnavailable(t.Context(), err) {
+		t.Errorf("expected original permanent DNS error without retry, got %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client.Transport = testTransport(func(*http.Request) (*http.Response, error) {
+		cancel()
+		return nil, context.Canceled
+	})
+	_, err := sendFileRequest(ctx, http.MethodGet, signed, nil)
+	if err != context.Canceled {
+		t.Fatalf("expected raw cancellation, got %v", err)
 	}
 }
 

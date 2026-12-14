@@ -71,6 +71,10 @@ func (iw *ipcWriter) send(kind byte, parts ...[]byte) error {
 	return iw.w.Flush()
 }
 
+func (iw *ipcWriter) sendError(err error) {
+	_ = iw.send(msgError, []byte(err.Error()))
+}
+
 func (iw *ipcWriter) sendJSON(kind byte, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {

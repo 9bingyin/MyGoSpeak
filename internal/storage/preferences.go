@@ -20,7 +20,6 @@ type Preferences struct {
 	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
 	Theme              int                     `json:"theme"`
 	SidebarWidth       float32                 `json:"sidebar_width"`
-	SidebarHidden      bool                    `json:"sidebar_hidden"`
 	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
 	MicrophoneMuted    bool                    `json:"microphone_muted"`
 	SpeakerMuted       bool                    `json:"speaker_muted"`

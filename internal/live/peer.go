@@ -37,12 +37,10 @@ func (log DebugLog) printf(format string, args ...any) {
 }
 
 func (log DebugLog) failure(stage string, err error) {
-	if log == nil || err == nil || err == context.Canceled {
+	if log == nil || err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	for ; err != nil; err = errors.Unwrap(err) {
-		log.printf("%s %T: %v", stage, err, err)
-	}
+	log.printf("%s %T: %v", stage, err, err)
 }
 
 func (log DebugLog) peer(id stream.ID, client ts.ClientID) DebugLog {
@@ -425,7 +423,7 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
 	defer d.pending.Store(nil)
 	if len(decoders) == 0 {
-		return fmt.Errorf("无法解码 %s 视频，请检查视频设置", codec)
+		return fmt.Errorf("no %s video decoder available", codec)
 	}
 
 	wp, err := spawnWorker(nil, "watch-"+codec)
@@ -480,7 +478,7 @@ func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 				if ctx.Err() != nil {
 					workerErr <- nil
 				} else {
-					workerErr <- wp.exitError("解码进程退出", err)
+					workerErr <- wp.exitError(err)
 				}
 				return
 			}

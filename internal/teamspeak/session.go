@@ -95,8 +95,7 @@ func NewSession(voice VoiceController) *Session {
 				return
 			}
 			s.mu.Lock()
-			s.lastError = err.Error()
-			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("语音设备提示：%v", err))
+			s.appendSystemLocked(ts.TextMessageTargetServer, "语音："+err.Error())
 			s.mu.Unlock()
 			s.notify()
 		},
@@ -172,10 +171,6 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		snap.View = s.client.View()
 		snap.SelfID = s.client.ClientID()
 		snap.SelfChannelID = s.client.ChannelID()
-		if rtt, ok := s.client.RoundTrip(); ok {
-			snap.RoundTrip = rtt.Mean
-			snap.HasRoundTrip = true
-		}
 	} else if s.connecting {
 		snap.Status = ts.StatusConnecting
 	}
@@ -567,6 +562,10 @@ func (s *Session) syncClientState(ctx context.Context, version clientSyncVersion
 
 func (s *Session) updateClientState(ctx context.Context, change func()) error {
 	s.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	s.stateSeq++
 	change()
 	version, seq := s.clientSyncVersionLocked(), s.stateSeq
@@ -577,20 +576,11 @@ func (s *Session) updateClientState(ctx context.Context, change func()) error {
 	return s.syncClientState(ctx, version, seq)
 }
 
-// SetMicrophoneMuted preserves local mute intent even if the server update fails.
-func (s *Session) SetMicrophoneMuted(ctx context.Context, muted bool) error {
+// SetMuteState applies both controls together, preserving the manual mic preference.
+func (s *Session) SetMuteState(ctx context.Context, manualMic, speaker bool) error {
 	return s.updateClientState(ctx, func() {
-		s.microphoneMuted = muted
-		if !muted {
-			s.speakerMuted = false
-		}
-	})
-}
-
-// SetSpeakerMuted preserves local deafen intent even if the server update fails.
-func (s *Session) SetSpeakerMuted(ctx context.Context, muted bool) error {
-	return s.updateClientState(ctx, func() {
-		s.speakerMuted = muted
+		s.microphoneMuted = manualMic
+		s.speakerMuted = speaker
 	})
 }
 
@@ -804,7 +794,7 @@ func (s *Session) recordBackgroundError(version clientSyncVersion, err error) {
 		s.mu.Unlock()
 		return
 	}
-	s.lastError = err.Error()
+	s.appendSystemLocked(ts.TextMessageTargetServer, err.Error())
 	s.mu.Unlock()
 	s.notify()
 }

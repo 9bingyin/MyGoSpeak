@@ -111,6 +111,7 @@ func NewPipeline(engine audioengine.Engine, store *storage.AudioSettingsStore) *
 		}
 		if err != nil {
 			log.Printf("load speaker levels: %v", err)
+			p.store = nil
 		}
 	}
 	return p
@@ -192,7 +193,7 @@ func (p *Pipeline) ApplySettings(next storage.AudioSettings) error {
 		err = p.applyDSP(&applied, next, false)
 	}
 	if err != nil && applied != prev {
-		err = errors.Join(err, p.applyDSP(&applied, prev, false), input(prev.InputDeviceID), output(prev.OutputDeviceID))
+		err = combineErrors(err, p.applyDSP(&applied, prev, false), input(prev.InputDeviceID), output(prev.OutputDeviceID))
 	}
 	p.mu.Lock()
 	p.settings = applied
@@ -212,8 +213,16 @@ func setAudioValue[T comparable](current *T, value T, set func(T) error, force b
 	return nil
 }
 
+func combineErrors(errs ...error) error {
+	errs = slices.DeleteFunc(errs, func(err error) bool { return err == nil })
+	if len(errs) == 1 {
+		return errs[0]
+	}
+	return errors.Join(errs...)
+}
+
 func (p *Pipeline) applyDSP(current *storage.AudioSettings, next storage.AudioSettings, force bool) error {
-	return errors.Join(
+	return combineErrors(
 		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, p.engine.SetNoiseSuppression, force),
 		setAudioValue(&current.MicLeveling, next.MicLeveling, p.engine.SetMicLeveling, force),
 		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation, force),
@@ -317,8 +326,7 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 			return err
 		}
 		if err := p.engine.StartCapture(s.InputDeviceID); err != nil {
-			_ = p.engine.StopPlayback()
-			return err
+			return combineErrors(err, p.engine.StopPlayback())
 		}
 		p.captureRunning, p.playbackRunning = true, true
 	} else if !p.captureRunning || !p.playbackRunning {
@@ -334,8 +342,8 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 }
 
 func (p *Pipeline) stopDevicesLocked() {
-	_ = p.engine.StopCapture()
-	_ = p.engine.StopPlayback()
+	p.emitError(p.engine.StopCapture())
+	p.emitError(p.engine.StopPlayback())
 	p.captureRunning, p.playbackRunning = false, false
 }
 
@@ -346,7 +354,7 @@ func (p *Pipeline) stopMonitorLocked() {
 	p.monitor.cancel()
 	<-p.monitor.done
 	p.monitor = nil
-	_ = p.engine.SetMicMonitor(false)
+	p.emitError(p.engine.SetMicMonitor(false))
 	if p.run == nil {
 		p.stopDevicesLocked()
 	}
@@ -401,13 +409,11 @@ func (p *Pipeline) StopAppAudio() error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
-	if err := p.engine.StopAppAudio(); err != nil {
-		return err
-	}
+	err := p.engine.StopAppAudio()
 	p.mu.Lock()
 	p.appAudioID = ""
 	p.mu.Unlock()
-	return nil
+	return err
 }
 
 // SetAppAudioVolume updates the linear mix gain (0.0 to 1.0) for shared application audio.
@@ -507,7 +513,7 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 	p.mu.Unlock()
 
 	p.sendMu.Lock()
-	muteErr := errors.Join(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
+	muteErr := combineErrors(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
 	p.sendMu.Unlock()
 	p.emitError(muteErr)
 	p.emitError(p.applyDSP(&settings, settings, true))
@@ -567,7 +573,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	run.cancel()
 	<-run.done
 
-	_ = p.engine.StopAppAudio()
+	p.emitError(p.engine.StopAppAudio())
 	p.stopDevicesLocked()
 	p.saveSpeakerLevels()
 
@@ -670,7 +676,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 			p.mu.Unlock()
 			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, pkt.Data)
 			if err != nil && !writeFailed {
-				p.emitError(fmt.Errorf("写入语音失败：%w", err))
+				p.emitError(err)
 			}
 			writeFailed = err != nil
 		}
@@ -749,7 +755,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 		p.sendMu.Unlock()
 		if err != nil {
 			if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
-				p.emitError(fmt.Errorf("发送语音失败：%w", err))
+				p.emitError(err)
 			}
 			sendFailed = true
 			stopSpeech()
@@ -898,10 +904,7 @@ func (p *Pipeline) stopInactiveAppAudioLocked() func(string) {
 	if err != nil || active {
 		return nil
 	}
-	if err := p.engine.StopAppAudio(); err != nil {
-		p.emitError(err)
-		return nil
-	}
+	p.emitError(p.engine.StopAppAudio())
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.appAudioID = ""

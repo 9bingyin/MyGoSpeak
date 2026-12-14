@@ -1,5 +1,4 @@
 .direnv/
-.deps/
 /go.work
 /go.work.sum
 .mygo/

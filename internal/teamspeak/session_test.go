@@ -172,7 +172,7 @@ func TestSessionConcurrentAFKAndMicMuteConvergesVoiceState(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range 30 {
-			_ = sess.SetMicrophoneMuted(ctx, i%2 == 0)
+			_ = sess.SetMuteState(ctx, i%2 == 0, false)
 		}
 	}()
 	go func() {
@@ -246,7 +246,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 		}
 		sess.mu.Unlock()
 
-		if err := sess.SetMicrophoneMuted(ctx, true); err == nil {
+		if err := sess.SetMuteState(ctx, true, false); err == nil {
 			t.Fatalf("expected server error")
 		}
 		snap := sess.Snapshot()
@@ -280,7 +280,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 		<-started
 
 		spkDone := make(chan error, 1)
-		go func() { spkDone <- sess.SetSpeakerMuted(ctx, true) }()
+		go func() { spkDone <- sess.SetMuteState(ctx, false, true) }()
 		// Wait until speaker local state has been updated before releasing AFK error.
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
@@ -295,7 +295,7 @@ func TestSessionClientStateSyncOrderNoUnmuteAndDisconnectInvalidation(t *testing
 			t.Fatalf("expected SetAway error")
 		}
 		if err := <-spkDone; err != nil {
-			t.Fatalf("unexpected SetSpeakerMuted error: %v", err)
+			t.Fatalf("unexpected speaker mute error: %v", err)
 		}
 
 		snap := sess.Snapshot()
@@ -547,11 +547,11 @@ func TestSessionSpeakerChangeDuringDetachKeepsMicMuted(t *testing.T) {
 	if err := sess.SetAway(t.Context(), true, "lunch"); err != nil {
 		t.Fatal(err)
 	}
-	if err := sess.SetSpeakerMuted(t.Context(), true); err != nil {
+	if err := sess.SetMuteState(t.Context(), false, true); err != nil {
 		t.Fatal(err)
 	}
 	vc.onDetach = func() {
-		if err := sess.SetSpeakerMuted(t.Context(), false); err != nil {
+		if err := sess.SetMuteState(t.Context(), false, false); err != nil {
 			t.Fatal(err)
 		}
 		if !vc.micMuted {
@@ -588,13 +588,10 @@ func TestSessionSpeakerMuteFollowsManualMicIntent(t *testing.T) {
 		sent = ts.ClientUpdateOptions{}
 	}
 	ctx := t.Context()
-	check(sess.SetSpeakerMuted(ctx, true), true, true)
-	check(sess.SetSpeakerMuted(ctx, false), false, false)
-	check(sess.SetMicrophoneMuted(ctx, true), true, false)
-	check(sess.SetSpeakerMuted(ctx, true), true, true)
-	check(sess.SetSpeakerMuted(ctx, false), true, false)
-	check(sess.SetSpeakerMuted(ctx, true), true, true)
-	check(sess.SetMicrophoneMuted(ctx, false), false, false)
+	check(sess.SetMuteState(ctx, false, true), true, true)
+	check(sess.SetMuteState(ctx, false, false), false, false)
+	check(sess.SetMuteState(ctx, true, true), true, true)
+	check(sess.SetMuteState(ctx, true, false), true, false)
 }
 
 func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {
@@ -615,8 +612,8 @@ func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {
 	}
 
 	// Unmuting mic button while still away keeps local transmission muted.
-	if err := sess.SetMicrophoneMuted(ctx, false); err != nil {
-		t.Fatalf("SetMicrophoneMuted(false): %v", err)
+	if err := sess.SetMuteState(ctx, false, false); err != nil {
+		t.Fatalf("unmute mic: %v", err)
 	}
 	if !vc.micMuted {
 		t.Fatalf("expected mic transmission to remain muted while away")
@@ -635,8 +632,8 @@ func TestSessionAwayStateAndEffectiveMicMute(t *testing.T) {
 	}
 
 	// When mic was explicitly muted, leaving away must keep mic muted.
-	if err := sess.SetMicrophoneMuted(ctx, true); err != nil {
-		t.Fatalf("SetMicrophoneMuted(true): %v", err)
+	if err := sess.SetMuteState(ctx, true, false); err != nil {
+		t.Fatalf("mute mic: %v", err)
 	}
 	if err := sess.SetAway(ctx, true, "马上回来"); err != nil {
 		t.Fatalf("SetAway(true): %v", err)

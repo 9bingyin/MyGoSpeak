@@ -23,9 +23,10 @@ func (w *Window) renderImageViewer() {
 			s.Padding(0), s.Gap(0), s.Radius(9), s.Overflow(s.Clip),
 			s.Background(colorElevatedBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
 		)
-		ui.Errored(func(_ error, retry func()) {
+		ui.Errored(func(err error, retry func()) {
 			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
 				ui.Text("原图解码失败")
+				ui.Text(err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Button("重新加载").OnClick(retry)
 			})
 		}, func() { renderZoomableImage(photo, expanded) })

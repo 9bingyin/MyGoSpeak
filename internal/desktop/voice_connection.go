@@ -151,5 +151,5 @@ func (w *Window) renderVoiceEncryption() {
 		ui.Show(enabled, func() { ui.Icon(iconLock) }, func() { ui.Icon(iconInfo) })
 		ui.Text(func() string { return "频道加密策略：" + policy.Get().label })
 	})
-	ui.Text("语音上行已加密（客户端至服务器）").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	ui.Text(ternaryString(w.audioService != nil, "语音上行已加密（客户端至服务器）", "语音引擎不可用")).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 }

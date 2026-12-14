@@ -368,7 +368,9 @@ func (w *Window) renderLiveStage() {
 						vol := ui.NewSignal(float64(100))
 						ui.Slider(vol, 0, 150).Label("直播音量").Style(s.Width(96), s.Margin(0, 8)).OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
 					} else {
-						viewerButton("视频设置", iconSettings, func() { w.showSettings(settingsTabVideo) })
+						viewerAction("视频设置", func() { w.showSettings(settingsTabVideo) }).Group().Children(func() {
+							ui.Icon(iconSettings).Style(s.TextColor(s.Palette.Text), settingsGear)
+						})
 					}
 					ui.DynamicOn(expanded.Get, func(full bool) {
 						if full {

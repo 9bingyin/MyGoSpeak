@@ -36,10 +36,10 @@ type workerProc struct {
 }
 
 func spawnWorker(extraFD *os.File, label string) (*workerProc, error) {
-	return startWorker(extraFD, label, nil)
+	return startWorker(extraFD, label, nil, nil)
 }
 
-func startWorker(extraFD *os.File, label string, preview *os.File) (*workerProc, error) {
+func startWorker(extraFD *os.File, label string, preview *os.File, log DebugLog) (*workerProc, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -67,6 +67,9 @@ func startWorker(extraFD *os.File, label string, preview *os.File) (*workerProc,
 	// The parent owns stdout so Wait cannot discard a short-lived child's final response.
 	cmd.Stdout = writer
 	cmd.Stderr = wp
+	if log != nil {
+		cmd.Stderr = io.MultiWriter(wp, log)
+	}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
@@ -106,16 +109,19 @@ func (w *workerProc) stderrTail() string {
 	return strings.TrimSpace(string(w.stderrBuf))
 }
 
-func (w *workerProc) exitError(prefix string, err error) error {
+func (w *workerProc) exitError(err error) error {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
 	// Wait briefly for stderr pipe to flush if the worker just crashed.
 	select {
 	case <-w.done:
 	case <-time.After(150 * time.Millisecond):
 	}
 	if detail := w.stderrTail(); detail != "" {
-		return fmt.Errorf("%s：%s", prefix, detail)
+		return errors.New(detail)
 	}
-	return fmt.Errorf("%s：%w", prefix, err)
+	return err
 }
 
 func (w *workerProc) close() {
@@ -166,7 +172,7 @@ func ProbeContext(ctx context.Context, s Settings) ([3]Options, error) {
 		if ctx.Err() != nil {
 			return [3]Options{}, ctx.Err()
 		}
-		return [3]Options{}, wp.exitError("媒体探针退出", err)
+		return [3]Options{}, wp.exitError(err)
 	} else {
 		if kind != msgProbeResp {
 			return [3]Options{}, fmt.Errorf("unexpected probe response kind %d", kind)
@@ -210,7 +216,7 @@ func AudioApps(ctx context.Context) ([]AudioApp, error) {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, wp.exitError("音频枚举进程退出", err)
+		return nil, wp.exitError(err)
 	}
 	if kind != msgAudioAppsResp {
 		return nil, fmt.Errorf("unexpected audio apps response kind %d", kind)
@@ -256,13 +262,18 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*u
 		}
 	}
 	wp := p.worker
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
 	cancel := context.AfterFunc(ctx, wp.close)
-	timeout := time.AfterFunc(6*time.Second, wp.close)
+	timeout := time.AfterFunc(6*time.Second, func() { stop(context.DeadlineExceeded) })
 	defer func() {
 		if timeout != nil {
 			timeout.Stop()
 		}
-		if !cancel() || ctx.Err() != nil || err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		if !cancel() || err != nil {
 			p.resetWorkerLocked()
 		}
 	}()
@@ -278,16 +289,13 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*u
 		var payload []byte
 		kind, payload, err = wp.out.recv()
 		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return wp.exitError("预览进程退出", err)
+			return wp.exitError(err)
 		}
 		switch kind {
 		case msgYUVFrame:
 			if timeout != nil {
 				if !timeout.Stop() {
-					return errors.New("预览画面超时")
+					return context.DeadlineExceeded
 				}
 				if isCamera(src.CapKind) && !one {
 					timeout.Reset(6 * time.Second)
@@ -297,8 +305,7 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*u
 			}
 			yuv, _, decodeErr := decodeYUVPayload(payload)
 			if decodeErr != nil {
-				err = decodeErr
-				return err
+				return decodeErr
 			}
 			if ctx.Err() == nil {
 				show(yuv)
@@ -388,7 +395,7 @@ func runWorkerAudioApps(payload []byte, out *ipcWriter) {
 func runWorkerPreviewLoop(payload []byte, in *ipcReader, out *ipcWriter) {
 	eng, err := getLocalEngine()
 	if err != nil {
-		_ = out.send(msgError, []byte(err.Error()))
+		out.sendError(err)
 		return
 	}
 	requests := make(chan []byte, 1)
@@ -410,7 +417,7 @@ func runWorkerPreviewLoop(payload []byte, in *ipcReader, out *ipcWriter) {
 			err = renderPreview(eng, req, out, stop)
 		}
 		if err != nil {
-			_ = out.send(msgError, []byte(err.Error()))
+			out.sendError(err)
 		} else {
 			_ = out.send(msgDone, nil)
 		}
@@ -529,7 +536,7 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 	defer runtime.UnlockOSThread()
 	cap, err := openCapture(eng, req.CapKind, req.Target, req.HasExtraFD, req.Settings.FPS, req.Settings.Height)
 	if err != nil {
-		return fmt.Errorf("采集启动失败：%w", err)
+		return err
 	}
 	defer cap.Close()
 	backend, _ := cap.BackendInfo()
@@ -542,7 +549,7 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 	for {
 		f, err := cap.NextFrame(1)
 		if err != nil {
-			return fmt.Errorf("采集中断：%w", err)
+			return err
 		}
 		now := time.Now()
 		if f != nil {
@@ -574,21 +581,18 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 }
 
 func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
-	sendErr := func(msg string) {
-		_ = out.send(msgError, []byte(msg))
-	}
 	sendLog := func(format string, args ...any) {
 		_ = out.send(msgLog, fmt.Appendf(nil, format, args...))
 	}
 
 	var req publishStartReq
 	if err := json.Unmarshal(payload, &req); err != nil {
-		sendErr(err.Error())
+		out.sendError(err)
 		return
 	}
 	eng, err := getLocalEngine()
 	if err != nil {
-		sendErr(err.Error())
+		out.sendError(err)
 		return
 	}
 
@@ -634,7 +638,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	defer stopAll()
 	captureWG.Go(func() {
 		if err := captureFrames(eng, req, frames, stopCh, sendLog); err != nil {
-			sendErr(err.Error())
+			out.sendError(err)
 			stopAll()
 		}
 	})
@@ -669,7 +673,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			BitrateKbps:      req.Settings.AudioKbps,
 		})
 		if err != nil {
-			sendErr("音频采集失败：" + err.Error())
+			out.sendError(err)
 			return
 		}
 		liveAudio = la
@@ -688,7 +692,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 
 	preview := os.NewFile(req.PreviewFD, "live-preview")
 	if preview == nil {
-		sendErr("无法打开预览管道")
+		out.sendError(errors.New("invalid preview pipe"))
 		return
 	}
 	defer preview.Close()
@@ -710,7 +714,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 				}
 				pkt, err := liveAudio.NextPacket(100)
 				if err != nil {
-					sendErr("直播音频中断：" + err.Error())
+					out.sendError(err)
 					stopAll()
 					return
 				}
@@ -764,7 +768,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			e := &encoders[i]
 			packets, err := e.encode(yuv, keyframes[i].Swap(false))
 			if err != nil {
-				sendErr(err.Error())
+				out.sendError(err)
 				return
 			}
 			status.Encoders[i] = e.name
@@ -788,25 +792,18 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 }
 
 func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
-	sendErr := func(msg string) {
-		_ = out.send(msgError, []byte(msg))
-	}
 	sendLog := func(format string, args ...any) {
 		_ = out.send(msgLog, fmt.Appendf(nil, format, args...))
 	}
 
 	var req watchStartReq
 	if err := json.Unmarshal(payload, &req); err != nil {
-		sendErr(err.Error())
+		out.sendError(err)
 		return
 	}
 	eng, err := getLocalEngine()
 	if err != nil {
-		sendErr(err.Error())
-		return
-	}
-	if len(req.Decoders) == 0 {
-		sendErr(fmt.Sprintf("无法解码 %s 视频，请检查视频设置", req.Codec))
+		out.sendError(err)
 		return
 	}
 
@@ -815,7 +812,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	var lastOutput time.Time
 	failStreak := 0
 
-	openNext := func() bool {
+	openNext := func(cause error) error {
 		if dec != nil {
 			_ = dec.Close()
 			dec = nil
@@ -828,6 +825,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				Backend: name,
 			})
 			if err != nil {
+				cause = err
 				sendLog("decoder=%s open failed: %v", name, err)
 				continue
 			}
@@ -835,9 +833,12 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			dec = d
 			lastOutput = time.Time{}
 			failStreak = 0
-			return true
+			return nil
 		}
-		return false
+		if cause != nil {
+			return cause
+		}
+		return fmt.Errorf("no %s video decoder available", req.Codec)
 	}
 
 	defer func() {
@@ -846,8 +847,8 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		}
 	}()
 
-	if !openNext() {
-		sendErr(fmt.Sprintf("无法解码 %s 视频，请检查视频设置", req.Codec))
+	if err := openNext(nil); err != nil {
+		out.sendError(err)
 		return
 	}
 
@@ -891,8 +892,11 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				break
 			}
 			sendLog("decoder=%s stalled, switching fallback", req.Decoders[decIdx-1])
-			if !openNext() {
-				sendErr(fmt.Sprintf("无法解码 %s 视频，请检查视频设置", req.Codec))
+			if err == nil {
+				err = errors.New("video decoder stalled")
+			}
+			if err := openNext(err); err != nil {
+				out.sendError(err)
 				return
 			}
 			_ = out.send(msgWatchNeedPLI, nil)

@@ -123,7 +123,6 @@
                   name = "build-windows";
                   runtimeInputs = with pkgs; [
                     go
-                    gitMinimal
                     cargo
                     cmake
                     gnumake
@@ -134,7 +133,6 @@
                     windows.stdenv.cc.bintools
                   ];
                   text = ''
-                    bash scripts/prepare-sdk.sh
                     export CGO_ENABLED=0
                     export RUSTC=${windows.buildPackages.rustc}/bin/rustc
                     export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
@@ -174,7 +172,6 @@
             projectRootFile = "flake.nix";
             settings.global.excludes = [
               ".agents/**"
-              ".deps/**"
               "**/mygo.rs"
               "**/*_native.go"
               "**/target/**"
@@ -210,7 +207,6 @@
                 cargo
                 clippy
                 delve
-                gitMinimal
                 go
                 gopls
                 rustc
@@ -218,10 +214,7 @@
               ]
               ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin cmake;
 
-            shellHook = ''
-              bash scripts/prepare-sdk.sh || exit 1
-            ''
-            + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               export LD_LIBRARY_PATH="${lib.makeLibraryPath linuxRuntimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             '';
           };

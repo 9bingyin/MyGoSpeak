@@ -71,80 +71,16 @@ func (w *Window) renderMainWorkspace() ui.Element {
 
 func (w *Window) renderUnifiedToolbar() {
 	toolbar := ui.Toolbar(func() {
-		sidebarLabel := func() string {
-			return ternaryString(w.sidebarOpen.Get(), "隐藏侧边栏", "显示侧边栏")
-		}
-		ui.Button("").
-			Label(sidebarLabel).
-			Tooltip(sidebarLabel).
-			KeepFocus().
-			OnClick(func() { w.sidebarOpen.Set(!w.sidebarOpen.Peek()) }).
-			Style(
-				s.Width(30),
-				s.Height(30),
-				s.Padding(0),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-			).
-			Children(func() {
-				ui.Icon(iconSidebarLeft).Style(
-					s.FontSize(15),
-					s.When(w.sidebarOpen, s.TextColor(s.Palette.TextMuted)),
-				)
-			})
-
 		ui.Text(w.chatHeading).
 			TooltipTruncated().
 			Style(
 				s.FontSize(14),
 				s.FontWeight(s.Semibold),
 				s.SingleLine(true),
-				s.MaxWidth(220),
-				s.Margin(0, 4, 0, 4),
+				s.MinWidth(0),
 			)
 
 		ui.Spacer()
-
-		ui.Show(func() bool { return !w.sidebarOpen.Get() }, func() {
-			afkLabel := func() string {
-				return ternaryString(w.away.Get(), "取消离开", "设为离开")
-			}
-			ui.Toggle(w.away, "").
-				Label(afkLabel).
-				Tooltip(afkLabel).
-				OnChange(func() { w.setAway(w.away.Peek(), "") }).
-				Style(
-					s.Width(30),
-					s.Height(30),
-					s.Padding(0),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-					s.When(w.away, s.Background(colorWarningSurface)),
-				).
-				Children(func() {
-					ui.Icon(iconAFK).Style(
-						s.FontSize(16),
-						s.When(w.away, s.TextColor(s.Palette.Warning)),
-					)
-				})
-
-			w.renderVoiceToggles()
-
-			ui.Button("").
-				Label("音频设置").
-				Tooltip("音频设置").
-				OnClick(w.openSettings).
-				Style(
-					s.Width(30),
-					s.Height(30),
-					s.Padding(0),
-					s.Align(s.Center),
-					s.Justify(s.Center),
-				).
-				Children(func() {
-					ui.Icon(iconSettings).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
-				})
-		})
 	}).
 		Label("主工具栏").
 		Style(

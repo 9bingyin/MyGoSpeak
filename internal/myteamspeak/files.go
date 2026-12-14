@@ -36,7 +36,10 @@ func (a *Account) fileInfo(ctx context.Context, serverUID, user, id string) (mes
 		return nil, errors.New("图片发送者的聊天账号无效")
 	}
 	uid, err := base64.StdEncoding.DecodeString(serverUID)
-	if err != nil || len(uid) == 0 {
+	if err != nil {
+		return nil, err
+	}
+	if len(uid) == 0 {
 		return nil, errors.New("无法获取服务器标识")
 	}
 	method := "requestUploadFile"
@@ -72,11 +75,7 @@ func sendFileRequest(ctx context.Context, method, signedURL string, body io.Read
 	}
 	// Both GET and PUT signatures include this exact content type.
 	req.Header.Set("Content-Type", "text/plain")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, ErrUnavailable
-	}
-	return resp, nil
+	return doRequest(req)
 }
 
 func (a *Account) DownloadImage(ctx context.Context, serverUID string, file ChatFile) ([]byte, error) {
@@ -97,7 +96,7 @@ func (a *Account) DownloadImage(ctx context.Context, serverUID string, file Chat
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, file.Size+1))
 	if err != nil {
-		return nil, errors.New("图片下载中断")
+		return nil, err
 	}
 	if int64(len(data)) != file.Size {
 		return nil, errors.New("图片大小与消息不符")

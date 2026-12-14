@@ -55,8 +55,6 @@ type ServerSnapshot struct {
 	View            tsclient.ServerView
 	SelfID          ts.ClientID
 	SelfChannelID   ts.ChannelID
-	RoundTrip       time.Duration
-	HasRoundTrip    bool
 	MicrophoneMuted bool // Manual mute; SpeakerMuted also silences input.
 	SpeakerMuted    bool
 	Away            bool

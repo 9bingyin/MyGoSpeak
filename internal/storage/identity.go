@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/asn1"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -145,7 +144,7 @@ func ImportIdentity(path string) (Identity, error) {
 	}
 	id, err := ParseKey(value)
 	if err != nil {
-		return Identity{}, errors.New("无法读取身份，请选择 TeamSpeak 身份文件")
+		return Identity{}, err
 	}
 	result.Key = id.Export()
 	return result, nil

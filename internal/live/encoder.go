@@ -2,7 +2,6 @@ package live
 
 import (
 	"errors"
-	"fmt"
 	"runtime"
 	"time"
 
@@ -62,9 +61,9 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 		if e.enc == nil {
 			if len(e.candidates) == 0 {
 				if err == nil {
-					err = errors.New("没有可用后端")
+					err = errors.New("no video encoder available")
 				}
-				return nil, fmt.Errorf("无法编码 %s：%w", e.settings.Codec, err)
+				return nil, err
 			}
 			e.name = e.candidates[0]
 			e.log("opening encoder=%s %dx%d@%d", e.name, f.Width, f.Height, e.settings.FPS)
@@ -115,7 +114,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 				}
 				return out, nil
 			}
-			err = errors.New("编码器未及时输出可解码的关键帧")
+			err = errors.New("timed out waiting for a decodable keyframe")
 		}
 		e.log("encoder=%s failed: %v", e.name, err)
 		e.candidates = e.candidates[1:]

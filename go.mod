@@ -2,6 +2,8 @@ module teamspeak-client
 
 go 1.27.4
 
+replace github.com/honeybbq/teamspeak-go => github.com/9bingyin/teamspeak-go v0.0.0-20261214065708-af08e4c55943
+
 require (
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v1.0.0-beta.13

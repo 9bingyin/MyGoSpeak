@@ -79,8 +79,7 @@ type Service interface {
 	Disconnect(ctx context.Context) error
 	MoveToChannel(ctx context.Context, sessionGen uint64, channelID ts.ChannelID, password string) error
 	SendMessage(ctx context.Context, sessionGen uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error
-	SetMicrophoneMuted(ctx context.Context, muted bool) error
-	SetSpeakerMuted(ctx context.Context, muted bool) error
+	SetMuteState(ctx context.Context, manualMic, speaker bool) error
 	SetAway(ctx context.Context, away bool, message string) error
 	OnChange(fn func(teamspeak.ServerSnapshot)) func()
 }
@@ -184,7 +183,6 @@ type Window struct {
 	snapshot    *ui.Signal[teamspeak.ServerSnapshot]
 	serverView  *ui.Signal[tsclient.ServerView]
 
-	sidebarOpen       *ui.Signal[bool]
 	sidebarWidth      *ui.Signal[float32]
 	sidebarSearch     *ui.Signal[string]
 	bookmarksExpanded *ui.Signal[bool]
@@ -193,6 +191,7 @@ type Window struct {
 
 	inputDevice, outputDevice deviceSelector
 	themeMode                 *ui.Signal[int]
+	preferencesLoaded         bool
 	flushPreferences          func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
@@ -206,6 +205,7 @@ type Window struct {
 	imageBusy                     *ui.Signal[bool]
 	cancelImage                   context.CancelFunc
 
+	cancelMute     context.CancelFunc
 	manualMicMuted *ui.Signal[bool]
 	micMuted       *ui.Signal[bool]
 	speakerMuted   *ui.Signal[bool]
@@ -255,7 +255,6 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		cancel:            cancel,
 		snapshot:          ui.NewSignalFunc(teamspeak.ServerSnapshot{}, nil),
 		serverView:        ui.NewSignalFunc(tsclient.ServerView{}, nil),
-		sidebarOpen:       ui.NewSignal(true),
 		sidebarWidth:      ui.NewSignal(defaultSidebarWidth),
 		sidebarSearch:     ui.NewSignal(""),
 		bookmarksExpanded: ui.NewSignal(true),
@@ -428,19 +427,23 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	applyThemeMode(w.themeMode.Peek())
-	if w.store != nil {
+	if w.preferencesLoaded {
 		w.watchPreferences()
 	}
-	for _, toast := range w.pendingToasts {
-		c.AddToast(toast)
+	if pending := w.pendingToasts; len(pending) != 0 {
+		w.pendingToasts = nil
+		c.Post(func() {
+			for _, toast := range pending {
+				ui.Current().AddToast(toast)
+			}
+		})
 	}
-	w.pendingToasts = nil
 
 	var sidebar, workspace ui.Element
 	ui.Split(w.sidebarWidth, func() { sidebar = w.renderSidebar() }, func() { workspace = w.renderMainWorkspace() }).
 		Limits(ui.SplitLimits{FirstMin: minSidebarWidth, FirstMax: maxSidebarWidth, SecondMin: minMainWorkspaceWidth}).
 		Reset(defaultSidebarWidth).
-		Collapsed(func() bool { return !w.sidebarOpen.Get() || w.video.fullscreen.Get() }).
+		Collapsed(w.video.fullscreen).
 		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
 			s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
 		).
@@ -536,7 +539,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		}
 	}
 	w.snapshot.Set(snap)
-	w.applyMuteState(snap.MicrophoneMuted, snap.SpeakerMuted)
+	if w.cancelMute == nil {
+		w.applyMuteState(snap.MicrophoneMuted, snap.SpeakerMuted)
+	}
 	w.away.Set(snap.Away)
 	w.awayMessage.Set(snap.AwayMessage)
 	if nick := strings.TrimSpace(snap.SelfNickname()); nick != "" {
@@ -666,22 +671,30 @@ func (w *Window) applyMuteState(mic, speaker bool) {
 }
 
 func (w *Window) setMicrophoneMuted(muted bool) {
-	w.applyMuteState(muted, muted && w.speakerMuted.Peek())
-	ctx := w.ctx
-	go func() {
-		if err := w.service.SetMicrophoneMuted(ctx, muted); err != nil {
-			w.notifyError("切换闭麦失败", err)
-		}
-	}()
+	w.setMuteState(muted, muted && w.speakerMuted.Peek())
 }
 
 func (w *Window) setSpeakerMuted(muted bool) {
-	w.applyMuteState(w.manualMicMuted.Peek(), muted)
-	ctx := w.ctx
+	w.setMuteState(w.manualMicMuted.Peek(), muted)
+}
+
+func (w *Window) setMuteState(mic, speaker bool) {
+	w.applyMuteState(mic, speaker)
+	// Each request carries the full intent, so an older one can be discarded.
+	if w.cancelMute != nil {
+		w.cancelMute()
+	}
+	ctx, cancel := context.WithCancel(w.ctx)
+	w.cancelMute = cancel
 	go func() {
-		if err := w.service.SetSpeakerMuted(ctx, muted); err != nil {
-			w.notifyError("切换静音失败", err)
-		}
+		err := w.service.SetMuteState(ctx, mic, speaker)
+		w.dispatch(func() {
+			if ctx.Err() == nil {
+				cancel()
+				w.cancelMute = nil
+				w.notifyError("切换静音失败", err)
+			}
+		})
 	}()
 }
 
@@ -829,6 +842,7 @@ func (w *Window) loadPreferences() {
 		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "读取偏好设置失败：" + err.Error(), Type: "error"})
 		return
 	}
+	w.preferencesLoaded = true
 	w.video.settings.Set(prefs.Video.Normalize())
 	if prefs.Theme == 1 || prefs.Theme == 2 {
 		w.themeMode.Set(prefs.Theme)
@@ -838,14 +852,12 @@ func (w *Window) loadPreferences() {
 	}
 	w.memberVolumes.Set(prefs.MemberVolumes)
 	w.sounds.disabled.Replace(prefs.DisabledSounds...)
-	w.sidebarOpen.Set(!prefs.SidebarHidden)
 	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
 	// Apply manual mute before the first connection can start capturing audio.
-	if prefs.MicrophoneMuted {
-		_ = w.service.SetMicrophoneMuted(w.ctx, true)
-	}
-	if prefs.SpeakerMuted {
-		_ = w.service.SetSpeakerMuted(w.ctx, true)
+	if prefs.MicrophoneMuted || prefs.SpeakerMuted {
+		if err := w.service.SetMuteState(w.ctx, prefs.MicrophoneMuted, prefs.SpeakerMuted); err != nil {
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "恢复静音设置失败：" + err.Error(), Type: "error"})
+		}
 	}
 }
 
@@ -858,7 +870,6 @@ func (w *Window) watchPreferences() {
 			Video:              w.video.settings.Get(),
 			Theme:              w.themeMode.Get(),
 			SidebarWidth:       w.sidebarWidth.Get(),
-			SidebarHidden:      !w.sidebarOpen.Get(),
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
 			MicrophoneMuted:    w.manualMicMuted.Get(),
 			SpeakerMuted:       w.speakerMuted.Get(),

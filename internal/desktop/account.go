@@ -161,7 +161,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 		}
 	}
 	if err != nil {
-		if user != nil && errors.Is(err, myteamspeak.ErrUnavailable) {
+		if user != nil && myteamspeak.IsUnavailable(w.ctx, err) {
 			if !fresh || mygo.Secrets.Set(accountSecret, user.SessionData()) == nil {
 				w.dispatch(func() {
 					a := &w.account
@@ -242,7 +242,7 @@ func (w *Window) syncAccount() {
 		w.dispatch(func() {
 			a.busy.Set(false)
 			if err != nil {
-				if errors.Is(err, myteamspeak.ErrUnavailable) {
+				if myteamspeak.IsUnavailable(w.ctx, err) {
 					a.retryUpload = a.dirty.Peek()
 					if a.retryUpload {
 						a.status.Set("修改已加密保存在本机，网络恢复后自动同步")

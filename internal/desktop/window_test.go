@@ -7,9 +7,12 @@ import (
 	"image"
 	"image/png"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/transfer"
@@ -70,8 +73,7 @@ type fakeService struct {
 	channelImage []byte
 	connectCalls []teamspeak.ConnectParams
 	sentMessages []sentRecord
-	micChanges   []bool
-	spkChanges   []bool
+	rtt          time.Duration
 	awayChanges  []awayRecord
 	moveCalls    []ts.ChannelID
 	sendErr      error
@@ -79,8 +81,7 @@ type fakeService struct {
 	connectedCh  chan struct{}
 	sentCh       chan struct{}
 	sendFailedCh chan struct{}
-	micCh        chan struct{}
-	spkCh        chan struct{}
+	muteCh       chan struct{}
 	awayCh       chan awayRecord
 }
 
@@ -91,15 +92,15 @@ func newFakeService(initial teamspeak.ServerSnapshot) *fakeService {
 		connectedCh:  make(chan struct{}, 4),
 		sentCh:       make(chan struct{}, 4),
 		sendFailedCh: make(chan struct{}, 4),
-		micCh:        make(chan struct{}, 4),
-		spkCh:        make(chan struct{}, 4),
+		muteCh:       make(chan struct{}, 4),
 		awayCh:       make(chan awayRecord, 8),
 	}
 }
 
 func (f *fakeService) RoundTrip() (tsclient.RoundTripEstimate, bool) {
-	snap := f.Snapshot()
-	return tsclient.RoundTripEstimate{Mean: snap.RoundTrip}, snap.HasRoundTrip
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return tsclient.RoundTripEstimate{Mean: f.rtt}, f.rtt > 0
 }
 
 func (f *fakeService) Snapshot() teamspeak.ServerSnapshot {
@@ -224,36 +225,11 @@ func (f *fakeService) SendMessage(_ context.Context, _ uint64, target ts.TextMes
 	return nil
 }
 
-func (f *fakeService) SetMicrophoneMuted(_ context.Context, muted bool) error {
-	f.mu.Lock()
-	f.micChanges = append(f.micChanges, muted)
-	snap := f.snapshot
-	snap.MicrophoneMuted = muted
-	if !muted {
-		snap.SpeakerMuted = false
-	}
-	f.mu.Unlock()
-
+func (f *fakeService) SetMuteState(_ context.Context, mic, speaker bool) error {
+	snap := f.Snapshot()
+	snap.MicrophoneMuted, snap.SpeakerMuted = mic, speaker
 	f.publish(snap)
-	select {
-	case f.micCh <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-func (f *fakeService) SetSpeakerMuted(_ context.Context, muted bool) error {
-	f.mu.Lock()
-	f.spkChanges = append(f.spkChanges, muted)
-	snap := f.snapshot
-	snap.SpeakerMuted = muted
-	f.mu.Unlock()
-
-	f.publish(snap)
-	select {
-	case f.spkCh <- struct{}{}:
-	default:
-	}
+	f.muteCh <- struct{}{}
 	return nil
 }
 
@@ -312,6 +288,20 @@ func waitForUI(t *testing.T, flush func(), description string, ready func() bool
 	t.Fatalf("timed out waiting for %s", description)
 }
 
+func TestWindowPreservesUnreadablePreferences(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "preferences.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w, _, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+	w.themeMode.Set(1)
+	flush()
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{broken" {
+		t.Fatalf("preferences after theme change: %q, %v", data, err)
+	}
+}
+
 func TestWindowPreferencesSurviveRestart(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("save", func(t *testing.T) {
@@ -319,7 +309,6 @@ func TestWindowPreferencesSurviveRestart(t *testing.T) {
 		w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
 		w.themeMode.Set(1)
 		w.bookmarksExpanded.Set(false)
-		w.sidebarOpen.Set(false)
 		svc.publish(teamspeak.ServerSnapshot{MicrophoneMuted: true, SpeakerMuted: true, Away: true})
 		flush()
 		w.sidebarWidth.Set(410)
@@ -328,12 +317,47 @@ func TestWindowPreferencesSurviveRestart(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{})
 	w, _, flush := newTestHarness(t, svc, storage.NewProfileStore(dir, nil))
 	flush()
-	if w.themeMode.Peek() != 1 || w.bookmarksExpanded.Peek() || w.sidebarOpen.Peek() || w.sidebarWidth.Peek() != 410 {
+	if w.themeMode.Peek() != 1 || w.bookmarksExpanded.Peek() || w.sidebarWidth.Peek() != 410 {
 		t.Fatal("window preferences did not survive restart")
 	}
 	if snap := svc.Snapshot(); !snap.MicrophoneMuted || !snap.SpeakerMuted || snap.Away {
 		t.Fatal("expected only manual mute settings to survive restart")
 	}
+}
+
+type delayedUnmute struct {
+	*teamspeak.Session
+	release chan struct{}
+}
+
+func (s *delayedUnmute) SetMuteState(ctx context.Context, mic, speaker bool) error {
+	if !mic && !speaker {
+		<-s.release
+	}
+	return s.Session.SetMuteState(ctx, mic, speaker)
+}
+
+func TestSpeakerMuteSupersedesPendingUnmute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := &delayedUnmute{teamspeak.NewSession(nil), make(chan struct{})}
+		if err := svc.SetMuteState(t.Context(), true, false); err != nil {
+			t.Fatal(err)
+		}
+		w := NewWindow(svc, nil, func(func()) {})
+		defer w.Close()
+		w.setMicrophoneMuted(false)
+		synctest.Wait()
+		w.setSpeakerMuted(true)
+		synctest.Wait()
+		if !svc.Snapshot().SpeakerMuted {
+			t.Error("speaker mute blocked behind pending unmute")
+		}
+		close(svc.release)
+		synctest.Wait()
+		if !svc.Snapshot().SpeakerMuted {
+			t.Error("late unmute reopened the microphone")
+		}
+	})
 }
 
 func TestWindowSpeakerMuteDoesNotPersistAsManualMute(t *testing.T) {
@@ -466,9 +490,9 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("click mic toggle: %v", err)
 	}
 	select {
-	case <-svc.micCh:
+	case <-svc.muteCh:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SetMicrophoneMuted")
+		t.Fatal("timed out waiting for mic mute")
 	}
 	flush()
 
@@ -476,23 +500,18 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("click speaker toggle: %v", err)
 	}
 	select {
-	case <-svc.spkCh:
+	case <-svc.muteCh:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for SetSpeakerMuted")
+		t.Fatal("timed out waiting for speaker mute")
 	}
 	flush()
 	if after, ok := tester.Find("设为离开"); !ok || after != afkBefore {
 		t.Fatalf("mute controls moved AFK from %v to %v", afkBefore, after)
 	}
 
-	svc.mu.Lock()
-	if len(svc.micChanges) != 1 || !svc.micChanges[0] {
-		t.Fatalf("expected mic muted=true, got %+v", svc.micChanges)
+	if snap := svc.Snapshot(); !snap.MicrophoneMuted || !snap.SpeakerMuted {
+		t.Fatal("speaker mute lost manual mic preference")
 	}
-	if len(svc.spkChanges) != 1 || !svc.spkChanges[0] {
-		t.Fatalf("expected speaker muted=true, got %+v", svc.spkChanges)
-	}
-	svc.mu.Unlock()
 
 	if _, ok := tester.Find("显示检查器"); ok {
 		t.Fatalf("must not render removed right-hand inspector toggle")
@@ -1028,43 +1047,13 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 	waitForUI(t, flush, "failed send to restore draft", func() bool { return win.composerText.Peek() == "unsent draft" })
 }
 
-func TestWindowSidebarTogglePreservesComposerFocusAndSplitterCapsWidth(t *testing.T) {
+func TestWindowSidebarSplitterCapsWidth(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{
 		SessionGen: 1,
 		Status:     ts.StatusConnected,
 		Nickname:   "Alice",
 	})
 	win, tester, flush := newTestHarness(t, svc, nil)
-
-	if err := tester.Focus("发送消息"); err != nil {
-		t.Fatalf("focus composer: %v", err)
-	}
-	tester.Type("keep focus")
-	flush()
-	if !tester.Focused("发送消息") {
-		t.Fatalf("expected composer focused before sidebar toggle")
-	}
-
-	// Click actual toolbar button (with KeepFocus) -> composer must keep focus.
-	if err := tester.Click("隐藏侧边栏"); err != nil {
-		t.Fatalf("click hide sidebar button: %v", err)
-	}
-	if win.sidebarOpen.Peek() {
-		t.Fatalf("expected sidebar closed")
-	}
-	if !tester.Focused("发送消息") {
-		t.Fatalf("clicking hide sidebar button stole composer focus")
-	}
-
-	if err := tester.Click("显示侧边栏"); err != nil {
-		t.Fatalf("click show sidebar button: %v", err)
-	}
-	if !win.sidebarOpen.Peek() {
-		t.Fatalf("expected sidebar reopened")
-	}
-	if !tester.Focused("发送消息") {
-		t.Fatalf("clicking show sidebar button stole composer focus")
-	}
 
 	// Splitter exposes RoleSplitter with Range and keyboard resizing, and enforces main min width at 800px.
 	const sidebarResizeStep float32 = 10
@@ -1408,7 +1397,7 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	svc := newFakeService(teamspeak.ServerSnapshot{Status: ts.StatusDisconnected})
 	win, tester, flush := newTestHarness(t, svc, bookmarks)
 
-	for _, want := range []string{"隐藏侧边栏", "书签", "快速连接", "已保存的服务器", "Alpha Guild", "Beta Lounge", "Bingyin", "离线"} {
+	for _, want := range []string{"书签", "快速连接", "已保存的服务器", "Alpha Guild", "Beta Lounge", "Bingyin", "离线"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q on redesigned home screen", want)
 		}
@@ -1458,7 +1447,7 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 		t.Fatalf("click dock mic mute: %v", err)
 	}
 	select {
-	case <-svc.micCh:
+	case <-svc.muteCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for dock mic mute")
 	}
@@ -1503,10 +1492,21 @@ func TestVoiceEncryptionPolicy(t *testing.T) {
 }
 
 func TestWindowVoiceDetails(t *testing.T) {
-	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, HasRoundTrip: true, RoundTrip: 320 * time.Millisecond}
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected}
 	snap.View.Server.CodecEncryptionMode = new(ts.CodecEncryptionModeForcedOn)
 	svc := newFakeService(snap)
-	_, tt, flush := newTestHarness(t, svc, nil)
+	svc.rtt = 320 * time.Millisecond
+	w, tt, flush := newTestHarness(t, svc, nil)
+	if err := tt.Click("语音详情"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tt.Find("语音上行已加密（客户端至服务器）"); ok {
+		t.Error("claimed encrypted transmission without an audio engine")
+	}
+	if err := tt.Click("语音详情"); err != nil {
+		t.Fatal(err)
+	}
+	w.SetAudioControls(&fakeAudioSettingsService{settings: storage.DefaultAudioSettings()}, nil)
 	if err := tt.Hover("语音已连接"); err != nil {
 		t.Fatal(err)
 	}
@@ -1522,8 +1522,9 @@ func TestWindowVoiceDetails(t *testing.T) {
 			t.Errorf("missing %q in voice details", label)
 		}
 	}
-	snap.HasRoundTrip = false
-	svc.publish(snap)
+	svc.mu.Lock()
+	svc.rtt = 0
+	svc.mu.Unlock()
 	tt.Advance(6 * time.Second)
 	if _, ok := tt.Find("等待采样"); !ok {
 		t.Fatal("stale latency after measurements stopped")

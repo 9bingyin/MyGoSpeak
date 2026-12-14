@@ -135,6 +135,14 @@ func (w *Window) renderVoiceControls() {
 var (
 	dockStatusMotion = dockTextMotion(-12)
 	dockNameMotion   = dockTextMotion(12)
+	settingsGear     = s.Of(
+		s.FontSize(16), s.NoShrink(true),
+		ui.Animate(&ui.Transition{
+			Animation: ui.Animation{Duration: 360 * time.Millisecond, Ease: ui.CubicBezier(0.22, 0.7, 0.25, 1)},
+			Pose:      true, Colors: true,
+		}),
+		s.GroupHover(s.Rotate(180), s.TextColor(s.Palette.Text)),
+	)
 )
 
 func dockTextMotion(y float32) s.Attr {
@@ -268,7 +276,7 @@ func (w *Window) renderUserDockRow() {
 				volumeSig:     w.settings.outputDB,
 			})
 
-			ui.ButtonBase().
+			ui.ButtonBase().Group().
 				Label("音频设置").
 				Tooltip("语音和音频设置").
 				OnClick(w.openSettings).
@@ -279,11 +287,12 @@ func (w *Window) renderUserDockRow() {
 					s.Align(s.Center),
 					s.Justify(s.Center),
 					s.NoShrink(true),
+					controlMotion,
 					s.Hover(s.Background(colorRowSelectFill)),
-					s.Pressed(s.Background(colorRowSelectFill)),
+					s.Pressed(s.Scale(0.92)),
 				).
 				Children(func() {
-					ui.Icon(iconSettings).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted))
+					ui.Icon(iconSettings).Style(s.TextColor(s.Palette.TextMuted), settingsGear)
 				})
 		})
 	})
@@ -308,9 +317,10 @@ func (w *Window) renderDockAFKControl() {
 		s.Radius(8),
 		s.Align(s.Center),
 		s.NoShrink(true),
+		controlMotion,
 		s.When(w.away, s.Background(colorWarningSurface)),
 	).Children(func() {
-		ui.ToggleBase(w.away).
+		ui.ToggleBase(w.away).Group().
 			Label(afkLabel).
 			Tooltip(afkTooltip).
 			OnChange(func() {
@@ -324,17 +334,15 @@ func (w *Window) renderDockAFKControl() {
 				s.Radius(8, 0, 0, 8),
 				s.Align(s.Center),
 				s.Justify(s.Center),
+				controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
 			).
 			Children(func() {
 				ui.Icon(iconAFK).Style(
-					s.FontSize(16),
-					s.TextColor(func() s.Color {
-						if w.away.Get() {
-							return s.Palette.Warning
-						}
-						return s.Palette.TextMuted
-					}),
+					s.FontSize(16), controlMotion, s.TextColor(s.Palette.TextMuted),
+					s.GroupHover(s.TextColor(s.Palette.Text), s.Y(-1.5), s.Rotate(-10)),
+					s.GroupPressed(s.Y(0), s.Rotate(0), s.Scale(0.9)),
+					s.When(w.away, s.TextColor(s.Palette.Warning), s.GroupHover(s.TextColor(s.Palette.Warning))),
 				)
 			})
 
@@ -350,6 +358,7 @@ func (w *Window) renderDockAFKControl() {
 				s.Radius(0, 8, 8, 0),
 				s.Align(s.Center),
 				s.Justify(s.Center),
+				controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
 				s.When(w.afkPopoverOpen, s.Background(colorRowSelectFill)),
 			).
@@ -794,7 +803,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
 
-		ui.ButtonBase().
+		ui.ButtonBase().Group().
 			Label("语音设置").
 			OnClick(w.openSettings).
 			Style(
@@ -807,7 +816,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				s.Pressed(s.Background(colorElevatedHover)),
 			).
 			Children(func() {
-				ui.Icon(iconSettings).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+				ui.Icon(iconSettings).Style(s.TextColor(s.Palette.TextMuted), settingsGear)
 				ui.Text("语音设置").Style(s.FontSize(13.5), s.FontWeight(s.Medium))
 			})
 	})

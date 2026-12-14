@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -122,7 +123,7 @@ func call(ctx context.Context, service, method string, request message) (message
 
 func requestMessage(req *http.Request, retry bool) (message, error) {
 	data, err := fetchMessage(req)
-	if !retry || !errors.Is(err, ErrUnavailable) {
+	if !retry || !IsUnavailable(req.Context(), err) {
 		return data, err
 	}
 	select {
@@ -140,33 +141,51 @@ func requestMessage(req *http.Request, retry bool) (message, error) {
 	return fetchMessage(next)
 }
 
-func fetchMessage(req *http.Request) (message, error) {
+// IsUnavailable identifies retryable failures without replacing their cause.
+func IsUnavailable(ctx context.Context, err error) bool {
+	// The caller and http.Client can both return context.DeadlineExceeded.
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if dns, ok := errors.AsType[*net.DNSError](err); ok {
+		return !dns.IsNotFound && (dns.IsTimeout || dns.IsTemporary)
+	}
+	if network, ok := errors.AsType[net.Error](err); ok && network.Timeout() {
+		return true
+	}
+	return errors.Is(err, ErrUnavailable) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.EPIPE)
+}
+
+func doRequest(req *http.Request) (*http.Response, error) {
 	resp, err := client.Do(req)
-	if err == nil {
-		defer resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusOK:
-			var data message
-			data, err = readMessage(resp.Body)
-			if err == nil {
-				return data, nil
-			}
-		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-			return nil, ErrUnavailable
-		default:
-			return nil, fmt.Errorf("myTeamSpeak HTTP %d", resp.StatusCode)
+	if err != nil {
+		if cause := req.Context().Err(); cause != nil {
+			return nil, cause
+		}
+		// Attachment URLs contain signatures that must not reach logs or the UI.
+		if u, ok := errors.AsType[*url.Error](err); ok {
+			return nil, u.Err
 		}
 	}
-	if req.Context().Err() != nil {
-		return nil, req.Context().Err()
+	return resp, err
+}
+
+func fetchMessage(req *http.Request) (message, error) {
+	resp, err := doRequest(req)
+	if err != nil {
+		return nil, err
 	}
-	if u, ok := errors.AsType[*url.Error](err); ok {
-		err = u.Err
-	}
-	if _, ok := errors.AsType[net.Error](err); ok || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return readMessage(resp.Body)
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return nil, ErrUnavailable
+	default:
+		return nil, fmt.Errorf("myTeamSpeak HTTP %d", resp.StatusCode)
 	}
-	return nil, err
 }
 
 func readMessage(r io.Reader) (message, error) {

@@ -152,11 +152,7 @@ func unwrap(key, wrapped []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := gcm.Open(nil, wrapped[17:29], append(wrapped[29:61:61], wrapped[1:17]...), nil)
-	if err != nil {
-		return nil, errors.New("无法解锁同步数据，请在官方客户端检查恢复密钥")
-	}
-	return plain, nil
+	return gcm.Open(nil, wrapped[17:29], append(wrapped[29:61:61], wrapped[1:17]...), nil)
 }
 
 // Sync uses a little-endian AES counter, unlike cipher.NewCTR.
@@ -221,7 +217,7 @@ func (a *Account) AvatarImage(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := doRequest(req)
 	if err != nil {
 		return nil, err
 	}
@@ -234,9 +230,15 @@ func (a *Account) AvatarImage(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(data) > limit {
+		return nil, errors.New("avatar exceeds 16 MiB")
+	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || len(data) > limit || int64(cfg.Width)*int64(cfg.Height) > limit {
-		return nil, errors.New("账户头像格式或尺寸无效")
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > limit/cfg.Height {
+		return nil, errors.New("invalid avatar dimensions")
 	}
 	return data, nil
 }

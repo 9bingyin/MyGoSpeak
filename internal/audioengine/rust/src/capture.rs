@@ -347,12 +347,12 @@ impl CapturePipeline {
         }
     }
 
-    pub fn update_stats(&self, stats: &mut Stats, diagnostics: bool) {
+    pub fn update_stats(&self, stats: &mut Stats, diagnostics: bool, now: Instant) {
         if (!diagnostics && self.monitor.is_none())
             || self.mic_level_dbfs.is_none()
             || self
                 .last_mic_at
-                .is_none_or(|t| t.elapsed() >= SILENCE_END_TIMEOUT)
+                .is_none_or(|t| now.saturating_duration_since(t) >= SILENCE_END_TIMEOUT)
         {
             return;
         }
@@ -695,7 +695,10 @@ mod tests {
             mic.push_slice(&sine_frame(440.0, 0.01));
             cap.step_pcm(&shared, &mut out).transpose()?;
             let mut stats = shared.stats.snapshot();
-            cap.update_stats(&mut stats, true);
+            let Some(captured) = cap.last_mic_at else {
+                panic!("missing microphone timestamp");
+            };
+            cap.update_stats(&mut stats, true, captured);
             assert_eq!(
                 stats.speech_probability.is_some(),
                 mode == NoiseMode::RnNoise
@@ -735,7 +738,7 @@ mod tests {
             assert!(n > 0 && opus2::packet::get_nb_channels(&out[..n])? == Channels::Stereo);
         }
         let mut stats = state.stats.snapshot();
-        cap.update_stats(&mut stats, true);
+        cap.update_stats(&mut stats, true, now);
         assert!(stats.mic_level_dbfs.is_some());
         assert_eq!(stats.speech_probability, None);
         assert_eq!(stats.echo_reduction_db, None);

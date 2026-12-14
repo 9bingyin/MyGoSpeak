@@ -117,11 +117,7 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 		gen := w.snapshot.Peek().SessionGen
 		renderChatText(strings.TrimSpace(text[:m[0]]))
 		w.renderChatImage(path.Base(name), func(ctx context.Context) ([]byte, error) {
-			data, err := w.service.DownloadChannelImage(ctx, gen, channel, name)
-			if err != nil {
-				return nil, errors.New("无法从当前频道下载图片")
-			}
-			return data, nil
+			return w.service.DownloadChannelImage(ctx, gen, channel, name)
 		})
 		text = text[m[1]:]
 		break
@@ -134,8 +130,11 @@ func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, er
 		return nil, "", image.Point{}, errors.New("图片超过 16 MiB")
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > (16<<20)/cfg.Height {
-		return nil, "", image.Point{}, errors.New("图片格式无效或分辨率过大")
+	if err != nil {
+		return nil, "", image.Point{}, err
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > (16<<20)/cfg.Height {
+		return nil, "", image.Point{}, errors.New("invalid image dimensions")
 	}
 	bitmap, err := ui.DecodeBitmapScaled(data, side)
 	size := image.Pt(cfg.Width, cfg.Height)

@@ -30,8 +30,7 @@ fn app_discovery_query() -> DiscoveryQuery {
 
 /// Lists discoverable applications whose audio output can be captured, excluding this process.
 pub fn list_audio_apps() -> Result<Vec<AudioApp>, AudioError> {
-    let catalog = discover_query(&app_discovery_query())
-        .map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+    let catalog = discover_query(&app_discovery_query())?;
     let self_pid = std::process::id();
 
     let mut seen = HashSet::new();
@@ -76,7 +75,7 @@ pub struct AppAudioCapture {
     app_id: String,
     alive: Arc<AtomicBool>,
     cancel: Cancellation,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<Result<(), AudioError>>>,
 }
 
 impl AppAudioCapture {
@@ -90,14 +89,13 @@ impl AppAudioCapture {
             2,
             Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
         )
-        .map_err(|e| AudioError::InvalidBuffer(format!("format: {e:?}")))?;
+        .map_err(|e| AudioError::CaptureFailure(format!("{e:?}")))?;
 
         let req = request(vec![target]).with_output_converter(Some(OutputConverterConfig::new(
             stereo_48k,
             DitherMode::None,
         )));
-        let mut manager =
-            CaptureManager::open(req).map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+        let mut manager = CaptureManager::open(req)?;
 
         let alive = Arc::new(AtomicBool::new(true));
         let worker_alive = Arc::clone(&alive);
@@ -107,7 +105,10 @@ impl AppAudioCapture {
             .name("audioengine-appcap".to_string())
             .spawn(move || {
                 let _alive_guard = AliveGuard(worker_alive);
-                while !worker_cancel.is_cancelled() {
+                let result = loop {
+                    if worker_cancel.is_cancelled() {
+                        break Ok(());
+                    }
                     match manager.read_with_cancel(
                         FRAME_SAMPLES,
                         READ_TIMEOUT,
@@ -124,23 +125,21 @@ impl AppAudioCapture {
                                         .map(|pair| pair.map(f32::from_le_bytes)),
                                 );
                             }
-                            if matches!(
-                                result.reason,
-                                PartialReason::Eof
-                                    | PartialReason::Cancelled
-                                    | PartialReason::Failure(_)
-                            ) {
-                                break;
+                            match result.reason {
+                                PartialReason::Eof | PartialReason::Cancelled => break Ok(()),
+                                PartialReason::Failure(err) => {
+                                    break Err(AudioError::CaptureFailure(format!("{err:?}")));
+                                }
+                                _ => {}
                             }
                         }
-                        Err(_) => break,
+                        Err(err) => break Err(AudioError::CaptureFailure(format!("{err:?}"))),
                     }
-                }
+                };
                 manager.stop(Stop::Abort);
                 let _ = manager.wait_cleanup(Duration::from_millis(500));
-            })
-            .map_err(AudioError::from)?;
-
+                result
+            })?;
         Ok(Self {
             app_id: app_id.to_string(),
             alive,
@@ -160,21 +159,27 @@ impl AppAudioCapture {
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+
+    pub fn stop(&mut self) -> Result<(), AudioError> {
+        if let Some(handle) = self.worker.take() {
+            self.alive.store(false, Ordering::Release);
+            self.cancel.cancel();
+            return handle
+                .join()
+                .map_err(|_| AudioError::CaptureFailure("audio capture thread panicked".into()))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for AppAudioCapture {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Release);
-        self.cancel.cancel();
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        let _ = self.stop();
     }
 }
 
 fn find_target(app_id: &str) -> Result<CaptureTarget, AudioError> {
-    let catalog = discover_query(&app_discovery_query())
-        .map_err(|e| AudioError::InvalidBuffer(e.to_string()))?;
+    let catalog = discover_query(&app_discovery_query())?;
     let self_pid = std::process::id();
 
     for target in &catalog.applications {

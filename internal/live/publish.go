@@ -75,7 +75,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 	defer preview.Close()
-	wp, err := startWorker(extraFD, "publish-"+c.Codec, writer)
+	wp, err := startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
 	_ = writer.Close()
 	if err != nil {
 		return err
@@ -85,11 +85,6 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		wp.close()
 		if previewDone != nil {
 			<-previewDone
-		}
-		if result != nil && !errors.Is(result, context.Canceled) {
-			if detail := wp.stderrTail(); detail != "" {
-				d.Debug.printf("publish stderr: %s", detail)
-			}
 		}
 	}()
 
@@ -123,7 +118,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			return wp.exitError("媒体进程意外退出", err)
+			return wp.exitError(err)
 		}
 		switch kind {
 		case msgLog:
@@ -280,7 +275,7 @@ published:
 			if ctx.Err() != nil {
 				return context.Cause(ctx)
 			}
-			return wp.exitError("媒体进程中断", err)
+			return wp.exitError(err)
 		}
 		switch kind {
 		case msgPublishStatus:

@@ -1,3 +1,5 @@
+github.com/9bingyin/teamspeak-go v0.0.0-20261214065708-af08e4c55943 h1:Xvs05LUxm1J27aiaMMQ7Xmyx5eSCniYBKfTls8najpo=
+github.com/9bingyin/teamspeak-go v0.0.0-20261214065708-af08e4c55943/go.mod h1:wEHXL2ujtA3qi5ewO8P2TojFA8ZKtfGZk+tFn1S+mUY=
 github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12 h1:C34LW7dhWgjAaAOdNB8z2UCyJsXDjC6UTILljHuqOlI=
 github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12/go.mod h1:U1QjrC6KepOmtVmJn3QsKOTd9HliGr/da5afPEhLRnk=
 github.com/cloudflare/circl v1.6.2 h1:hL7VBpHHKzrV5WTfHCaBsgx/HGbBYlgrwvNXEVDYYsQ=
@@ -20,8 +22,6 @@ github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
 github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
-github.com/honeybbq/teamspeak-go v1.0.0-beta.28 h1:Ybo9immQw3p+jSQrjEoxBAlxrefaR67JGS2jOb1hjHo=
-github.com/honeybbq/teamspeak-go v1.0.0-beta.28/go.mod h1:wEHXL2ujtA3qi5ewO8P2TojFA8ZKtfGZk+tFn1S+mUY=
 github.com/jezek/xgb v1.3.1 h1:NQCAEfQyzN+3RjWUSHBuVIxQcy2YfG3/mNvKfs/0rEg=
 github.com/jezek/xgb v1.3.1/go.mod h1:nrhwO0FX/enq75I7Y7G8iN1ubpSGZEiA3v9e9GyRFlk=
 github.com/oasisprotocol/curve25519-voi v0.0.0-20261124131029-91a58be5f96f h1:RkxHPEC4c9kFpqMeebLBWmqNoDAO8Cqs9nlYGKAX6+M=

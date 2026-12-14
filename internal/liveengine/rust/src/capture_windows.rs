@@ -286,7 +286,7 @@ fn ensure_staging_texture(
     let mut tex = None;
     // SAFETY: valid descriptor and output pointer.
     unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }
-        .map_err(|e| format!("CreateTexture2D staging failed: {e}"))?;
+        .map_err(|e| format!("CreateTexture2D staging: {e}"))?;
     let tex = tex.ok_or_else(|| "CreateTexture2D returned None".to_string())?;
     *staging = Some(tex.clone());
     Ok(tex)
@@ -303,7 +303,7 @@ fn read_staging_to_bgra(
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: staging texture was created with D3D11_USAGE_STAGING | D3D11_CPU_ACCESS_READ.
     unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .map_err(|e| format!("D3D11 Map failed: {e}"))?;
+        .map_err(|e| format!("D3D11 Map: {e}"))?;
 
     let pitch = mapped.RowPitch as usize;
     let mut bgra = vec![0u8; w * h * 4];
@@ -436,7 +436,7 @@ impl DxgiScreenCapture {
             if !prev_dpi.is_invalid() {
                 let _ = SetThreadDpiAwarenessContext(prev_dpi);
             }
-            let dupl = dupl.map_err(|e| format!("DuplicateOutput1 failed: {e}"))?;
+            let dupl = dupl.map_err(|e| format!("DuplicateOutput1: {e}"))?;
 
             let lut = F16SrgbLut::new(is_hdr, sdr_white_nits);
             let info = format!(
@@ -517,7 +517,7 @@ impl DxgiScreenCapture {
                         self.lost = true;
                         return Ok(None);
                     }
-                    return Err(format!("ReleaseFrame failed: {err}"));
+                    return Err(format!("ReleaseFrame: {err}"));
                 }
                 let (w, h, bgra, color_tag) = read_res?;
                 self.info = color_tag.clone();
@@ -537,7 +537,7 @@ impl DxgiScreenCapture {
                 Ok(None)
             }
 
-            Err(e) => Err(format!("AcquireNextFrame failed: {e}")),
+            Err(e) => Err(format!("AcquireNextFrame: {e}")),
         }
     }
 }
@@ -630,7 +630,7 @@ impl WgcCapture {
                 interop.CreateForMonitor(HMONITOR(handle_raw as *mut c_void))
             }
         }
-        .map_err(|e| format!("WGC CreateForWindow/Monitor failed: {e}"))?;
+        .map_err(|e| format!("WGC CreateForWindow/Monitor: {e}"))?;
 
         let init_size = item
             .Size()
@@ -689,29 +689,41 @@ impl WgcCapture {
                     let Some(pool_ref) = sender.as_ref() else {
                         return Ok(());
                     };
-                    let Ok(frame) = pool_ref.TryGetNextFrame() else {
-                        return Ok(());
+                    let fail = |err: windows_core::Error| {
+                        if let Ok(mut state) = cb_state.0.lock() {
+                            state.err = Some(err.to_string());
+                            cb_state.1.notify_one();
+                        }
+                        Ok(())
                     };
-                    let Ok(content_size) = frame.ContentSize() else {
-                        let _ = frame.Close();
-                        return Ok(());
+                    let frame = match pool_ref.TryGetNextFrame() {
+                        Ok(frame) => frame,
+                        // A successful call can return a null frame when the pool is empty.
+                        Err(err) if err.code().is_ok() => return Ok(()),
+                        Err(err) => return fail(err),
+                    };
+                    let content_size = match frame.ContentSize() {
+                        Ok(size) => size,
+                        Err(err) => {
+                            let _ = frame.Close();
+                            return fail(err);
+                        }
                     };
                     if content_size.Width <= 0 || content_size.Height <= 0 {
                         let _ = frame.Close();
                         return Ok(());
                     }
-                    let Ok(surface) = frame.Surface() else {
-                        let _ = frame.Close();
-                        return Ok(());
-                    };
-                    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
-                        let _ = frame.Close();
-                        return Ok(());
-                    };
-                    // SAFETY: WinRT Direct3D surface wraps an ID3D11Texture2D.
-                    let Ok(tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
-                        let _ = frame.Close();
-                        return Ok(());
+                    let texture = frame
+                        .Surface()
+                        .and_then(|surface| surface.cast::<IDirect3DDxgiInterfaceAccess>())
+                        // SAFETY: WinRT Direct3D surface wraps an ID3D11Texture2D.
+                        .and_then(|access| unsafe { access.GetInterface::<ID3D11Texture2D>() });
+                    let tex = match texture {
+                        Ok(tex) => tex,
+                        Err(err) => {
+                            let _ = frame.Close();
+                            return fail(err);
+                        }
                     };
 
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -870,7 +882,7 @@ impl MfCameraCapture {
     fn open() -> Result<Self, String> {
         // SAFETY: standard Media Foundation webcam initialization.
         unsafe {
-            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup failed: {e}"))?;
+            MFStartup(MF_VERSION, MFSTARTUP_LITE).map_err(|e| format!("MFStartup: {e}"))?;
             let mf = MediaFoundation;
 
             let mut attr: Option<IMFAttributes> = None;

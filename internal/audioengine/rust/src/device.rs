@@ -361,11 +361,10 @@ pub fn run_controller(
                 let _ = reply.send(res);
             }
             Command::StopAppAudio(reply) => {
-                stop_app_audio(&mut app_capture, &capture, &shared);
-                let _ = reply.send(Ok(()));
+                let _ = reply.send(stop_app_audio(&mut app_capture, &capture, &shared));
             }
             Command::Shutdown => {
-                stop_app_audio(&mut app_capture, &capture, &shared);
+                let _ = stop_app_audio(&mut app_capture, &capture, &shared);
                 drop(capture_stream.take());
                 drop(playback_stream.take());
                 if let Ok(mut cap) = capture.lock() {
@@ -385,12 +384,15 @@ fn stop_app_audio(
     app_capture: &mut Option<AppAudioCapture>,
     capture: &Mutex<CapturePipeline>,
     shared: &SharedState,
-) {
+) -> Result<(), AudioError> {
     shared.set_app_audio_alive(None);
     if let Ok(mut cap) = capture.lock() {
         cap.detach_app_audio();
     }
-    *app_capture = None;
+    if let Some(mut app) = app_capture.take() {
+        app.stop()?;
+    }
+    Ok(())
 }
 
 fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Option<Device> {

@@ -23,6 +23,7 @@
 #include <libswscale/swscale.h>
 
 #include <pipewire/pipewire.h>
+#include <spa/utils/result.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/raw.h>
 
@@ -34,6 +35,11 @@ static int64_t now_us(void) {
 
 static void set_cap_err(char *buf, size_t cap, const char *msg) {
     if (buf && cap > 0) snprintf(buf, cap, "%s", msg ? msg : "capture error");
+}
+
+static int fail_errno(char *buf, size_t cap) {
+    set_cap_err(buf, cap, strerror(errno));
+    return -1;
 }
 
 enum CaptureBackend {
@@ -62,6 +68,7 @@ struct LeLinuxCapture {
     struct spa_video_info_raw pw_format;
     int pw_has_format;
     int pw_closed;
+    char pw_error[256];
     pthread_mutex_t pw_mu;
     pthread_cond_t pw_cv;
     uint8_t *pw_frame;
@@ -89,10 +96,10 @@ struct LeLinuxCapture {
 
 static void pw_on_state_changed(void *userdata, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
     (void)old;
-    (void)error;
     LeLinuxCapture *c = (LeLinuxCapture *)userdata;
     if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
         pthread_mutex_lock(&c->pw_mu);
+        if (error && *error) set_cap_err(c->pw_error, sizeof(c->pw_error), error);
         c->pw_closed = 1;
         pthread_cond_broadcast(&c->pw_cv);
         pthread_mutex_unlock(&c->pw_mu);
@@ -203,10 +210,7 @@ static int open_pipewire(LeLinuxCapture *c, const char *target, int fd, char *er
         return -1;
     }
     int dup_fd = dup(fd);
-    if (dup_fd < 0) {
-        set_cap_err(err_buf, err_cap, "dup PipeWire fd failed");
-        return -1;
-    }
+    if (dup_fd < 0) return fail_errno(err_buf, err_cap);
 
     c->pw_loop = pw_thread_loop_new("liveengine-pw", NULL);
     if (!c->pw_loop) {
@@ -220,9 +224,10 @@ static int open_pipewire(LeLinuxCapture *c, const char *target, int fd, char *er
         set_cap_err(err_buf, err_cap, "pw_context_new failed");
         return -1;
     }
-    if (pw_thread_loop_start(c->pw_loop) < 0) {
+    int start = pw_thread_loop_start(c->pw_loop);
+    if (start < 0) {
         close(dup_fd);
-        set_cap_err(err_buf, err_cap, "pw_thread_loop_start failed");
+        set_cap_err(err_buf, err_cap, spa_strerror(start));
         return -1;
     }
 
@@ -289,7 +294,7 @@ static int open_pipewire(LeLinuxCapture *c, const char *target, int fd, char *er
     );
     pw_thread_loop_unlock(c->pw_loop);
     if (res < 0) {
-        set_cap_err(err_buf, err_cap, "pw_stream_connect failed");
+        set_cap_err(err_buf, err_cap, spa_strerror(res));
         return -1;
     }
     snprintf(c->info, sizeof(c->info), "linux-pipewire node=%u", node_id);
@@ -403,10 +408,7 @@ static int capture_x11_frame(
 
 static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t err_cap) {
     c->v4l_fd = open(dev ? dev : "/dev/video0", O_RDWR | O_NONBLOCK);
-    if (c->v4l_fd < 0) {
-        set_cap_err(err_buf, err_cap, "cannot open V4L2 camera device");
-        return -1;
-    }
+    if (c->v4l_fd < 0) return fail_errno(err_buf, err_cap);
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -417,10 +419,7 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
     if (ioctl(c->v4l_fd, VIDIOC_S_FMT, &fmt) < 0 ||
         (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG && fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV)) {
         fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
-        if (ioctl(c->v4l_fd, VIDIOC_S_FMT, &fmt) < 0) {
-            set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_S_FMT failed");
-            return -1;
-        }
+        if (ioctl(c->v4l_fd, VIDIOC_S_FMT, &fmt) < 0) return fail_errno(err_buf, err_cap);
     }
     if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_MJPEG && fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV) {
         set_cap_err(err_buf, err_cap, "unsupported camera format");
@@ -452,12 +451,13 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
     req.count = 4;
     req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     req.memory = V4L2_MEMORY_MMAP;
-    if (ioctl(c->v4l_fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
-        set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_REQBUFS failed");
+    if (ioctl(c->v4l_fd, VIDIOC_REQBUFS, &req) < 0) return fail_errno(err_buf, err_cap);
+    if (req.count < 2) {
+        set_cap_err(err_buf, err_cap, "insufficient V4L2 buffers");
         return -1;
     }
     c->v4l_bufs = (struct V4l2Buf *)calloc(req.count, sizeof(struct V4l2Buf));
-    if (!c->v4l_bufs) return -1;
+    if (!c->v4l_bufs) return fail_errno(err_buf, err_cap);
     c->v4l_nbufs = req.count;
     for (unsigned int i = 0; i < req.count; i++) {
         struct v4l2_buffer buf;
@@ -465,17 +465,14 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
         buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         buf.memory = V4L2_MEMORY_MMAP;
         buf.index = i;
-        if (ioctl(c->v4l_fd, VIDIOC_QUERYBUF, &buf) < 0) return -1;
+        if (ioctl(c->v4l_fd, VIDIOC_QUERYBUF, &buf) < 0) return fail_errno(err_buf, err_cap);
         c->v4l_bufs[i].length = buf.length;
         c->v4l_bufs[i].start = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, c->v4l_fd, buf.m.offset);
-        if (c->v4l_bufs[i].start == MAP_FAILED) return -1;
-        if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) return -1;
+        if (c->v4l_bufs[i].start == MAP_FAILED) return fail_errno(err_buf, err_cap);
+        if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) return fail_errno(err_buf, err_cap);
     }
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    if (ioctl(c->v4l_fd, VIDIOC_STREAMON, &type) < 0) {
-        set_cap_err(err_buf, err_cap, "V4L2 VIDIOC_STREAMON failed");
-        return -1;
-    }
+    if (ioctl(c->v4l_fd, VIDIOC_STREAMON, &type) < 0) return fail_errno(err_buf, err_cap);
     snprintf(c->info, sizeof(c->info), "linux-v4l2 %s %dx%d", dev ? dev : "/dev/video0", c->v4l_w, c->v4l_h);
     return 0;
 }
@@ -496,8 +493,7 @@ static int capture_v4l2_frame(
     if (pr == 0) return 0;
     if (pr < 0) {
         if (errno == EINTR) return 0;
-        set_cap_err(err_buf, err_cap, "V4L2 poll error");
-        return -1;
+        return fail_errno(err_buf, err_cap);
     }
     struct v4l2_buffer buf;
     memset(&buf, 0, sizeof(buf));
@@ -505,8 +501,7 @@ static int capture_v4l2_frame(
     buf.memory = V4L2_MEMORY_MMAP;
     if (ioctl(c->v4l_fd, VIDIOC_DQBUF, &buf) < 0) {
         if (errno == EAGAIN) return 0;
-        set_cap_err(err_buf, err_cap, "V4L2 DQBUF failed");
-        return -1;
+        return fail_errno(err_buf, err_cap);
     }
     if (buf.index >= c->v4l_nbufs) {
         set_cap_err(err_buf, err_cap, "invalid V4L2 buffer index");
@@ -546,9 +541,9 @@ static int capture_v4l2_frame(
         }
     }
     if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) {
+        set_cap_err(err_buf, err_cap, strerror(errno));
         free(*out_data);
         *out_data = NULL;
-        set_cap_err(err_buf, err_cap, "V4L2 requeue failed");
         return -1;
     }
     if (res < 0) {
@@ -611,7 +606,10 @@ int le_linux_capture_next(
 ) {
     *out_data = NULL;
     *out_w = 0; *out_h = 0; *out_stride = 0; *out_pts_us = 0;
-    if (!c) return -1;
+    if (!c) {
+        set_cap_err(err_buf, err_cap, "capture closed");
+        return -1;
+    }
 
     if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
         return capture_x11_frame(c, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
@@ -635,8 +633,8 @@ int le_linux_capture_next(
         if (r == ETIMEDOUT) break;
     }
     if (c->pw_closed) {
+        set_cap_err(err_buf, err_cap, *c->pw_error ? c->pw_error : "PipeWire stream closed");
         pthread_mutex_unlock(&c->pw_mu);
-        set_cap_err(err_buf, err_cap, "PipeWire stream closed");
         return -1;
     }
     if (!c->pw_frame || c->pw_seq == c->pw_seen) {

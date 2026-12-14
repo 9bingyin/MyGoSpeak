@@ -405,7 +405,7 @@ impl Engine for NativeAudioEngine {
             self.capture
                 .lock()
                 .map_err(|_| AudioError::LockPoisoned)?
-                .update_stats(&mut stats, self.shared.stats.enabled());
+                .update_stats(&mut stats, self.shared.stats.enabled(), Instant::now());
         }
         Ok(stats)
     }

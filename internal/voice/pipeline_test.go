@@ -42,6 +42,8 @@ type fakeAudioEngine struct {
 	inputDeviceID    string
 	outputDeviceID   string
 	startPlaybackErr error
+	targetErr        error
+	stopAppErr       error
 	closed           bool
 	audioApps        []audioengine.AudioApp
 	appAudioID       string
@@ -120,8 +122,11 @@ func (f *fakeAudioEngine) SetAutoLeveling(enabled bool) error {
 }
 func (f *fakeAudioEngine) SetTargetLUFS(target float64) error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.targetErr != nil {
+		return f.targetErr
+	}
 	f.targetLUFS = target
-	f.mu.Unlock()
 	return nil
 }
 func (f *fakeAudioEngine) RestoreSpeakerLevels(levels []audioengine.SpeakerLevel) error {
@@ -180,11 +185,11 @@ func (f *fakeAudioEngine) StartAppAudio(appID string) error {
 }
 func (f *fakeAudioEngine) StopAppAudio() error {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.appAudioID = ""
 	f.appAudioActive = false
 	f.appAudioStopCnt++
-	f.mu.Unlock()
-	return nil
+	return f.stopAppErr
 }
 func (f *fakeAudioEngine) AppAudioActive() (bool, error) {
 	f.mu.Lock()
@@ -468,7 +473,8 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	defer p.Detach()
 
 	eng.mu.Lock()
-	eng.startPlaybackErr = errors.New("device busy")
+	busy := errors.New("device busy")
+	eng.startPlaybackErr = busy
 	eng.mu.Unlock()
 
 	want := storage.AudioSettings{
@@ -477,8 +483,8 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 		NoiseSuppression: storage.NoiseOff,
 		AutoLeveling:     true,
 	}
-	if err := p.ApplySettings(want); err == nil {
-		t.Fatalf("expected ApplySettings to report playback failure")
+	if err := p.ApplySettings(want); err != busy {
+		t.Fatalf("expected original playback failure, got %v", err)
 	}
 	if got := p.Settings(); got.InputDeviceID == "usb-mic" {
 		t.Fatalf("expected failed ApplySettings not to commit InputDeviceID, got %+v", got)
@@ -490,8 +496,16 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 		t.Errorf("failed update left input %q, volume %v, denoise %s", eng.inputDeviceID, eng.inputVolume, eng.noiseSuppression)
 	}
 	eng.startPlaybackErr = nil
+	eng.targetErr = busy
 	eng.mu.Unlock()
 
+	want.TargetLUFS = storage.DefaultTargetLUFS - 1
+	if err := p.ApplySettings(want); err != busy {
+		t.Fatalf("expected original DSP failure, got %T: %v", err, err)
+	}
+	eng.mu.Lock()
+	eng.targetErr = nil
+	eng.mu.Unlock()
 	if err := p.ApplySettings(want); err != nil {
 		t.Fatalf("retry ApplySettings: %v", err)
 	}
@@ -527,7 +541,16 @@ func TestPipelineAppAudioLifecycleAndDetachCleanup(t *testing.T) {
 		t.Fatalf("expected state (app:music, 0.75), got (%q, %v)", activeID, vol)
 	}
 
+	failure := errors.New("capture failed")
+	eng.mu.Lock()
+	eng.stopAppErr = failure
+	eng.mu.Unlock()
+	var reported error
+	p.SetCallbacks(nil, func(err error) { reported = err })
 	p.Detach()
+	if reported != failure {
+		t.Errorf("detach reported %v, want original capture failure", reported)
+	}
 	activeID, _ = p.AppAudioState()
 	if activeID != "" {
 		t.Fatalf("expected Detach to clear active app audio, got %q", activeID)
