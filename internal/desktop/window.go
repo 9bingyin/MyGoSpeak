@@ -31,17 +31,17 @@ const (
 )
 
 var (
-	colorSidebarBg         = s.LightDark(s.Hex("#f2f4f8"), s.Hex("#141923"))
-	colorContentBg         = s.LightDark(s.Hex("#ffffff"), s.Hex("#111622"))
-	colorElevatedBg        = s.LightDark(s.Hex("#f6f8fc"), s.Hex("#1a2234"))
-	colorElevatedHover     = s.LightDark(s.Hex("#edf1f8"), s.Hex("#212b40"))
-	colorComposerBg        = s.LightDark(s.Hex("#f3f5f9"), s.Hex("#1a2234"))
-	colorUserDockBg        = s.LightDark(s.Hex("#ffffff"), s.Hex("#1d2029"))
-	colorUserDockBorder    = s.LightDark(s.Hex("#d8dde7"), s.Hex("#2c3140"))
-	colorMutedPillBg       = s.LightDark(s.RGBA(220, 38, 38, 0.14), s.RGBA(218, 55, 60, 0.24))
-	colorMutedIcon         = s.LightDark(s.Hex("#dc2626"), s.Hex("#f23f42"))
-	colorOnlineGreen       = s.Hex("#23a55a")
-	colorHairline          = s.LightDark(s.Hex("#e1e5ee"), s.Hex("#242e42"))
+	colorSidebarBg         = s.Palette.Surface
+	colorContentBg         = s.Palette.Background
+	colorElevatedBg        = s.Palette.Surface
+	colorElevatedHover     = s.Palette.SurfaceHover
+	colorComposerBg        = s.Palette.Surface
+	colorUserDockBg        = s.Palette.Background
+	colorUserDockBorder    = s.Palette.Border
+	colorMutedPillBg       = s.LightDark(s.Palette.Danger.Alpha(0.14), s.Palette.Danger.Alpha(0.24))
+	colorMutedIcon         = s.Palette.Danger
+	colorOnlineGreen       = s.Palette.Success
+	colorHairline          = s.Palette.Border
 	colorActiveChannelFill = s.LightDark(s.Palette.Accent.Alpha(0.11), s.Palette.Accent.Alpha(0.18))
 	colorRowSelectFill     = s.LightDark(s.Palette.Text.Alpha(0.06), s.Palette.Text.Alpha(0.08))
 	colorRowHoverSoft      = s.LightDark(s.Palette.Text.Alpha(0.03), s.Palette.Text.Alpha(0.05))
@@ -194,6 +194,8 @@ type Window struct {
 
 	inputDevice, outputDevice deviceSelector
 	themeMode                 *ui.Signal[int]
+	lightTheme, darkTheme     *ui.Signal[int]
+	themeAccent               *ui.Signal[int]
 	preferencesLoaded         bool
 	flushPreferences          func()
 
@@ -266,6 +268,9 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		inputDevice:       newDeviceSelector(),
 		outputDevice:      newDeviceSelector(),
 		themeMode:         ui.NewSignal(0),
+		lightTheme:        ui.NewSignal(0),
+		darkTheme:         ui.NewSignal(0),
+		themeAccent:       ui.NewSignal(0),
 		treeExpanded:      ui.NewSet[treeNodeKey](),
 		selectedTreeKey:   ui.NewSignal(treeNodeKey{}),
 		seenChannels:      make(map[ts.ChannelID]bool),
@@ -432,7 +437,7 @@ func (w *Window) View() {
 	ui.OnCleanup(func() { w.mounted = false })
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
-	applyThemeMode(w.themeMode.Peek())
+	ui.Effect(w.applyTheme)
 	w.watchVoiceProfile()
 	if w.preferencesLoaded {
 		w.watchPreferences()
@@ -858,6 +863,9 @@ func (w *Window) loadPreferences() {
 	if prefs.Theme == 1 || prefs.Theme == 2 {
 		w.themeMode.Set(prefs.Theme)
 	}
+	w.lightTheme.Set(themeIndex(lightThemes, prefs.LightTheme))
+	w.darkTheme.Set(themeIndex(darkThemes, prefs.DarkTheme))
+	w.themeAccent.Set(max(0, slices.Index(accentNames[:], prefs.ThemeAccent)))
 	if prefs.SidebarWidth > 0 {
 		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
 	}
@@ -880,6 +888,9 @@ func (w *Window) watchPreferences() {
 			MemberVolumes:      w.memberVolumes.Get(),
 			Video:              w.video.settings.Get(),
 			Theme:              w.themeMode.Get(),
+			LightTheme:         lightThemes[w.lightTheme.Get()].name,
+			DarkTheme:          darkThemes[w.darkTheme.Get()].name,
+			ThemeAccent:        accentNames[w.themeAccent.Get()],
 			SidebarWidth:       w.sidebarWidth.Get(),
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
 			MicrophoneMuted:    w.manualMicMuted.Get(),
@@ -904,18 +915,6 @@ func (w *Window) watchPreferences() {
 		}
 		save()
 	}, nil)
-}
-
-func applyThemeMode(mode int) {
-	c := ui.Current()
-	switch mode {
-	case 1:
-		c.SetTheme(ui.DarkTheme())
-	case 2:
-		c.SetTheme(ui.LightTheme())
-	default:
-		c.SetTheme(nil)
-	}
 }
 
 func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
@@ -376,6 +377,37 @@ func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
 		waitForUI(t, flush, "account profile", func() bool { return len(published) != 0 })
 		if got := <-published; got != connection {
 			t.Fatalf("published for connection %d, want %d", got, connection)
+		}
+	}
+}
+
+func TestWindowThemeFollowsSystem(t *testing.T) {
+	dir := t.TempDir()
+	t.Run("choose", func(t *testing.T) {
+		w, tester, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+		tester.SetDark(true)
+		w.showSettings(settingsTabAppearance)
+		flush()
+		tester.Advance(400 * time.Millisecond)
+		for _, label := range []string{"浅色主题 Latte", "深色主题 Mocha", "Teal"} {
+			if err := tester.Click(label); err != nil {
+				t.Fatal(err)
+			}
+			flush()
+		}
+	})
+	w, tester, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+	for _, dark := range []bool{true, false, true} {
+		tester.SetDark(dark)
+		var theme *ui.Theme
+		w.dispatch(func() { theme = ui.Current().Theme() })
+		flush()
+		background, accent := s.Hex("#eff1f5"), s.Hex("#179299")
+		if dark {
+			background, accent = s.Hex("#1e1e2e"), s.Hex("#94e2d5")
+		}
+		if theme.Resolve(colorContentBg) != background || theme.Accent != accent {
+			t.Fatalf("dark=%t: background=%v accent=%v", dark, theme.Background, theme.Accent)
 		}
 	}
 }

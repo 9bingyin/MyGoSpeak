@@ -1,0 +1,179 @@
+package desktop
+
+import (
+	"cmp"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+type themePreset struct {
+	name   string
+	base   *ui.Theme
+	colors map[string]s.Color
+}
+
+var accentNames = [...]string{"Mauve", "Pink", "Flamingo", "Rosewater", "Red", "Maroon", "Peach", "Yellow", "Green", "Teal", "Sky", "Sapphire", "Blue", "Lavender"}
+
+// Catppuccin palette: https://github.com/catppuccin/palette
+var lightThemes = []themePreset{
+	defaultTheme(ui.LightTheme()),
+	catppuccin("Latte", ui.LightTheme(), "#eff1f5", "#e6e9ef", "#ccd0da", "#bcc0cc", "#4c4f69", "#6c6f85",
+		[14]string{"#8839ef", "#ea76cb", "#dd7878", "#dc8a78", "#d20f39", "#e64553", "#fe640b",
+			"#df8e1d", "#40a02b", "#179299", "#04a5e5", "#209fb5", "#1e66f5", "#7287fd"}),
+}
+
+var darkThemes = []themePreset{
+	defaultTheme(ui.DarkTheme()),
+	catppuccin("Frappé", ui.DarkTheme(), "#303446", "#292c3c", "#414559", "#51576d", "#c6d0f5", "#a5adce",
+		[14]string{"#ca9ee6", "#f4b8e4", "#eebebe", "#f2d5cf", "#e78284", "#ea999c", "#ef9f76",
+			"#e5c890", "#a6d189", "#81c8be", "#99d1db", "#85c1dc", "#8caaee", "#babbf1"}),
+	catppuccin("Macchiato", ui.DarkTheme(), "#24273a", "#1e2030", "#363a4f", "#494d64", "#cad3f5", "#a5adcb",
+		[14]string{"#c6a0f6", "#f5bde6", "#f0c6c6", "#f4dbd6", "#ed8796", "#ee99a0", "#f5a97f",
+			"#eed49f", "#a6da95", "#8bd5ca", "#91d7e3", "#7dc4e4", "#8aadf4", "#b7bdf8"}),
+	catppuccin("Mocha", ui.DarkTheme(), "#1e1e2e", "#181825", "#313244", "#45475a", "#cdd6f4", "#a6adc8",
+		[14]string{"#cba6f7", "#f5c2e7", "#f2cdcd", "#f5e0dc", "#f38ba8", "#eba0ac", "#fab387",
+			"#f9e2af", "#a6e3a1", "#94e2d5", "#89dceb", "#74c7ec", "#89b4fa", "#b4befe"}),
+}
+
+func defaultTheme(t *ui.Theme) themePreset {
+	if t.Dark {
+		t.Background, t.Surface = s.Hex("#111622"), s.Hex("#141923")
+		t.SurfaceHover, t.SurfacePressed = s.Hex("#212b40"), s.Hex("#2c354a")
+		t.Border, t.Danger = s.Hex("#2c3140"), s.Hex("#f23f42")
+	} else {
+		t.Surface, t.SurfaceHover = s.Hex("#f2f4f8"), s.Hex("#edf1f8")
+		t.Border = s.Hex("#d8dde7")
+	}
+	t.Success = s.Hex("#23a55a")
+	return themePreset{base: t}
+}
+
+func catppuccin(name string, t *ui.Theme, base, mantle, surface0, surface1, text, muted string, accents [len(accentNames)]string) themePreset {
+	colors := make(map[string]s.Color, len(accents))
+	for i, hex := range accents {
+		colors[accentNames[i]] = s.Hex(hex)
+	}
+	t.Background, t.Surface = s.Hex(base), s.Hex(mantle)
+	t.SurfaceHover, t.SurfacePressed = s.Hex(surface0), s.Hex(surface1)
+	t.Border, t.BorderStrong = t.SurfaceHover, t.SurfacePressed
+	t.Text, t.TextMuted = s.Hex(text), s.Hex(muted)
+	t.Danger, t.Warning, t.Success = colors["Red"], colors["Yellow"], colors["Green"]
+	t.InactiveAccent = t.TextMuted
+	return themePreset{name: name, base: t, colors: colors}
+}
+
+func themeIndex(themes []themePreset, name string) int {
+	for i, theme := range themes {
+		if theme.name == name {
+			return i
+		}
+	}
+	return 0
+}
+
+func (p themePreset) theme(accent int) *ui.Theme {
+	prefs := ui.Current().Preferences()
+	if p.colors != nil {
+		prefs.Accent = p.colors[accentNames[accent]]
+	}
+	return p.base.WithPreferences(prefs)
+}
+
+func (w *Window) applyTheme() {
+	c := ui.Current()
+	accent := w.themeAccent.Get()
+	light, dark := lightThemes[w.lightTheme.Get()], darkThemes[w.darkTheme.Get()]
+	switch w.themeMode.Get() {
+	case 1:
+		c.SetTheme(dark.theme(accent))
+	case 2:
+		c.SetTheme(light.theme(accent))
+	default:
+		c.SetThemes(light.theme(accent), dark.theme(accent))
+	}
+}
+
+func (w *Window) renderSettingsAppearanceTab() {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+		ui.Text("外观模式").Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+		ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色")
+	})
+	w.renderThemeChoices("浅色主题", w.lightTheme, lightThemes)
+	w.renderThemeChoices("深色主题", w.darkTheme, darkThemes)
+	ui.Show(func() bool { return w.lightTheme.Get() != 0 || w.darkTheme.Get() != 0 }, func() {
+		settingsCard("Catppuccin 强调色", func() {
+			palette := ui.NewMemo(func() *themePreset {
+				light, dark := &lightThemes[w.lightTheme.Get()], &darkThemes[w.darkTheme.Get()]
+				if dark.colors != nil && (ui.Current().Theme().Dark || light.colors == nil) {
+					return dark
+				}
+				return light
+			})
+			accents := ui.SegmentedBase(w.themeAccent)
+			accents.Group.Label("强调色").Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Wrap(true), s.Gap(9)).Children(func() {
+				for _, name := range accentNames {
+					accents.Segment().Label(name).Tooltip(name).Style(
+						s.Width(32), s.Height(32), s.Radius(16), s.Padding(3), s.BorderWidth(2), s.BorderColor(s.Transparent), controlMotion,
+						s.Hover(s.Background(colorRowSelectFill)), s.Pressed(s.Scale(0.93)),
+						s.Checked(s.BorderColor(s.Palette.Text)),
+					).Children(func() {
+						ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Radius(12), s.Background(func() s.Color {
+							return palette.Get().colors[name]
+						}))
+					})
+				}
+			})
+		})
+	})
+}
+
+func (w *Window) renderThemeChoices(title string, selected *ui.Signal[int], themes []themePreset) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(12), s.Radius(12), s.Background(colorElevatedBg)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
+			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
+			ui.Show(func() bool { return ui.Current().Theme().Dark == themes[0].base.Dark }, func() {
+				ui.Text("使用中").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			})
+		})
+		cards := ui.SegmentedBase(selected)
+		cards.Group.Label(title).Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Wrap(true), s.Gap(12)).Children(func() {
+			for i, preset := range themes {
+				name := cmp.Or(preset.name, "默认")
+				cards.Segment().Label(title+" "+name).Style(
+					s.Direction(s.Vertical), s.Align(s.Center), s.Gap(6), s.Radius(10), controlMotion,
+					s.TextColor(s.Palette.TextMuted), s.Hover(s.Y(-1), s.TextColor(s.Palette.Text)), s.Pressed(s.Scale(0.98)),
+					s.Checked(s.TextColor(s.Palette.Accent)),
+				).Children(func() {
+					ui.Box().Style(s.Padding(2), s.Radius(10), s.Background(colorHairline),
+						s.When(func() bool { return selected.Get() == i }, s.Background(s.Palette.Accent)),
+					).Children(func() {
+						renderThemePreview(preset, w.themeAccent)
+					})
+					ui.Text(name).Style(s.FontSize(13))
+				})
+			}
+		})
+	})
+}
+
+func renderThemePreview(preset themePreset, accent *ui.Signal[int]) {
+	ui.Themed(func() *ui.Theme { return preset.theme(accent.Get()) }).Style(
+		s.Width(138), s.Height(72), s.Padding(10, 12), s.Justify(s.SpaceBetween), s.Radius(8),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Text("Aa").Style(s.Grow(1), s.FontSize(19), s.TextColor(s.Palette.Text))
+			ui.Text("Ab").Style(s.Padding(3, 6), s.Radius(4), s.FontSize(11), s.Background(s.Palette.Accent.Alpha(0.16)), s.TextColor(s.Palette.Accent))
+			ui.Box().Style(s.Width(8), s.Height(18), s.Radius(3), s.Background(s.Palette.Accent))
+		})
+		ui.Row().Style(s.Gap(4)).Children(func() {
+			dots := []s.Color{s.Palette.Danger, s.Palette.Warning, s.Palette.Success, s.Palette.Accent, s.Palette.Text, s.Palette.TextMuted}
+			if c := preset.colors; c != nil {
+				dots = []s.Color{c["Red"], c["Peach"], c["Yellow"], c["Green"], c["Teal"], c["Blue"], c["Mauve"], c["Pink"]}
+			}
+			for _, color := range dots {
+				ui.Box().Style(s.Width(10), s.Height(10), s.Radius(5), s.Background(color))
+			}
+		})
+	})
+}

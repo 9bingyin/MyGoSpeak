@@ -19,6 +19,9 @@ type Preferences struct {
 	Video              live.Settings           `json:"video"`
 	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
 	Theme              int                     `json:"theme"`
+	LightTheme         string                  `json:"light_theme,omitempty"`
+	DarkTheme          string                  `json:"dark_theme,omitempty"`
+	ThemeAccent        string                  `json:"theme_accent,omitempty"`
 	SidebarWidth       float32                 `json:"sidebar_width"`
 	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
 	MicrophoneMuted    bool                    `json:"microphone_muted"`

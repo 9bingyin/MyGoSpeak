@@ -75,7 +75,7 @@ var settingsNavItems = []settingsNavItem{
 		group:    "音频与体验",
 		label:    "外观",
 		icon:     iconPalette,
-		keywords: "外观 主题 深色 浅色 系统 theme dark light appearance",
+		keywords: "外观 主题 深色 浅色 系统 强调色 配色 theme dark light appearance Catppuccin Latte Frappe Frappé Macchiato Mocha",
 	},
 	{id: settingsTabDebug, group: "应用", label: "调试", icon: iconActivity, keywords: "诊断 连接 网络 日志 音频 降噪 回声 平衡 内存 直播 管线 GC debug logs memory"},
 	{
@@ -390,15 +390,6 @@ func (w *Window) applyClientInfo() {
 		return
 	}
 	w.service.SetClientInfo(AppName + " " + cmp.Or(mygo.App.Version(), "dev"))
-}
-
-func (w *Window) renderSettingsAppearanceTab() {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		ui.Text("外观模式").Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色").OnChange(func() {
-			applyThemeMode(w.themeMode.Peek())
-		})
-	})
 }
 
 func renderAboutTab() {

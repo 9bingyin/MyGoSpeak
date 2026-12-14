@@ -48,7 +48,7 @@ func (w *Window) renderAvatar(size float32, source func() avatarSource, attrs ..
 	ui.Box().Style(
 		s.Width(size), s.Height(size), s.Radius(size/2),
 		s.NoShrink(true), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center),
-		s.Background(s.LightDark(s.Hex("#e0e7ef"), s.Hex("#202b33"))),
+		s.Background(s.Palette.SurfacePressed),
 	).Style(attrs...).Children(func() {
 		ui.DynamicOn(source, func(src avatarSource) {
 			var local *ui.Signal[artworkResult]
@@ -73,7 +73,7 @@ func (w *Window) renderAvatar(size float32, source func() avatarSource, attrs ..
 
 func renderAvatarImage(picture ui.ImageSource, size float32) {
 	if picture == nil {
-		ui.Icon(iconDefaultAvatar).Style(s.FontSize(size), s.TextColor(s.LightDark(s.Hex("#7f93a9"), s.Hex("#95a5ac"))))
+		ui.Icon(iconDefaultAvatar).Style(s.FontSize(size), s.TextColor(s.Palette.TextMuted))
 		return
 	}
 	ui.Image(func() ui.ImageSource { return picture }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))

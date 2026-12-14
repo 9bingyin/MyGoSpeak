@@ -270,7 +270,7 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 				}
 			}
 		}).Style(s.Radius(5), s.Background(colorMutedIcon), s.Padding(2, 5), s.NoShrink(true)).Children(func() {
-			ui.Text("直播").Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(10), s.FontWeight(s.Semibold))
+			ui.Text("直播").Style(s.TextColor(s.Palette.Background), s.FontSize(10), s.FontWeight(s.Semibold))
 		})
 	})
 }

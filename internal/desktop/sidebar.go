@@ -399,7 +399,7 @@ func treeContentRow(r ui.TreeRow) ui.Element {
 		s.MarginLeft(float32(r.Depth())*10), s.Grow(1), s.MinWidth(0),
 		s.Align(s.Center),
 		s.BorderWidth(1), s.BorderColor(s.Transparent),
-		s.When(r.Selected, s.BorderColor(s.LightDark(s.Hex("#899bb6"), s.Hex("#7186a5")))),
+		s.When(r.Selected, s.BorderColor(s.Palette.BorderStrong)),
 	)
 }
 
@@ -417,9 +417,9 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 
 	row := treeContentRow(r).Style(
 		s.Height(32), s.Padding(0, 4, 0, 9), s.Radius(8), s.Gap(9),
-		s.Background(s.LightDark(s.Hex("#e6ebf3"), s.Hex("#1c2538"))),
+		s.Background(s.Palette.SurfaceHover),
 		s.When(isCurrent, s.Background(colorActiveChannelFill)),
-		s.Hover(s.Background(s.LightDark(s.Hex("#dce4ef"), s.Hex("#243047")))),
+		s.Hover(s.Background(s.Palette.SurfacePressed)),
 	)
 
 	row.Children(func() {
@@ -693,7 +693,7 @@ func (w *Window) renderMemberIcons(icons *ui.Memo[[]memberIcon], ids []string) {
 		if len(groups)+len(badges) == 0 {
 			return
 		}
-		ui.Row().Style(s.Gap(4), s.Height(22), s.Padding(3, 5), s.Radius(6), s.MinWidth(26), s.MaxWidth(s.Percent(55)), s.Overflow(s.Clip), s.Align(s.Center), s.Background(s.LightDark(s.Hex("#dfe5ef"), s.Hex("#202839")))).Children(func() {
+		ui.Row().Style(s.Gap(4), s.Height(22), s.Padding(3, 5), s.Radius(6), s.MinWidth(26), s.MaxWidth(s.Percent(55)), s.Overflow(s.Clip), s.Align(s.Center), s.Background(s.Palette.SurfaceHover)).Children(func() {
 			for _, icon := range groups {
 				w.renderMemberIcon(icon)
 			}

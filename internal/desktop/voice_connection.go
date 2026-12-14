@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"fmt"
+	"math"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -20,7 +21,7 @@ type voiceQuality struct {
 func latencyQuality(ping time.Duration) voiceQuality {
 	switch {
 	case ping < 100*time.Millisecond:
-		return voiceQuality{"极佳", 5, s.LightDark(s.Hex("#15803d"), s.Hex("#43c980"))}
+		return voiceQuality{"极佳", 5, s.Palette.Success}
 	case ping < 150*time.Millisecond:
 		return voiceQuality{"良好", 4, s.LightDark(s.Hex("#0f766e"), s.Hex("#2dd4bf"))}
 	case ping < 300*time.Millisecond:
@@ -100,20 +101,28 @@ func (w *Window) renderVoiceConnection() {
 		}
 		open.Set(!open.Peek())
 	}).Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(8), s.Cursor(s.CursorPointer)).Children(func() {
-		ui.Row().Tooltip(tip).Style(
-			s.Width(32), s.Height(32), s.NoShrink(true), s.Radius(8), s.Gap(1.5),
-			s.Align(s.End), s.Justify(s.Center), s.PaddingBottom(9), controlMotion,
+		signal := ui.Box().Tooltip(tip).Style(
+			s.Width(32), s.Height(32), s.NoShrink(true), s.Radius(8), controlMotion,
 			s.Background(func() s.Color { return quality.Get().color.Alpha(0.12) }),
-		).Children(func() {
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			// Align the whole icon on the device grid before placing individual bars.
+			scale := p.Scale()
+			snap := func(v float32) float32 { return float32(math.Round(float64(v*scale))) / scale }
+			width, gap := snap(2.25), snap(1.4)
+			x := snap(r.X + (r.W-5*width-4*gap)/2)
+			bottom := r.Y + (r.H+15)/2
+			q := quality.Peek()
 			for i := range 5 {
-				ui.Box().Style(s.Width(2), s.Height(4+float32(i)*2.5), s.Radius(1), controlMotion, s.Background(func() s.Color {
-					if i < quality.Get().bars {
-						return quality.Get().color
-					}
-					return s.Palette.TextMuted.Alpha(0.28)
-				}))
+				color := s.Palette.TextMuted.Alpha(0.28)
+				if i < q.bars {
+					color = q.color
+				}
+				h := 5 + float32(i)*2.5
+				p.Fill(ui.Rect{X: x, Y: bottom - h, W: width, H: h}, color, width/2)
+				x += width + gap
 			}
 		})
+		ui.Effect(func() { quality.Get(); signal.Repaint() })
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 			ui.Box().OnHover(hovered.Set).Style(s.Width(78), s.Overflow(s.Clip), s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colorOnlineGreen)).Children(func() {
 				ui.Show(hovered, func() { ui.Text("语音详情").Style(dockNameMotion) }, func() { ui.Text("语音已连接").Style(dockStatusMotion) })
