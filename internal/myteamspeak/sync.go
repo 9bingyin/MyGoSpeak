@@ -1,6 +1,7 @@
 package myteamspeak
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,11 +30,11 @@ var ErrSessionExpired = errors.New("登录已过期，请重新登录")
 
 // Snapshot retains the base for optimistic edits, including fields this client doesn't expose.
 type Snapshot struct {
-	Profile         storage.Profile
+	storage.Profile `json:"Profile"`
 	Items           map[string]message
-	DisplayedBadges string
 	ChatUserID      string
-	global          string
+	Global          string
+	Versions        [folders + 1]string
 }
 
 func (a *Account) exchange(ctx context.Context, method, version string, classes ...message) (message, error) {
@@ -56,24 +57,50 @@ func (a *Account) exchange(ctx context.Context, method, version string, classes 
 }
 
 func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
-	var request []message
-	for _, class := range []uint64{bookmarks, identities, config, folders} {
-		request = append(request, message{}.number(1, class).text(2, emptyVersion))
+	return a.pull(ctx, nil, nil)
+}
+
+func (a *Account) Refresh(ctx context.Context, base *Snapshot) (*Snapshot, error) {
+	return a.pull(ctx, base, nil)
+}
+
+func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) (*Snapshot, error) {
+	if base == nil {
+		base = &Snapshot{}
 	}
-	reply, err := a.exchange(ctx, "requestServerItems", emptyVersion, request...)
+	kinds := [...]uint64{bookmarks, identities, config, folders}
+	var request []message
+	for _, class := range kinds {
+		request = append(request, message{}.number(1, class).text(2, cmp.Or(base.Versions[class], emptyVersion)))
+	}
+	reply, err := a.exchange(ctx, "requestServerItems", cmp.Or(base.Global, emptyVersion), request...)
 	if err != nil {
 		return nil, err
 	}
-	snap := &Snapshot{global: reply.str(3), Items: make(map[string]message)}
+	classes := reply.all(2)
+	if len(classes) == 0 && reply.num(1) == 300 && base.Global != "" && (reply.str(3) == "" || reply.str(3) == base.Global) {
+		return base, nil
+	}
+	snap := &Snapshot{Global: cmp.Or(reply.str(3), base.Global), Items: make(map[string]message)}
+	// A returned class replaces that entire class. Missing classes with a known version are unchanged.
+	var received [folders + 1]bool
 	var order []string
-	for _, class := range reply.all(2) {
+	for _, class := range classes {
 		kind := class.num(1)
 		if !class.valid() {
 			return nil, errors.New("同步列表损坏")
 		}
-		if kind != bookmarks && kind != identities && kind != config && kind != folders || class.num(4) != 0 {
+		if !slices.Contains(kinds[:], kind) {
 			continue
 		}
+		if received[kind] {
+			return nil, errors.New("重复的同步列表")
+		}
+		received[kind] = true
+		if class.num(4) != 0 {
+			continue
+		}
+		snap.Versions[kind] = class.str(2)
 		for _, entry := range class.all(3) {
 			if !entry.valid() {
 				return nil, errors.New("同步条目损坏")
@@ -94,7 +121,12 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 				return nil, errors.New("同步条目无效或重复")
 			}
 			if kind == config {
-				// Keep the public Matrix ID, never the chat password or tokens.
+				if rawConfig != nil {
+					if *rawConfig != nil {
+						return nil, errors.New("存在多个账户配置，无法修改徽章")
+					}
+					*rawConfig = item
+				}
 				if chat := content.get(5); chat.valid() && chat.str(1) != "" && chat.str(2) != "" {
 					name := strings.TrimPrefix(chat.str(2), "@")
 					if !strings.Contains(name, ":") {
@@ -107,18 +139,45 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 					for _, id := range content.all(2) {
 						ids = append(ids, string(id))
 					}
-					snap.DisplayedBadges = strings.Join(ids, ",")
+					snap.DisplayedBadges = strings.ToLower(strings.Join(ids, ","))
 				}
 				continue
 			}
 			snap.Items[id] = item
-			order = append(order, id)
+			if kind == bookmarks {
+				order = append(order, id)
+			}
 			if kind == identities {
 				key, err := storage.ParseKey(content.str(1))
 				if err != nil {
 					return nil, err
 				}
 				snap.Profile.Identities = append(snap.Profile.Identities, storage.Identity{ID: id, Key: key.Export(), Name: content.str(2), Nickname: content.str(3), Default: content.num(5) != 0})
+			}
+		}
+	}
+	for _, kind := range kinds {
+		if received[kind] || base.Versions[kind] == "" || base.Versions[kind] == emptyVersion || reply.num(1) == 302 {
+			continue
+		}
+		snap.Versions[kind] = base.Versions[kind]
+		switch kind {
+		case config:
+			snap.DisplayedBadges, snap.ChatUserID = base.DisplayedBadges, base.ChatUserID
+			continue
+		case identities:
+			snap.Identities = base.Identities
+		case bookmarks:
+			for _, bm := range base.Bookmarks {
+				order = append(order, bm.ID)
+			}
+		}
+		for id, item := range base.Items {
+			if item.get(protowire.Number(16+kind)) != nil {
+				if snap.Items[id] != nil {
+					return nil, errors.New("同步条目重复")
+				}
+				snap.Items[id] = item
 			}
 		}
 	}
@@ -215,16 +274,26 @@ func bookmarkFields(b, old storage.Bookmark) (message, error) {
 }
 
 func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile) (*Snapshot, error) {
-	latest, err := a.Pull(ctx)
+	known := *base
+	var cfg message
+	var rawConfig *message
+	if next.DisplayedBadges != base.DisplayedBadges {
+		// CONFIG contains credentials. Fetch it for this patch instead of caching it.
+		known.Global, known.Versions[config] = "", ""
+		rawConfig = &cfg
+	}
+	latest, err := a.pull(ctx, &known, rawConfig)
 	if err != nil {
 		return nil, err
 	}
 	// A queued edit must compare against what we submitted, not unrelated remote changes.
-	submitted := &Snapshot{Profile: next, Items: maps.Clone(base.Items), DisplayedBadges: latest.DisplayedBadges, ChatUserID: latest.ChatUserID}
+	submitted := &Snapshot{Profile: next, Items: maps.Clone(base.Items), ChatUserID: latest.ChatUserID, Versions: base.Versions}
 	changes := make(map[uint64]message)
 	changed := func(kind uint64, id string, fields message) error {
 		old := base.Items[id]
-		if !slices.Equal(old, latest.Items[id]) {
+		if kind == config {
+			old = cfg
+		} else if !slices.Equal(old, latest.Items[id]) {
 			return errors.New("同一条目已在其他设备修改，请重新加载云端资料")
 		}
 		class := changes[kind]
@@ -244,12 +313,44 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 			} else {
 				updates = updates.number(4, 3).text(5, old.str(3))
 			}
-			plain := old.patch(updates.add(field, old.get(field).patch(fields)))
-			submitted.Items[id] = plain
+			var content message
+			if kind == config && fields.num(3) == 0 {
+				content = old.get(field).patch(fields, 2)
+			} else {
+				content = old.get(field).patch(fields)
+			}
+			plain := old.patch(updates.add(field, content))
+			if kind != config {
+				submitted.Items[id] = plain
+			}
 			detail = detail.add(3, a.seal(plain))
 		}
+		submitted.Versions[kind] = ""
 		changes[kind] = class.add(3, detail)
 		return nil
+	}
+	if rawConfig != nil && latest.DisplayedBadges != next.DisplayedBadges {
+		if latest.DisplayedBadges != base.DisplayedBadges {
+			return nil, errors.New("其他设备已修改佩戴的徽章，请重新同步")
+		}
+		fields := message{}.number(3, 0)
+		if next.DisplayedBadges != "" {
+			fields = message{}.number(3, 1)
+			ids := strings.Split(next.DisplayedBadges, ",")
+			for i, id := range ids {
+				if id == "" || i >= 3 || slices.Contains(ids[:i], id) {
+					return nil, errors.New("最多佩戴三枚不同的徽章")
+				}
+				fields = fields.text(2, id)
+			}
+		}
+		id := cfg.str(2)
+		if id == "" {
+			id = storage.NewID()
+		}
+		if err := changed(config, id, fields); err != nil {
+			return nil, err
+		}
 	}
 	for _, i := range next.Identities {
 		if slices.Contains(base.Profile.Identities, i) {
@@ -319,12 +420,12 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		return submitted, nil
 	}
 	var classes []message
-	for _, kind := range []uint64{identities, bookmarks} {
+	for _, kind := range []uint64{identities, bookmarks, config} {
 		if data := changes[kind]; data != nil {
 			classes = append(classes, data)
 		}
 	}
-	reply, err := a.exchange(ctx, "synchronizeItems", latest.global, classes...)
+	reply, err := a.exchange(ctx, "synchronizeItems", latest.Global, classes...)
 	if err != nil {
 		return nil, err
 	}
@@ -332,6 +433,40 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		return nil, errors.New("云端未确认修改")
 	}
 	return submitted, nil
+}
+
+func (a *Account) Cache(store *storage.ProfileStore, snap *Snapshot) error {
+	if snap == nil {
+		return store.SaveCache(a.owner, nil)
+	}
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	err = store.SaveCache(a.owner, a.pending.Seal(nil, nil, data, []byte("snapshot-v1")))
+	if err != nil {
+		// Never reconnect with an older privacy setting after a failed replacement.
+		if cleanup := store.SaveCache(a.owner, nil); cleanup != nil {
+			return errors.Join(err, cleanup)
+		}
+	}
+	return err
+}
+
+func (a *Account) Cached(store *storage.ProfileStore) (*Snapshot, error) {
+	data, err := store.LoadCache(a.owner)
+	if err != nil || data == nil {
+		return nil, err
+	}
+	data, err = a.pending.Open(nil, nil, data, []byte("snapshot-v1"))
+	if err != nil {
+		return nil, err
+	}
+	var snap Snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil, err
+	}
+	return &snap, nil
 }
 
 type pendingEdits struct {
@@ -354,7 +489,7 @@ func (a *Account) ClearPending(store *storage.ProfileStore) error {
 func (a *Account) Restore(store *storage.ProfileStore) (*Snapshot, storage.Profile, error) {
 	var edits pendingEdits
 	data, err := store.LoadPending(a.owner)
-	if err == nil && len(data) > 0 {
+	if err == nil && data != nil {
 		data, err = a.pending.Open(nil, nil, data, nil)
 		if err == nil {
 			err = json.Unmarshal(data, &edits)

@@ -25,6 +25,7 @@ type accountState struct {
 	status        *ui.Signal[string]
 	base          *ui.Signal[*myteamspeak.Snapshot]
 	stop          context.CancelFunc
+	stopSync      func()
 	signingOut    bool
 	retryUpload   bool
 	selected      *ui.Signal[string]
@@ -147,18 +148,20 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 		base, profile, err = user.Restore(w.store)
 		dirty = base != nil
 	}
-	if err == nil && (!dirty || !fresh) {
-		// Validate a restored session before exposing pending edits or retrying an upload.
-		var remote *myteamspeak.Snapshot
-		remote, err = user.Pull(w.ctx)
+	if err == nil && !dirty {
+		var cacheErr error
+		base, cacheErr = user.Cached(w.store)
+		w.notifyError("读取账户缓存失败", cacheErr)
+	}
+	refresh := base != nil
+	if err == nil && !refresh {
+		base, err = user.Pull(w.ctx)
 		if err == nil {
-			if dirty {
-				base.DisplayedBadges = remote.DisplayedBadges
-				base.ChatUserID = remote.ChatUserID
-			} else {
-				base, profile = remote, remote.Profile
-			}
+			w.notifyError("更新账户缓存失败", user.Cache(w.store, base))
 		}
+	}
+	if err == nil && !dirty {
+		profile = base.Profile
 	}
 	if err != nil {
 		var saveErr, cleanupErr error
@@ -183,6 +186,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 			err = errors.Join(err, saveErr, cleanupErr)
 		}
 		if !fresh && errors.Is(err, myteamspeak.ErrSessionExpired) {
+			w.notifyError("清除账户缓存失败", user.Cache(w.store, nil))
 			w.notifyError("清除过期登录信息失败", mygo.Secrets.Delete(accountSecret))
 		}
 		w.dispatch(func() { w.account.busy.Set(false); w.account.status.Set(err.Error()) })
@@ -200,7 +204,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 		w.showProfile(profile, true)
 		a.retryUpload = false
 		a.dirty.Set(dirty)
-		if dirty {
+		if refresh {
 			w.syncAccount()
 		}
 		ctx, cancel := context.WithCancel(w.ctx)
@@ -236,15 +240,30 @@ func (w *Window) syncAccount() {
 	save := a.dirty.Peek()
 	a.retryUpload = false
 	a.busy.Set(true)
+	ctx, cancel := context.WithCancel(w.ctx)
+	done := make(chan struct{})
+	a.stopSync = func() { cancel(); <-done }
 	go func() {
+		defer close(done)
+		defer cancel()
 		var updated *myteamspeak.Snapshot
-		var err error
+		var err, cacheErr error
 		if save {
-			updated, err = user.Save(w.ctx, base, next)
+			updated, err = user.Save(ctx, base, next)
 		} else {
-			updated, err = user.Pull(w.ctx)
+			updated, err = user.Refresh(ctx, base)
+		}
+		if ctx.Err() != nil || w.handleSessionExpiry(user, err) {
+			return
+		}
+		if err == nil && updated != base {
+			cacheErr = user.Cache(w.store, updated)
 		}
 		w.dispatch(func() {
+			if a.signingOut || a.user.Peek() != user {
+				return
+			}
+			a.stopSync = nil
 			a.busy.Set(false)
 			if err != nil {
 				if myteamspeak.IsUnavailable(w.ctx, err) {
@@ -256,13 +275,17 @@ func (w *Window) syncAccount() {
 					}
 					return
 				}
-				a.status.Set(err.Error())
-				if a.dirty.Peek() {
+				inAccount := w.settings.open.Peek() && w.settings.activeTab.Peek() == settingsTabAccount
+				if a.dirty.Peek() && !inAccount {
+					a.status.Set("")
 					w.notifyError("同步失败，修改已加密保存在本机", err)
+				} else {
+					a.status.Set(err.Error())
 				}
 				return
 			}
 			current := w.profile.Peek()
+			w.notifyError("更新账户缓存失败", cacheErr)
 			if save {
 				a.base.Set(updated)
 				if !next.Equal(current) {
@@ -270,6 +293,10 @@ func (w *Window) syncAccount() {
 						a.status.Set(err.Error())
 						return
 					}
+				} else if cacheErr != nil {
+					// The pending file is the only durable copy of the new profile.
+					a.retryUpload = true
+					return
 				} else {
 					if err := user.ClearPending(w.store); err != nil {
 						a.status.Set(err.Error())
@@ -304,20 +331,42 @@ func (w *Window) closeProfileDialogs() {
 
 func (w *Window) logout() {
 	a := &w.account
-	user := a.user.Peek()
-	if user == nil || a.busy.Peek() || a.upgrading.Peek() {
+	if a.user.Peek() == nil || a.busy.Peek() || a.upgrading.Peek() {
 		return
 	}
-	local, err := w.store.Load()
-	if err != nil {
-		w.notifyError("无法打开本地资料", err)
+	w.endAccount(nil)
+}
+
+func (w *Window) handleSessionExpiry(user *myteamspeak.Account, err error) bool {
+	if !errors.Is(err, myteamspeak.ErrSessionExpired) {
+		return false
+	}
+	w.dispatch(func() {
+		if user != nil && w.account.user.Peek() == user && !w.account.signingOut {
+			w.endAccount(err)
+		}
+	})
+	return true
+}
+
+func (w *Window) endAccount(reason error) {
+	a := &w.account
+	user := a.user.Peek()
+	if a.cancelUpgrade != nil {
+		a.cancelUpgrade()
 	}
 	a.stop()
+	stopSync := a.stopSync
+	a.stopSync = nil
 	a.busy.Set(true)
 	a.signingOut = true
 	w.service.SetAccount(nil, nil)
 	go func() {
-		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+		if stopSync != nil {
+			stopSync()
+		}
+		w.notifyError("清除账户缓存失败", user.Cache(w.store, nil))
+		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, mygo.ErrSecretNotFound) {
 			w.notifyError("清除本机登录信息失败", err)
 		}
 		if session, ok := w.service.(interface{ ForgetConnection(context.Context) error }); ok {
@@ -325,16 +374,25 @@ func (w *Window) logout() {
 				w.notifyError("断开连接失败", err)
 			}
 		}
+		local, err := w.store.Load()
+		w.notifyError("无法打开本地资料", err)
 		w.dispatch(func() {
 			a.user.Set(nil)
 			a.base.Set(nil)
-			a.status.Set("")
+			if reason != nil {
+				a.status.Set(reason.Error())
+			} else {
+				a.status.Set("")
+			}
 			a.dirty.Set(false)
 			a.busy.Set(false)
 			a.signingOut = false
 			w.closeProfileDialogs()
 			w.showProfile(local, true)
 		})
+		if reason != nil {
+			return
+		}
 		if err := user.Logout(w.ctx); err != nil {
 			w.notifyError("本机已退出，服务器会话注销失败", err)
 		}
@@ -426,49 +484,129 @@ func (w *Window) watchVoiceProfile() {
 		if p.connection == 0 {
 			return
 		}
+		user := w.account.user.Peek()
 		ctx, cancel := context.WithCancel(w.mediaCtx)
 		ui.OnCleanup(cancel)
 		go func() {
 			err := w.service.PublishProfile(ctx, p.gen, p.connection, p.badges, p.matrix)
-			if ctx.Err() == nil {
+			if ctx.Err() == nil && !w.handleSessionExpiry(user, err) {
 				w.notifyError("同步 myTeamSpeak 资料失败", err)
 			}
 		}()
 	})
 }
 
+func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, catalog map[string]myteamspeak.Badge) {
+	type badgeID string
+	selected := displayedBadgeIDs(w.profile.Get().DisplayedBadges)
+	move := func(id string, slot int) {
+		if w.account.user.Peek() != user {
+			return
+		}
+		next := w.profile.Peek()
+		ids := displayedBadgeIDs(next.DisplayedBadges)
+		from := slices.Index(ids, id)
+		if from >= 0 {
+			ids = slices.Delete(ids, from, from+1)
+		} else if slot < 0 || !slices.Contains(owned, id) {
+			return
+		}
+		if slot >= 0 {
+			if from < 0 && slot < len(ids) {
+				ids[slot] = id
+			} else {
+				ids = slices.Insert(ids, min(slot, len(ids)), id)
+			}
+		}
+		if len(ids) > 3 {
+			return
+		}
+		value := strings.Join(ids, ",")
+		if value != next.DisplayedBadges {
+			next.DisplayedBadges = value
+			w.saveProfile(next)
+		}
+	}
+	target := func(el ui.Element, slot int) ui.Element {
+		over := ui.NewSignal(false)
+		return el.OnDragOver(func(_ badgeID, in bool) { over.Set(in) }).
+			OnDrop(func(id badgeID, _ ui.Point) { move(string(id), slot) }).
+			Style(s.Radius(9), s.BorderWidth(1), s.BorderColor(colorHairline), s.When(over.Get, s.BorderColor(s.Palette.Accent), s.Background(colorActiveChannelFill)))
+	}
+	badge := func(id string, slot int) {
+		b := catalog[id]
+		name := b.Name
+		if name == "" {
+			name = id
+		}
+		label := "佩戴 " + name
+		tip := label
+		click := func() { move(id, len(selected)) }
+		el := ui.ButtonBase()
+		if slot >= 0 {
+			label = "摘下 " + name
+			tip = label
+			click = func() { move(id, -1) }
+			el = target(el, slot)
+		} else if len(selected) >= 3 {
+			tip = name + " · 拖到上方替换"
+		}
+		el.Label(label).Tooltip(tip).Drag(badgeID(id)).OnClick(click).Style(
+			s.Width(48), s.Height(48), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.Hover(s.Background(colorRowSelectFill)),
+		).Children(func() {
+			if b.URL != "" {
+				netimage.Image(b.URL).Style(s.Width(34), s.Height(34))
+			} else {
+				ui.Text(name).Style(s.FontSize(11), s.SingleLine(true))
+			}
+		})
+	}
+	ui.Row().Style(s.Gap(10)).Children(func() {
+		for slot := range 3 {
+			if slot < len(selected) {
+				badge(selected[slot], slot)
+				continue
+			}
+			target(ui.Box(), slot).Label(fmt.Sprintf("徽章位 %d", slot+1)).Tooltip("拖到这里佩戴").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Icon(iconPlus).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted))
+			})
+		}
+	})
+	target(ui.Row(), -1).Label("可用徽章").Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.Padding(6), s.MinHeight(60), s.Align(s.Center)).Children(func() {
+		available := false
+		for _, id := range owned {
+			if !slices.Contains(selected, id) {
+				available = true
+				badge(id, -1)
+			}
+		}
+		if !available {
+			ui.Text("拖到这里摘下").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		}
+	})
+}
+
 func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	catalog := w.badgeCatalog()
-	ids := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) ([]string, error) { return user.BadgeIDs(ctx) })
+	ids := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) ([]string, error) {
+		owned, err := user.BadgeIDs(ctx)
+		if w.handleSessionExpiry(user, err) {
+			return nil, nil
+		}
+		return owned, err
+	})
 	ui.Errored(func(err error, retry func()) {
 		ui.Text(err.Error())
 		ui.Button("重试").OnClick(retry)
 	}, func() {
 		ui.Loading(func() { ui.Spinner() }, func() {
-			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(10)).Children(func() {
-				ui.Dynamic(func() {
-					badges := ids.Get()
-					if len(badges) == 0 {
-						ui.Text("暂无徽章").Style(s.TextColor(s.Palette.TextMuted))
-						return
-					}
-					icons := catalog.Get()
-					if len(icons) == 0 {
-						ui.Textf("已获得 %d 枚徽章", len(badges))
-						return
-					}
-					selected := displayedBadgeIDs(w.account.base.Get().DisplayedBadges)
-					for _, id := range badges {
-						if b, ok := icons[id]; ok {
-							name := b.Name
-							worn := slices.Contains(selected, id)
-							if worn {
-								name += " · 已佩戴"
-							}
-							netimage.Image(b.URL).Tooltip(name).Style(s.Width(36), s.Height(36), s.When(worn, s.BorderWidth(1), s.BorderColor(s.Palette.Accent), s.Radius(6)))
-						}
-					}
-				})
+			ui.Dynamic(func() {
+				badges := ids.Get()
+				if len(badges) == 0 {
+					ui.Text("暂无徽章").Style(s.TextColor(s.Palette.TextMuted))
+					return
+				}
+				w.renderBadgeSlots(user, badges, catalog.Get())
 			})
 		})
 	})
@@ -482,6 +620,9 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 			busy.Set(true)
 			go func() {
 				err := user.RedeemBadge(ctx, value)
+				if w.handleSessionExpiry(user, err) {
+					return
+				}
 				w.dispatch(func() {
 					if ctx.Err() != nil {
 						return
@@ -592,12 +733,12 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 	a.cancelUpgrade = cancel
 	a.upgrading.Set(true)
 	go func() {
-		defer cancel()
 		next, err := key.UpgradeToLevel(ctx, target)
 		w.dispatch(func() {
+			defer cancel()
 			a.upgrading.Set(false)
 			a.cancelUpgrade = nil
-			if errors.Is(err, context.Canceled) {
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 				return
 			}
 			if err != nil {

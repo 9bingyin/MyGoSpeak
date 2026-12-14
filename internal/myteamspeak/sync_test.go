@@ -94,6 +94,12 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 	if _, err := a.Save(ctx, base, next); err != nil || uploads != 1 {
 		t.Fatalf("retry after acknowledged save: %v, uploads %d", err, uploads)
 	}
+	if err := store.SavePending(a.owner, []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := a.Restore(store); err == nil {
+		t.Fatal("accepted a truncated pending file")
+	}
 	next.Bookmarks[0].Name = "Conflicting edit"
 	if _, err := a.Save(ctx, base, next); err == nil || uploads != 1 {
 		t.Fatal("overwrote a newer remote edit")
@@ -136,6 +142,144 @@ func TestPullDisplayedBadgesAfterTimeout(t *testing.T) {
 			t.Fatalf("redeem: %v, total requests: %d", err, attempts)
 		}
 	})
+}
+
+func TestCachedSyncReplacesOnlyReturnedClasses(t *testing.T) {
+	a, err := (&Account{session: "mock", owner: "alice"}).unlock(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := storage.NewProfileStore(t.TempDir(), nil)
+	old := client.Transport
+	t.Cleanup(func() { client.Transport = old })
+	bookmark := message{}.text(2, "one").add(16, message{}.text(2, "voice.example").text(7, "private").number(22, 0)).text(7, "folder")
+	folder := message{}.text(2, "folder").add(22, message{}.text(1, "Group"))
+	reply := message{}.number(1, 301).text(3, "global").add(2, message{}.text(2, "bm").add(3, message{}.text(1, "one").add(3, a.seal(bookmark))))
+	client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		req := message(raw[1+int(raw[0]):])
+		if reply.str(3) == "updated" && (req.str(3) != "global" || req.all(2)[0].str(2) != "bm") {
+			t.Fatal("missing cached versions")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+	})
+	snap, err := a.Pull(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Cache(store, snap); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := store.LoadCache(a.owner)
+	if err != nil || len(raw) == 0 || bytes.Contains(raw, []byte("private")) || bytes.Contains(raw, []byte("voice.example")) {
+		t.Fatal("missing or unencrypted cache")
+	}
+	other, _ := (&Account{owner: "bob"}).unlock(make([]byte, 32))
+	if err := store.SaveCache(other.owner, raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Cached(store); err == nil {
+		t.Fatal("accepted another account's cache")
+	}
+	cached, err := a.Cached(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply = message{}.number(1, 300).text(3, "global")
+	if same, err := a.Refresh(t.Context(), cached); err != nil || same != cached {
+		t.Fatal("unchanged reply discarded cache")
+	}
+	reply = message{}.number(1, 301).text(3, "updated").add(2, message{}.number(1, folders).text(2, "f").add(3, message{}.text(1, "folder").add(3, a.seal(folder))))
+	updated, err := a.Refresh(t.Context(), cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := updated.Bookmarks; len(b) != 1 || b[0].Folder != "Group" || !b[0].DisableMyTeamSpeak || b[0].ServerPassword != "private" {
+		t.Fatal("partial response lost bookmark data")
+	}
+	reply = message{}.number(1, 301).add(2, message{}.number(1, bookmarks).text(2, "empty"))
+	empty, err := a.Refresh(t.Context(), updated)
+	if err != nil || len(empty.Bookmarks) != 0 || len(updated.Bookmarks) != 1 || empty.Items["one"] != nil {
+		t.Fatal("explicit empty class did not replace previous contents")
+	}
+}
+
+func TestBadgeSyncPreservesPrivateConfig(t *testing.T) {
+	a, err := (&Account{session: "s"}).unlock(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefs := message{}.text(2, "a").number(3, 1).text(4, "token").add(5, message{}.text(3, "secret")).number(80, 7)
+	remote := message{}.text(2, "cfg").text(3, "v1").add(21, prefs)
+	old := client.Transport
+	t.Cleanup(func() { client.Transport = old })
+	client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		var reply message
+		if string(raw[1:1+raw[0]]) == "requestServerItems" {
+			req := message(raw[1+raw[0]:])
+			if req.all(2)[2].str(2) != emptyVersion {
+				t.Fatal("CONFIG must be fetched before patching")
+			}
+			if remote.str(3) != "v1" && req.all(2)[0].str(2) != "bm" {
+				t.Fatal("badge edits discarded unrelated sync versions")
+			}
+		}
+		if string(raw[1:1+raw[0]]) == "synchronizeItems" {
+			req := message(raw[1+raw[0]:])
+			class := req.get(2)
+			item, err := a.open(class.get(3).get(3))
+			if err != nil {
+				return nil, err
+			}
+			if class.num(1) != config || item.str(2) != "cfg" || item.str(5) != remote.str(3) {
+				t.Fatal("wrong CONFIG revision")
+			}
+			remote = item
+			reply = message{}.number(1, 300)
+		} else {
+			reply = message{}.number(1, 301).text(3, "g").add(2, message{}.text(2, "bm")).add(2, message{}.number(1, config).text(2, remote.str(3)).add(3, message{}.text(1, "cfg").add(3, a.seal(remote))))
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+	})
+	base, err := a.Pull(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	save := func(ids string) error {
+		next := base.Profile
+		next.DisplayedBadges = ids
+		updated, err := a.Save(t.Context(), base, next)
+		if err == nil {
+			base = updated
+		}
+		return err
+	}
+	if err := save("a,b,c,d"); err == nil {
+		t.Fatal("accepted four badges")
+	}
+	if err := save("b,a"); err != nil {
+		t.Fatal(err)
+	}
+	if fields := remote.get(21); fields.num(3) != 1 || len(fields.all(2)) != 2 || string(fields.all(2)[0]) != "b" || string(fields.all(2)[1]) != "a" {
+		t.Fatal("wrong display order")
+	}
+	if err := save(""); err != nil {
+		t.Fatal(err)
+	}
+	if fields := remote.get(21); fields.num(3) != 0 || len(fields.all(2)) != 0 || fields.str(4) != "token" || fields.get(5).str(3) != "secret" || fields.num(80) != 7 {
+		t.Fatal("incorrect CONFIG patch")
+	}
+	remote = remote.patch(message{}.add(21, prefs))
+	if err := save("b"); err == nil {
+		t.Fatal("overwrote another device's selection")
+	}
 }
 
 func TestVoiceProfileOnlyPublishesWornBadges(t *testing.T) {

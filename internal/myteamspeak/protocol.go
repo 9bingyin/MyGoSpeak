@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"syscall"
 	"time"
 
@@ -84,14 +85,14 @@ func (m message) numOr(n protowire.Number, fallback uint64) uint64 {
 	return fallback
 }
 
-func (m message) patch(fields message) message {
+func (m message) patch(fields message, remove ...protowire.Number) message {
 	var result message
 	for len(m) > 0 {
 		n, _, size := protowire.ConsumeField(m)
 		if size < 0 {
 			return nil
 		}
-		replace := false
+		replace := slices.Contains(remove, n)
 		for rest := fields; len(rest) > 0; {
 			f, _, length := protowire.ConsumeField(rest)
 			if f == n {

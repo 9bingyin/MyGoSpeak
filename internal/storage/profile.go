@@ -32,8 +32,9 @@ func MyTeamSpeakDisabled(bookmarks []Bookmark, address string) bool {
 }
 
 type Profile struct {
-	Identities []Identity
-	Bookmarks  []Bookmark
+	Identities      []Identity
+	Bookmarks       []Bookmark
+	DisplayedBadges string `json:",omitempty"`
 }
 
 func NewID() string {
@@ -57,11 +58,13 @@ func (p Profile) Identity(id string) (Identity, bool) {
 }
 
 func (p Profile) Equal(other Profile) bool {
-	return slices.Equal(p.Identities, other.Identities) && slices.Equal(p.Bookmarks, other.Bookmarks)
+	return p.DisplayedBadges == other.DisplayedBadges && slices.Equal(p.Identities, other.Identities) && slices.Equal(p.Bookmarks, other.Bookmarks)
 }
 
 func (p Profile) Clone() Profile {
-	return Profile{Identities: slices.Clone(p.Identities), Bookmarks: slices.Clone(p.Bookmarks)}
+	p.Identities = slices.Clone(p.Identities)
+	p.Bookmarks = slices.Clone(p.Bookmarks)
+	return p
 }
 
 type SecretStore interface {
@@ -185,13 +188,27 @@ func (s *ProfileStore) write(p Profile, create bool) error {
 	return writeFile(s.path, data, create)
 }
 
-// Pending edits belong to one account and can only be reopened with its sync key.
-func (s *ProfileStore) pendingPath(owner string) string {
-	return filepath.Join(filepath.Dir(s.path), fmt.Sprintf("pending-%x.dat", sha256.Sum256([]byte(owner))))
+func (s *ProfileStore) accountPath(kind, owner string) string {
+	return filepath.Join(filepath.Dir(s.path), fmt.Sprintf("%s-%x.dat", kind, sha256.Sum256([]byte(owner))))
 }
 
 func (s *ProfileStore) SavePending(owner string, data []byte) error {
-	path := s.pendingPath(owner)
+	return saveAccountFile(s.accountPath("pending", owner), data)
+}
+
+func (s *ProfileStore) LoadPending(owner string) ([]byte, error) {
+	return loadAccountFile(s.accountPath("pending", owner))
+}
+
+func (s *ProfileStore) SaveCache(owner string, data []byte) error {
+	return saveAccountFile(s.accountPath("cloud", owner), data)
+}
+
+func (s *ProfileStore) LoadCache(owner string) ([]byte, error) {
+	return loadAccountFile(s.accountPath("cloud", owner))
+}
+
+func saveAccountFile(path string, data []byte) error {
 	if data == nil {
 		err := os.Remove(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -202,8 +219,8 @@ func (s *ProfileStore) SavePending(owner string, data []byte) error {
 	return writeFileAtomic(path, data)
 }
 
-func (s *ProfileStore) LoadPending(owner string) ([]byte, error) {
-	data, err := os.ReadFile(s.pendingPath(owner))
+func loadAccountFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

@@ -194,9 +194,15 @@ func (w *Window) badgeCatalog() *ui.Signal[map[string]myteamspeak.Badge] {
 			catalog, err := myteamspeak.Badges(w.ctx)
 			w.dispatch(func() {
 				w.loadingBadges = false
-				if err == nil {
-					w.badges.Set(catalog)
+				if err != nil {
+					ui.Current().AddToast(ui.Toast{
+						ID: "badge-catalog", Type: "error", Title: "加载徽章图标失败：" + err.Error(),
+						Action: "重试", OnAction: func() { w.badgeCatalog() },
+					})
+					return
 				}
+				ui.Current().CloseToast("badge-catalog")
+				w.badges.Set(catalog)
 			})
 		}()
 	}
