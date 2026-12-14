@@ -8,11 +8,13 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/i18n"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -57,43 +59,45 @@ type settingsNavItem struct {
 	keywords string
 }
 
-var settingsNavItems = []settingsNavItem{
-	{id: settingsTabAccount, group: "用户", label: "账户", icon: iconAccount, keywords: "myteamspeak 账号 登录 同步 书签"},
-	{id: settingsTabIdentity, group: "用户", label: "身份", icon: iconIdentity, keywords: "安全级别 默认 昵称 唯一标识符 导入 identity"},
-	{id: settingsTabPrivacy, group: "用户", label: "隐私", icon: iconLock, keywords: "共享 真实 系统 平台 客户端 版本 隐藏 上报 privacy platform version"},
-	{
-		id:       settingsTabVoice,
-		group:    "音频与体验",
-		label:    "语音和音频",
-		icon:     iconMic,
-		keywords: "语音 音频 麦克风 扬声器 输入 输出 音量 调试 监听 增益 dB RNNoise DeepFilterNet 3 DFN3 WebRTC 降噪 噪音 抑制 回声 消除 抵消 平衡 响度 voice audio mic speaker LUFS",
-	},
-	{id: settingsTabVideo, group: "音频与体验", label: "视频", icon: iconCamera, keywords: "直播 屏幕共享 硬件加速 编码 解码 H264 HEVC AV1"},
-	{id: settingsTabSounds, group: "音频与体验", label: "提示音", icon: iconMusic, keywords: "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"},
-	{
-		id:       settingsTabAppearance,
-		group:    "音频与体验",
-		label:    "外观",
-		icon:     iconPalette,
-		keywords: "外观 主题 深色 浅色 系统 强调色 配色 theme dark light appearance Catppuccin Latte Frappe Frappé Macchiato Mocha",
-	},
-	{id: settingsTabDebug, group: "应用", label: "调试", icon: iconActivity, keywords: "诊断 连接 网络 日志 音频 降噪 回声 平衡 内存 直播 管线 GC debug logs memory"},
-	{
-		id:       settingsTabAbout,
-		group:    "应用",
-		label:    "关于",
-		icon:     iconInfo,
-		keywords: "关于 版本 MyGoSpeak about version",
-	},
+func settingsNavItems() []settingsNavItem {
+	return []settingsNavItem{
+		{id: settingsTabAccount, group: locales.User(), label: locales.Account(), icon: iconAccount, keywords: locales.AccountSearch()},
+		{id: settingsTabIdentity, group: locales.User(), label: locales.Identity(), icon: iconIdentity, keywords: locales.IdentitySearch()},
+		{id: settingsTabPrivacy, group: locales.User(), label: locales.Privacy(), icon: iconLock, keywords: locales.PrivacySearch()},
+		{
+			id:       settingsTabVoice,
+			group:    locales.Experience(),
+			label:    locales.VoiceAudio(),
+			icon:     iconMic,
+			keywords: locales.VoiceSearch(),
+		},
+		{id: settingsTabVideo, group: locales.Experience(), label: locales.Video(), icon: iconCamera, keywords: locales.VideoSearch()},
+		{id: settingsTabSounds, group: locales.Experience(), label: locales.Sounds(), icon: iconMusic, keywords: locales.SoundsSearch()},
+		{
+			id:       settingsTabAppearance,
+			group:    locales.Experience(),
+			label:    locales.Appearance(),
+			icon:     iconPalette,
+			keywords: locales.AppearanceSearch(),
+		},
+		{id: settingsTabDebug, group: locales.Application(), label: locales.Debug(), icon: iconActivity, keywords: locales.DebugSearch()},
+		{
+			id:       settingsTabAbout,
+			group:    locales.Application(),
+			label:    locales.About(),
+			icon:     iconInfo,
+			keywords: locales.AboutSearch(),
+		},
+	}
 }
 
 func settingsTabTitle(tab string) string {
-	for _, it := range settingsNavItems {
+	for _, it := range settingsNavItems() {
 		if it.id == tab {
 			return it.label
 		}
 	}
-	return "设置"
+	return locales.Settings()
 }
 
 func (w *Window) renderSettingsDialog() {
@@ -103,7 +107,7 @@ func (w *Window) renderSettingsDialog() {
 			s.Enter(s.Background(s.Transparent)), s.Exit(s.Background(s.Transparent)),
 			s.Background(s.RGBA(0, 0, 0, 0.55)),
 		)
-		panel.Label("设置").Style(
+		panel.Label(locales.Settings()).Style(
 			s.Padding(0),
 			s.Width(s.Fill),
 			s.Height(s.Fill),
@@ -140,8 +144,8 @@ func (w *Window) renderSettingsSidebar() {
 		})
 
 		ui.SearchField(w.settings.searchQuery).
-			Placeholder("搜索").
-			Label("搜索设置").
+			Placeholder(locales.Search()).
+			Label(locales.SearchSettings()).
 			Style(
 				s.Width(s.Fill),
 				s.NoShrink(true),
@@ -161,7 +165,7 @@ func (w *Window) renderSettingsSidebar() {
 					items []settingsNavItem
 				}
 				var groups []navGroup
-				for _, item := range settingsNavItems {
+				for _, item := range settingsNavItems() {
 					if q != "" && !strings.Contains(strings.ToLower(item.label+" "+item.keywords), q) {
 						continue
 					}
@@ -172,7 +176,7 @@ func (w *Window) renderSettingsSidebar() {
 				}
 
 				if len(groups) == 0 {
-					ui.Text("无匹配设置项").Style(
+					ui.Text(locales.NoSettings()).Style(
 						s.FontSize(12),
 						s.TextColor(s.Palette.TextMuted),
 						s.Padding(12, 8),
@@ -189,7 +193,7 @@ func (w *Window) renderSettingsSidebar() {
 					})
 				}
 			})
-		}).Label("设置导航").Style(
+		}).Label(locales.SettingsNav()).Style(
 			s.Grow(1),
 			s.Width(s.Fill),
 			s.Background(s.Transparent),
@@ -219,8 +223,8 @@ func (w *Window) renderSettingsContent() {
 			}).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.Grow(1))
 
 			ui.ButtonBase().
-				Label("完成").
-				Tooltip("关闭设置").
+				Label(locales.Done()).
+				Tooltip(locales.CloseSettings()).
 				OnClick(func() { w.settings.open.Set(false) }).
 				Style(
 					s.Width(30),
@@ -250,9 +254,9 @@ func (w *Window) renderSettingsContent() {
 						case settingsTabIdentity:
 							w.renderIdentityTab()
 						case settingsTabPrivacy:
-							renderSettingsSwitchRow("共享系统和客户端版本",
-								"开启后，服务器和其他用户可见。下次手动连接生效。",
-								w.settings.shareClientInfo, "共享真实系统和客户端版本", w.applyClientInfo)
+							renderSettingsSwitchRow(locales.ShareVersion(),
+								locales.ShareVersionHint(),
+								w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
 						case settingsTabVideo:
 							w.renderVideoSettings()
 						case settingsTabSounds:
@@ -274,15 +278,15 @@ func (w *Window) renderSettingsContent() {
 func (w *Window) renderSettingsVoiceTab() {
 	w.refreshQuickAudioDevices()
 	ui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
-		ui.Text("语音").Style(s.FontSize(18), s.FontWeight(s.Semibold))
+		ui.Text(locales.Voice()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
 
 		ui.Box().Style(
 			s.Width(s.Fill),
 			s.Columns(s.Repeat(2, s.Fr(1))),
 			s.Gap(18),
 		).Children(func() {
-			w.renderAudioDevice("麦克风", w.inputDevice, w.settings.inputDB)
-			w.renderAudioDevice("扬声器", w.outputDevice, w.settings.outputDB)
+			w.renderAudioDevice(locales.Microphone(), w.inputDevice, w.settings.inputDB)
+			w.renderAudioDevice(locales.Speakers(), w.outputDevice, w.settings.outputDB)
 		})
 		ui.Dynamic(w.renderMicMonitor)
 	})
@@ -291,21 +295,21 @@ func (w *Window) renderSettingsVoiceTab() {
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-			ui.Text("噪音抑制").Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Medium))
-			ui.Select(w.settings.noiseSuppression, []string{storage.NoiseRNNoise, storage.NoiseDeepFilterNet3, storage.NoiseWebRTC, "关闭"}).
-				Label("降噪算法").OnChange(w.applyAudioSettings).Style(s.Width(184))
+			ui.Text(locales.NoiseSuppression()).Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Medium))
+			ui.SelectNamed(w.settings.noiseSuppression, []string{storage.NoiseRNNoise, storage.NoiseDeepFilterNet3, storage.NoiseWebRTC, storage.NoiseOff}, noiseLabel).
+				Label(locales.Denoiser()).OnChange(w.applyAudioSettings).Style(s.Width(184))
 		})
 
-		renderSettingsSwitchRow("回声抵消", "", w.settings.echoCancellation, "启用回声消除", w.applyAudioSettings)
-		renderSettingsSwitchRow("麦克风自动增益", "先自动调节，再应用手动增益", w.settings.micLeveling, "启用麦克风自动增益", w.applyAudioSettings)
-		renderSettingsSwitchRow("自动平衡成员音量", "不影响立体声共享", w.settings.autoLeveling, "启用自动平衡成员音量", w.applyAudioSettings)
+		renderSettingsSwitchRow(locales.EchoCancellation(), "", w.settings.echoCancellation, locales.EnableEcho(), w.applyAudioSettings)
+		renderSettingsSwitchRow(locales.AutomaticGain(), locales.AutomaticGainHint(), w.settings.micLeveling, locales.EnableGain(), w.applyAudioSettings)
+		renderSettingsSwitchRow(locales.Balance(), locales.BalanceHint(), w.settings.autoLeveling, locales.EnableBalance(), w.applyAudioSettings)
 		ui.Show(func() bool { return w.settings.autoLeveling.Get() || w.settings.micLeveling.Get() }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-				ui.Text("目标响度").Style(s.FontSize(13))
+				ui.Text(locales.TargetLoudness()).Style(s.FontSize(13))
 				ui.StepSlider(w.settings.targetLUFS, storage.MinTargetLUFS, storage.MaxTargetLUFS, 1).
-					Label("目标响度").OnChange(w.applyAudioSettings).Style(s.Grow(1), s.MinWidth(0))
+					Label(locales.TargetLoudness()).OnChange(w.applyAudioSettings).Style(s.Grow(1), s.MinWidth(0))
 				ui.Textf("%.0f LUFS", w.settings.targetLUFS).Style(s.FontFeatures("tnum"), s.FontSize(13))
-				ui.Button("恢复默认").Label("恢复默认响度").OnClick(func() {
+				ui.Button(locales.RestoreDefaults()).Label(locales.ResetLoudness()).OnClick(func() {
 					w.settings.targetLUFS.Set(storage.DefaultTargetLUFS)
 					w.applyAudioSettings()
 				})
@@ -316,29 +320,29 @@ func (w *Window) renderSettingsVoiceTab() {
 
 func noiseLabel(mode string) string {
 	if mode == storage.NoiseOff {
-		return "关闭"
+		return locales.Off()
 	}
 	return mode
 }
 
 func (w *Window) micTestDisabledReason() string {
 	if w.audioService == nil {
-		return "音频引擎不可用"
+		return locales.AudioUnavailable()
 	}
 	var states []string
 	if w.away.Get() {
-		states = append(states, "离开状态")
+		states = append(states, locales.AwayState())
 	}
 	if w.manualMicMuted.Get() {
-		states = append(states, "闭麦")
+		states = append(states, locales.MutedMic())
 	}
 	if w.speakerMuted.Get() {
-		states = append(states, "扬声器静音")
+		states = append(states, locales.MutedSpeaker())
 	}
 	if len(states) == 0 {
 		return ""
 	}
-	return "请先取消" + strings.Join(states, "、")
+	return locales.DisableFirst(i18n.FormatList(i18n.Locale(), states, i18n.ListOptions{}))
 }
 
 func (w *Window) renderMicMonitor() {
@@ -349,14 +353,14 @@ func (w *Window) renderMicMonitor() {
 	active := ui.NewSignal(false)
 	level := ui.NewSignal(-60.0)
 	ui.Row().Style(s.Width(s.Fill), s.Gap(14), s.Align(s.Center)).Children(func() {
-		button := ui.PrimaryButton(func() string { return ternaryString(active.Get(), "停止监听", "麦克风调试") }).Style(s.Width(112))
+		button := ui.PrimaryButton(func() string { return ternaryString(active.Get(), locales.StopMonitor(), locales.TestMic()) }).Style(s.MinWidth(112), s.NoShrink(true))
 		if reason != "" {
 			button.Disabled(true).Tooltip(reason)
 			ui.Text(reason).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.Shrink(1))
 			return
 		}
-		button.Tooltip("只有你能听到，建议戴耳机").OnClick(func() { level.Set(-60); active.Set(!active.Peek()) })
-		ui.Meter(level, -60, 0, &ui.MeterLevels{Warning: -12, Critical: -3}).Label("麦克风电平").Style(s.Grow(1), s.MinWidth(0), s.Height(10))
+		button.Tooltip(locales.MonitorHint()).OnClick(func() { level.Set(-60); active.Set(!active.Peek()) })
+		ui.Meter(level, -60, 0, &ui.MeterLevels{Warning: -12, Critical: -3}).Label(locales.MicLevel()).Style(s.Grow(1), s.MinWidth(0), s.Height(10))
 	})
 	ui.Effect(func() {
 		if !active.Get() {
@@ -377,7 +381,7 @@ func (w *Window) renderMicMonitor() {
 				if ctx.Err() == nil {
 					active.Set(false)
 					level.Set(-60)
-					w.notifyError("麦克风调试失败", err)
+					w.notifyError(locales.MonitorFailed(), err)
 				}
 			})
 		}()
@@ -435,10 +439,10 @@ func (d deviceSelector) activeName() string {
 func defaultDeviceMenuLabel(devices []audioengine.Device) string {
 	for _, d := range devices {
 		if d.IsDefault && strings.TrimSpace(d.Name) != "" {
-			return "默认 - " + d.Name
+			return locales.DefaultDevice(d.Name)
 		}
 	}
-	return "系统默认"
+	return locales.SystemDefault()
 }
 
 func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOption {
@@ -465,7 +469,7 @@ func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOp
 	if !foundSelected {
 		items = append(items, deviceOption{
 			id:    selectedID,
-			label: selectedID + " (当前不可用)",
+			label: locales.DeviceUnavailable(selectedID),
 		})
 	}
 	return items
@@ -477,7 +481,7 @@ func (w *Window) renderAudioDevice(label string, device deviceSelector, volume *
 			ui.Text(label).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 			w.renderDeviceSelect(label, device)
 		})
-		w.renderVolumeSlider(label+"音量", volume)
+		w.renderVolumeSlider(locales.DeviceVolume(label), volume)
 	})
 }
 

@@ -3,7 +3,6 @@ package desktop
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -17,12 +16,13 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 type accountState struct {
 	user          *ui.Signal[*myteamspeak.Account]
 	busy, dirty   *ui.Signal[bool]
-	status        *ui.Signal[string]
+	status        *ui.Signal[func() string]
 	base          *ui.Signal[*myteamspeak.Snapshot]
 	stop          context.CancelFunc
 	stopSync      func()
@@ -38,7 +38,7 @@ func newAccountState() accountState {
 		user:      ui.NewSignal[*myteamspeak.Account](nil),
 		busy:      ui.NewSignal(false),
 		dirty:     ui.NewSignal(false),
-		status:    ui.NewSignal(""),
+		status:    ui.NewSignalFunc[func() string](nil, nil),
 		base:      ui.NewSignal[*myteamspeak.Snapshot](nil),
 		selected:  ui.NewSignal(""),
 		upgrading: ui.NewSignal(false),
@@ -85,7 +85,7 @@ func (w *Window) saveProfile(next storage.Profile) bool {
 	if user == nil {
 		if w.store != nil {
 			if err := w.store.Save(next); err != nil {
-				w.notifyError("保存本地资料失败", err)
+				w.notifyError(locales.SaveProfileFailed(), err)
 				return false
 			}
 		}
@@ -93,7 +93,7 @@ func (w *Window) saveProfile(next storage.Profile) bool {
 		return true
 	}
 	if err := user.Stage(w.store, w.account.base.Peek(), next); err != nil {
-		w.notifyError("保存待同步资料失败", err)
+		w.notifyError(locales.SavePendingFailed(), err)
 		return false
 	}
 	w.showProfile(next, false)
@@ -108,7 +108,7 @@ const accountSecret = "myteamspeak-session"
 func (w *Window) RestoreAccount() {
 	a := &w.account
 	a.busy.Set(true)
-	a.status.Set("")
+	a.status.Set(nil)
 	go func() {
 		data, err := mygo.Secrets.Get(accountSecret)
 		if errors.Is(err, mygo.ErrSecretNotFound) || errors.Is(err, errors.ErrUnsupported) {
@@ -133,7 +133,7 @@ func (w *Window) login(email, password string) {
 		a.stop = nil
 	}
 	a.busy.Set(true)
-	a.status.Set("")
+	a.status.Set(nil)
 	go func() {
 		user, err := myteamspeak.Login(w.ctx, email, password)
 		w.loadAccount(user, err, true)
@@ -146,7 +146,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 	var dirty bool
 	if err == nil {
 		user.SetSessionSaver(func(data []byte) {
-			w.notifyError("保存新会话失败", mygo.Secrets.Set(accountSecret, data))
+			w.notifyError(locales.SaveSessionFailed(), mygo.Secrets.Set(accountSecret, data))
 		})
 		base, profile, err = user.Restore(w.store)
 		dirty = base != nil
@@ -154,13 +154,13 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 	if err == nil && !dirty {
 		var cacheErr error
 		base, cacheErr = user.Cached(w.store)
-		w.notifyError("读取账户缓存失败", cacheErr)
+		w.notifyError(locales.ReadCacheFailed(), cacheErr)
 	}
 	refresh := base != nil
 	if err == nil && !refresh {
 		base, err = user.Pull(w.ctx)
 		if err == nil {
-			w.notifyError("更新账户缓存失败", user.Cache(w.store, base))
+			w.notifyError(locales.UpdateCacheFailed(), user.Cache(w.store, base))
 		}
 	}
 	if err == nil && !dirty {
@@ -176,7 +176,7 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 				w.dispatch(func() {
 					a := &w.account
 					a.busy.Set(false)
-					a.status.Set("网络不可用，稍后自动重试")
+					a.status.Set(locales.OfflineRetry)
 					a.stop = ui.Current().After(time.Minute, w.RestoreAccount)
 				})
 				return
@@ -189,14 +189,14 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 			err = errors.Join(err, saveErr, cleanupErr)
 		}
 		if !fresh && errors.Is(err, myteamspeak.ErrSessionExpired) {
-			w.notifyError("清除账户缓存失败", user.Cache(w.store, nil))
-			w.notifyError("清除过期登录信息失败", mygo.Secrets.Delete(accountSecret))
+			w.notifyError(locales.ClearCacheFailed(), user.Cache(w.store, nil))
+			w.notifyError(locales.ClearExpiredFailed(), mygo.Secrets.Delete(accountSecret))
 		}
-		w.dispatch(func() { w.account.busy.Set(false); w.account.status.Set(err.Error()) })
+		w.dispatch(func() { w.account.busy.Set(false); w.account.status.Set(err.Error) })
 		return
 	}
 	if fresh {
-		w.notifyError("已登录，但系统密钥库无法保存会话", mygo.Secrets.Set(accountSecret, user.SessionData()))
+		w.notifyError(locales.SessionNotSaved(), mygo.Secrets.Set(accountSecret, user.SessionData()))
 	}
 	w.dispatch(func() {
 		a := &w.account
@@ -272,28 +272,28 @@ func (w *Window) syncAccount() {
 				if myteamspeak.IsUnavailable(w.ctx, err) {
 					a.retryUpload = a.dirty.Peek()
 					if a.retryUpload {
-						a.status.Set("修改已加密保存在本机，联网后自动同步")
+						a.status.Set(locales.PendingOffline)
 					} else {
-						a.status.Set("网络不可用，稍后自动同步")
+						a.status.Set(locales.OfflineSync)
 					}
 					return
 				}
 				inAccount := w.settings.open.Peek() && w.settings.activeTab.Peek() == settingsTabAccount
 				if a.dirty.Peek() && !inAccount {
-					a.status.Set("")
-					w.notifyError("同步失败，修改已加密保存在本机", err)
+					a.status.Set(nil)
+					w.notifyError(locales.PendingFailed(), err)
 				} else {
-					a.status.Set(err.Error())
+					a.status.Set(err.Error)
 				}
 				return
 			}
 			current := w.profile.Peek()
-			w.notifyError("更新账户缓存失败", cacheErr)
+			w.notifyError(locales.UpdateCacheFailed(), cacheErr)
 			if save {
 				a.base.Set(updated)
 				if !next.Equal(current) {
 					if err := user.Stage(w.store, updated, current); err != nil {
-						a.status.Set(err.Error())
+						a.status.Set(err.Error)
 						return
 					}
 				} else if cacheErr != nil {
@@ -302,7 +302,7 @@ func (w *Window) syncAccount() {
 					return
 				} else {
 					if err := user.ClearPending(w.store); err != nil {
-						a.status.Set(err.Error())
+						a.status.Set(err.Error)
 						return
 					}
 					a.dirty.Set(false)
@@ -315,7 +315,7 @@ func (w *Window) syncAccount() {
 				return
 			}
 			a.base.Set(updated)
-			a.status.Set("")
+			a.status.Set(nil)
 			if !updated.Profile.Equal(current) {
 				w.showProfile(updated.Profile, false)
 			}
@@ -369,24 +369,24 @@ func (w *Window) endAccount(reason error) {
 			stopSync()
 		}
 		user.SetSessionSaver(nil)
-		w.notifyError("清除账户缓存失败", user.Cache(w.store, nil))
+		w.notifyError(locales.ClearCacheFailed(), user.Cache(w.store, nil))
 		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, mygo.ErrSecretNotFound) {
-			w.notifyError("清除本机登录信息失败", err)
+			w.notifyError(locales.ClearLoginFailed(), err)
 		}
 		if session, ok := w.service.(interface{ ForgetConnection(context.Context) error }); ok {
 			if err := session.ForgetConnection(w.ctx); err != nil {
-				w.notifyError("断开连接失败", err)
+				w.notifyError(locales.DisconnectFailed(), err)
 			}
 		}
 		local, err := w.store.Load()
-		w.notifyError("无法打开本地资料", err)
+		w.notifyError(locales.OpenProfileFailed(), err)
 		w.dispatch(func() {
 			a.user.Set(nil)
 			a.base.Set(nil)
 			if reason != nil {
-				a.status.Set(reason.Error())
+				a.status.Set(reason.Error)
 			} else {
-				a.status.Set("")
+				a.status.Set(nil)
 			}
 			a.dirty.Set(false)
 			a.busy.Set(false)
@@ -398,7 +398,7 @@ func (w *Window) endAccount(reason error) {
 			return
 		}
 		if err := user.Logout(w.ctx); err != nil {
-			w.notifyError("本机已退出，服务器会话注销失败", err)
+			w.notifyError(locales.LogoutFailed(), err)
 		}
 	}()
 }
@@ -410,9 +410,9 @@ func (w *Window) renderAccountTab() {
 			if user == nil {
 				email, password := ui.NewSignal(""), ui.NewSignal("")
 				login := func() { w.login(email.Peek(), password.Peek()); password.Set("") }
-				ui.TextInput(email).Placeholder("电子邮件").Label("电子邮件").Style(s.Width(s.Fill))
-				ui.TextInput(password).Password(true).Placeholder("密码").OnSubmit(login).Label("账户密码").Style(s.Width(s.Fill))
-				ui.PrimaryButton("登录").Disabled(func() bool {
+				ui.TextInput(email).Placeholder(locales.Email()).Label(locales.Email()).Style(s.Width(s.Fill))
+				ui.TextInput(password).Password(true).Placeholder(locales.Password()).OnSubmit(login).Label(locales.AccountPassword()).Style(s.Width(s.Fill))
+				ui.PrimaryButton(locales.SignIn()).Disabled(func() bool {
 					return a.busy.Get() || a.upgrading.Get() || strings.TrimSpace(email.Get()) == "" || password.Get() == ""
 				}).OnClick(login)
 			} else {
@@ -422,38 +422,42 @@ func (w *Window) renderAccountTab() {
 						ui.Text(user.Name).Style(s.FontWeight(s.Semibold))
 						ui.Text(user.Email).Selectable().Style(s.TextColor(s.Palette.TextMuted))
 						if !user.HasVoiceIdentity() {
-							ui.Text("请退出并重新登录，完成语音服务器认证").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+							ui.Text(locales.VoiceAuth()).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
 						}
 					})
-					ui.Button("退出登录").Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.logout)
+					ui.Button(locales.SignOut()).Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.logout)
 				})
 			}
 		})
-		ui.Show(func() bool { return a.status.Get() != "" }, func() { ui.Text(a.status.Get).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted)) })
-		ui.Button("管理账户与双重验证").OnClick(func() {
+		ui.Dynamic(func() {
+			if status := a.status.Get(); status != nil {
+				ui.Text(status).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			}
+		})
+		ui.Button(locales.ManageAccount()).OnClick(func() {
 			if err := mygo.Shell.OpenExternal("https://www.myteamspeak.com/login"); err != nil {
-				w.notifyError("打开账户页面失败", err)
+				w.notifyError(locales.OpenAccountFailed(), err)
 			}
 		})
 	})
-	settingsCard("书签与身份", func() {
+	settingsCard(locales.BookmarksIdentities(), func() {
 		ui.Text(func() string {
 			p := w.profile.Get()
-			source := "本机"
+			source := locales.Local()
 			if a.user.Get() != nil {
 				source = "myTeamSpeak"
 			}
-			return fmt.Sprintf("%s · %d 个书签 · %d 个身份", source, len(p.Bookmarks), len(p.Identities))
+			return locales.ProfileSummary(source, len(p.Bookmarks), len(p.Identities))
 		})
 		ui.Show(func() bool { return a.user.Get() == nil }, func() {
-			ui.Text("登录后使用云端书签和身份，退出后切回本机").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.ProfileScope()).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}, func() {
 			ui.Row().Style(s.Gap(8)).Children(func() {
-				ui.PrimaryButton("立即同步").Disabled(a.busy.Get).OnClick(w.syncAccount)
+				ui.PrimaryButton(locales.SyncNow()).Disabled(a.busy.Get).OnClick(w.syncAccount)
 				ui.Show(a.dirty.Get, func() {
-					ui.Button("放弃未同步的修改").Disabled(a.busy.Get).OnClick(func() {
+					ui.Button(locales.DiscardChanges()).Disabled(a.busy.Get).OnClick(func() {
 						if err := a.user.Peek().ClearPending(w.store); err != nil {
-							w.notifyError("清除待同步资料失败", err)
+							w.notifyError(locales.ClearPendingFailed(), err)
 							return
 						}
 						w.showProfile(a.base.Peek().Profile, true)
@@ -466,7 +470,7 @@ func (w *Window) renderAccountTab() {
 	})
 	ui.DynamicOn(a.user.Get, func(user *myteamspeak.Account) {
 		if user != nil {
-			settingsCard("徽章", func() { w.renderAccountBadges(user) })
+			settingsCard(locales.Badges(), func() { w.renderAccountBadges(user) })
 		}
 	})
 }
@@ -494,7 +498,7 @@ func (w *Window) watchVoiceProfile() {
 		go func() {
 			err := w.service.PublishProfile(ctx, p.gen, p.connection, p.badges, p.matrix)
 			if ctx.Err() == nil && !w.handleSessionExpiry(user, err) {
-				w.notifyError("同步 myTeamSpeak 资料失败", err)
+				w.notifyError(locales.SyncProfileFailed(), err)
 			}
 		}()
 	})
@@ -543,17 +547,17 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 		if name == "" {
 			name = id
 		}
-		label := "佩戴 " + name
+		label := locales.WearBadge(name)
 		tip := label
 		click := func() { move(id, len(selected)) }
 		el := ui.ButtonBase()
 		if slot >= 0 {
-			label = "摘下 " + name
+			label = locales.RemoveBadge(name)
 			tip = label
 			click = func() { move(id, -1) }
 			el = target(el, slot)
 		} else if len(selected) >= 3 {
-			tip = name + " · 拖到上方替换"
+			tip = locales.ReplaceBadge(name)
 		}
 		el.Label(label).Tooltip(tip).Drag(badgeID(id)).OnClick(click).Style(
 			s.Width(48), s.Height(48), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.Hover(s.Background(colorRowSelectFill)),
@@ -571,12 +575,12 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 				badge(selected[slot], slot)
 				continue
 			}
-			target(ui.Box(), slot).Label(fmt.Sprintf("徽章位 %d", slot+1)).Tooltip("拖到这里佩戴").Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			target(ui.Box(), slot).Label(locales.BadgeSlot(slot+1)).Tooltip(locales.DropToWear()).Style(s.Width(48), s.Height(48), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 				ui.Icon(iconPlus).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted))
 			})
 		}
 	})
-	target(ui.Row(), -1).Label("可用徽章").Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.Padding(6), s.MinHeight(60), s.Align(s.Center)).Children(func() {
+	target(ui.Row(), -1).Label(locales.AvailableBadges()).Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.Padding(6), s.MinHeight(60), s.Align(s.Center)).Children(func() {
 		available := false
 		for _, id := range owned {
 			if !slices.Contains(selected, id) {
@@ -585,7 +589,7 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 			}
 		}
 		if !available {
-			ui.Text("拖到这里摘下").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.DropToRemove()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		}
 	})
 }
@@ -601,13 +605,13 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	})
 	ui.Errored(func(err error, retry func()) {
 		ui.Text(err.Error())
-		ui.Button("重试").OnClick(retry)
+		ui.Button(locales.Retry()).OnClick(retry)
 	}, func() {
 		ui.Loading(func() { ui.Spinner() }, func() {
 			ui.Dynamic(func() {
 				badges := ids.Get()
 				if len(badges) == 0 {
-					ui.Text("暂无徽章").Style(s.TextColor(s.Palette.TextMuted))
+					ui.Text(locales.NoBadges()).Style(s.TextColor(s.Palette.TextMuted))
 					return
 				}
 				w.renderBadgeSlots(user, badges, catalog.Get())
@@ -618,8 +622,8 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	ctx, cancel := context.WithCancel(w.ctx)
 	ui.OnCleanup(cancel)
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-		ui.TextInput(code).Placeholder("徽章兑换码").Label("徽章兑换码").Style(s.Grow(1))
-		ui.Button("兑换徽章").Disabled(func() bool { return busy.Get() || strings.TrimSpace(code.Get()) == "" }).OnClick(func() {
+		ui.TextInput(code).Placeholder(locales.BadgeCode()).Label(locales.BadgeCode()).Style(s.Grow(1))
+		ui.Button(locales.RedeemBadge()).Disabled(func() bool { return busy.Get() || strings.TrimSpace(code.Get()) == "" }).OnClick(func() {
 			value := strings.TrimSpace(code.Peek())
 			busy.Set(true)
 			go func() {
@@ -638,9 +642,9 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 					case errors.Is(err, myteamspeak.ErrBadgeUnconfirmed):
 						ui.Current().Toast(err.Error())
 					case myteamspeak.IsUnavailable(ctx, err):
-						w.notifyError("未能确认兑换结果", err)
+						w.notifyError(locales.Unconfirmed(), err)
 					default:
-						w.notifyError("兑换失败", err)
+						w.notifyError(locales.RedeemFailed(), err)
 						return
 					}
 					ui.Refresh(ids)
@@ -652,18 +656,18 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 
 func (w *Window) identitySelect(selected *ui.Signal[string], followDefault bool) {
 	sel := ui.SelectBase(selected)
-	sel.Trigger.Label("选择身份").Style(s.Grow(1), s.MinWidth(0), s.Height(34), s.Align(s.Center), s.Gap(8), s.Padding(0, 10), s.Radius(6), s.Background(colorComposerBg), s.BorderWidth(1), s.BorderColor(colorHairline)).Children(func() {
+	sel.Trigger.Label(locales.SelectIdentity()).Style(s.Grow(1), s.MinWidth(0), s.Height(34), s.Align(s.Center), s.Gap(8), s.Padding(0, 10), s.Radius(6), s.Background(colorComposerBg), s.BorderWidth(1), s.BorderColor(colorHairline)).Children(func() {
 		ui.Icon(iconIdentity).Style(s.FontSize(16))
 		ui.Text(func() string {
 			if followDefault && selected.Get() == "" {
-				return "使用默认身份"
+				return locales.UseDefaultIdentity()
 			}
 			i, ok := w.profile.Get().Identity(selected.Get())
 			if !ok {
-				return "未选择身份"
+				return locales.NoIdentity()
 			}
 			if i.Default {
-				return i.Name + "（默认）"
+				return locales.DefaultIdentity(i.Name)
 			}
 			return i.Name
 		}).Style(s.Grow(1), s.SingleLine(true)).TooltipTruncated()
@@ -676,7 +680,7 @@ func (w *Window) identitySelect(selected *ui.Signal[string], followDefault bool)
 				sel.Item(id).Label(name).Style(s.Width(s.Fill), s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover)), s.Checked(s.Background(colorActiveChannelFill))).Children(func() { ui.Text(name).Style(s.SingleLine(true)) })
 			}
 			if followDefault {
-				option("", "使用默认身份")
+				option("", locales.UseDefaultIdentity())
 			}
 			ui.Dynamic(func() {
 				for _, i := range w.profile.Get().Identities {
@@ -689,19 +693,19 @@ func (w *Window) identitySelect(selected *ui.Signal[string], followDefault bool)
 
 func (w *Window) addIdentity(item storage.Identity, err error) {
 	if err != nil {
-		w.notifyError("添加身份失败", err)
+		w.notifyError(locales.AddIdentityFailed(), err)
 		return
 	}
 	p := w.profile.Peek().Clone()
 	key, err := item.Parse()
 	if err != nil {
-		w.notifyError("读取身份失败", err)
+		w.notifyError(locales.ReadIdentityFailed(), err)
 		return
 	}
 	for _, i := range p.Identities {
 		if other, err := i.Parse(); err == nil && key.PublicKey() == other.PublicKey() {
 			w.account.selected.Set(i.ID)
-			w.notifyError("导入失败", errors.New("该身份已存在"))
+			w.notifyError(locales.ImportFailed(), errors.New(locales.IdentityExists()))
 			return
 		}
 	}
@@ -736,7 +740,7 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 	}
 	key, err := item.Parse()
 	if err != nil {
-		w.notifyError("读取身份失败", err)
+		w.notifyError(locales.ReadIdentityFailed(), err)
 		return
 	}
 	ctx, cancel := context.WithCancel(w.ctx)
@@ -752,7 +756,7 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 				return
 			}
 			if err != nil {
-				w.notifyError("提升安全级别失败", err)
+				w.notifyError(locales.UpgradeFailed(), err)
 				return
 			}
 			w.editIdentity(item.ID, func(i *storage.Identity) {
@@ -766,18 +770,18 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 
 func (w *Window) renderIdentityTab() {
 	a := &w.account
-	settingsCard("身份管理", func() {
+	settingsCard(locales.ManageIdentities(), func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			w.identitySelect(a.selected, false)
-			ui.Button("新建身份").Disabled(a.busy.Get).OnClick(func() {
-				w.addIdentity(storage.NewIdentity(w.ctx, fmt.Sprintf("身份 %d", len(w.profile.Peek().Identities)+1), w.defaultNickname()))
+			ui.Button(locales.NewIdentity()).Disabled(a.busy.Get).OnClick(func() {
+				w.addIdentity(storage.NewIdentity(w.ctx, locales.IdentityNameDefault(len(w.profile.Peek().Identities)+1), w.defaultNickname()))
 			})
 		})
 		ui.Row().Style(s.Gap(8)).Children(func() {
-			ui.Button("从文件导入身份").Disabled(a.busy.Get).OnClick(func() {
-				files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: "导入 TeamSpeak 身份", Filters: []mygo.FileFilter{{Name: "TeamSpeak 身份", Extensions: []string{"ini", "txt"}}}})
+			ui.Button(locales.ImportIdentity()).Disabled(a.busy.Get).OnClick(func() {
+				files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: locales.ImportTeamSpeakIdentity(), Filters: []mygo.FileFilter{{Name: locales.TeamSpeakIdentity(), Extensions: []string{"ini", "txt"}}}})
 				if err != nil {
-					w.notifyError("导入失败", err)
+					w.notifyError(locales.ImportFailed(), err)
 					return
 				}
 				if len(files) > 0 {
@@ -785,17 +789,17 @@ func (w *Window) renderIdentityTab() {
 				}
 			})
 			ui.Show(func() bool { return a.selected.Get() != "" }, func() {
-				ui.Button("导出身份").OnClick(func() {
+				ui.Button(locales.ExportIdentity()).OnClick(func() {
 					i, ok := w.profile.Peek().Identity(a.selected.Peek())
 					if !ok {
 						return
 					}
-					path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Title: "导出身份（包含私钥）", DefaultPath: "identity.ini"})
+					path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Title: locales.ExportPrivateKey(), DefaultPath: "identity.ini"})
 					if err == nil && path != "" {
 						err = i.Export(path)
 					}
 					if err != nil {
-						w.notifyError("导出失败", err)
+						w.notifyError(locales.ExportFailed(), err)
 					}
 				})
 			})
@@ -803,22 +807,22 @@ func (w *Window) renderIdentityTab() {
 	})
 	ui.DynamicOn(func() storage.Identity { i, _ := w.profile.Get().Identity(a.selected.Get()); return i }, func(item storage.Identity) {
 		if item.ID == "" {
-			ui.Text("连接前需新建或导入身份").Style(s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.IdentityRequired()).Style(s.TextColor(s.Palette.TextMuted))
 			return
 		}
 		key, err := item.Parse()
 		if err != nil {
-			ui.Text("无法读取所选身份")
+			ui.Text(locales.IdentityUnreadable())
 			return
 		}
 		name, nick := ui.NewSignal(item.Name), ui.NewSignal(item.Nickname)
-		settingsCard("详细信息", func() {
+		settingsCard(locales.Details(), func() {
 			ui.Form(func() {
-				ui.Field("身份名称", func() { ui.TextInput(name).Style(s.Width(s.Fill)) })
-				ui.Field("昵称", func() { ui.TextInput(nick).Style(s.Width(s.Fill)) })
+				ui.Field(locales.IdentityName(), func() { ui.TextInput(name).Style(s.Width(s.Fill)) })
+				ui.Field(locales.Nickname(), func() { ui.TextInput(nick).Style(s.Width(s.Fill)) })
 			})
 			ui.Row().Style(s.Gap(8)).Children(func() {
-				ui.PrimaryButton("保存").Disabled(func() bool {
+				ui.PrimaryButton(locales.Save()).Disabled(func() bool {
 					return strings.TrimSpace(name.Get()) == "" || name.Get() == item.Name && nick.Get() == item.Nickname
 				}).OnClick(func() {
 					w.editIdentity(item.ID, func(i *storage.Identity) {
@@ -827,33 +831,33 @@ func (w *Window) renderIdentityTab() {
 					}, false)
 				})
 				if !item.Default {
-					ui.Button("设为默认").OnClick(func() { w.editIdentity(item.ID, func(*storage.Identity) {}, true) })
+					ui.Button(locales.MakeDefault()).OnClick(func() { w.editIdentity(item.ID, func(*storage.Identity) {}, true) })
 				}
 			})
 			ui.Divider()
 			level := key.SecurityLevel()
 			target := ui.NewSignal(float64(level))
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-				ui.Textf("安全级别  %d", level).Style(s.Grow(1))
+				ui.Text(locales.SecurityLevel(level)).Style(s.Grow(1))
 				ui.Show(a.upgrading.Get, func() {
 					ui.Spinner()
-					ui.Button("取消提升").OnClick(func() {
+					ui.Button(locales.CancelUpgrade()).OnClick(func() {
 						if a.cancelUpgrade != nil {
 							a.cancelUpgrade()
 						}
 					})
 				}, func() {
-					ui.NumberInput(target, float64(level), identity.MaxSecurityLevel, 1).Label("目标安全级别").Style(s.Width(108))
-					ui.PrimaryButton("提升").Disabled(func() bool { return int(target.Get()) <= level }).OnClick(func() { w.upgradeIdentity(item, int(target.Peek())) })
+					ui.NumberInput(target, float64(level), identity.MaxSecurityLevel, 1).Label(locales.TargetLevel()).Style(s.Width(108))
+					ui.PrimaryButton(locales.Upgrade()).Disabled(func() bool { return int(target.Get()) <= level }).OnClick(func() { w.upgradeIdentity(item, int(target.Peek())) })
 				})
 			})
 			ui.ProgressBar(func() float64 { return float64(level) / max(1, target.Get()) }).Style(s.Width(s.Fill))
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-				ui.Text("唯一标识符").Style(s.Grow(1))
+				ui.Text(locales.UniqueId()).Style(s.Grow(1))
 				ui.Text(string(key.UID(identity.UIDSHA1))).Selectable().Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
-		settingsCard("关联书签", func() {
+		settingsCard(locales.LinkedBookmarks(), func() {
 			ui.Dynamic(func() {
 				count := 0
 				p := w.profile.Get()
@@ -865,7 +869,7 @@ func (w *Window) renderIdentityTab() {
 					}
 				}
 				if count == 0 {
-					ui.Text("暂无关联书签").Style(s.TextColor(s.Palette.TextMuted))
+					ui.Text(locales.NoLinkedBookmarks()).Style(s.TextColor(s.Palette.TextMuted))
 				}
 			})
 		})

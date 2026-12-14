@@ -15,6 +15,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/live"
+	"teamspeak-client/locales"
 )
 
 type videoState struct {
@@ -78,7 +79,7 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 	streams, debug, err := service.Streams(snap.SessionGen, snap.ConnectionID)
 	if err != nil {
 		release()
-		w.notifyError("直播不可用", err)
+		w.notifyError(locales.StreamUnavailable(), err)
 		return
 	}
 	w.stopLive()
@@ -129,7 +130,7 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 			}
 			w.stopLive()
 			if err != nil && !errors.Is(err, context.Canceled) {
-				w.notifyError("直播结束", err)
+				w.notifyError(locales.StreamEnded(), err)
 			}
 		})
 	}()
@@ -138,7 +139,7 @@ func (w *Window) beginLive(config *live.Config, info stream.Info, release func()
 func (w *Window) approveViewer(ctx context.Context, v stream.Viewer) bool {
 	req := &watchRequest{name: v.Nickname, response: make(chan bool, 1)}
 	if req.name == "" {
-		req.name = fmt.Sprintf("用户 %d", v.ClientID)
+		req.name = locales.UserNumber(int(v.ClientID))
 	}
 	w.dispatch(func() {
 		if ctx.Err() != nil || w.video.pending.Peek() != nil {
@@ -165,8 +166,8 @@ func (w *Window) approveViewer(ctx context.Context, v stream.Viewer) bool {
 func (w *Window) renderLiveDialogs() {
 	ui.DialogFor(w.video.picker, func(p *sourcePicker, panel ui.Element) { w.renderSourcePicker(p, panel) })
 	ui.DialogFor(w.video.pending, func(req *watchRequest, panel ui.Element) {
-		panel.Label("观看申请").Style(s.Width(350), s.Gap(18))
-		ui.Text(req.name + " 申请观看直播").Style(s.SingleLine(true))
+		panel.Label(locales.WatchRequest()).Style(s.Width(350), s.Gap(18))
+		ui.Text(locales.RequestFrom(req.name)).Style(s.SingleLine(true))
 		yes := false
 		ui.OnCleanup(func() {
 			select {
@@ -176,8 +177,8 @@ func (w *Window) renderLiveDialogs() {
 		})
 		ui.Row().Style(s.Gap(8)).Children(func() {
 			ui.Spacer()
-			ui.Button("拒绝").OnClick(func() { w.video.pending.Set(nil) })
-			ui.Button("允许").OnClick(func() { yes = true; w.video.pending.Set(nil) })
+			ui.Button(locales.Deny()).OnClick(func() { w.video.pending.Set(nil) })
+			ui.Button(locales.Allow()).OnClick(func() { yes = true; w.video.pending.Set(nil) })
 		})
 	})
 }
@@ -196,13 +197,13 @@ func (w *Window) renderStreamButtons() {
 			}
 			tip := func() string {
 				if !w.snapshot.Get().StreamP2P {
-					return "此服务器不支持 P2P 直播"
+					return locales.NoP2P()
 				}
 				if active() {
-					return "停止直播"
+					return locales.StopStream()
 				}
 				if disabled() {
-					return "请先结束当前直播"
+					return locales.StopFirst()
 				}
 				return label
 			}
@@ -230,8 +231,8 @@ func (w *Window) renderStreamButtons() {
 				)
 			})
 		}
-		button(true, "开启摄像头", iconCameraOff, iconCamera, 1, 12)
-		button(false, "共享屏幕", iconShareScreen, iconScreenStop, 2, -3)
+		button(true, locales.StartCamera(), iconCameraOff, iconCamera, 1, 12)
+		button(false, locales.ShareScreen(), iconShareScreen, iconScreenStop, 2, -3)
 	})
 }
 
@@ -245,10 +246,10 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 		return ""
 	}
 	ui.Show(func() bool { return lookup() != "" }, func() {
-		ui.ButtonBase().Label("观看直播").Tooltip("观看直播").OnClick(func() {
+		ui.ButtonBase().Label(locales.WatchStream()).Tooltip(locales.WatchStream()).OnClick(func() {
 			if current := w.video.current.Peek(); current != nil {
 				if current.publishing && id != w.snapshot.Peek().SelfID {
-					w.notifyError("无法观看", errors.New("请先结束当前直播"))
+					w.notifyError(locales.CannotWatch(), errors.New(locales.StopFirst()))
 					return
 				}
 				if current.publishing {
@@ -267,7 +268,7 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 				}
 			}
 		}).Style(s.Radius(5), s.Background(colorMutedIcon), s.Padding(2, 5), s.NoShrink(true)).Children(func() {
-			ui.Text("直播").Style(s.TextColor(s.Palette.Background), s.FontSize(10), s.FontWeight(s.Semibold))
+			ui.Text(locales.Live()).Style(s.TextColor(s.Palette.Background), s.FontSize(10), s.FontWeight(s.Semibold))
 		})
 	})
 }
@@ -366,7 +367,7 @@ func (w *Window) renderLiveStage() {
 		}, nil)
 
 		stage := ui.Themed(func() *ui.Theme { return darkThemes[w.darkTheme.Get()].theme(w.themeAccent.Get()) })
-		stage.Label("直播画面").OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
+		stage.Label(locales.LiveStage()).OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
 			wake()
 			return false
 		}).Style(
@@ -374,14 +375,14 @@ func (w *Window) renderLiveStage() {
 			s.Overflow(s.Clip), s.Radius(12), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center),
 			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
 		).Children(func() {
-			height := showLivePicture(&session.display, session.publishing, "正在连接直播…")
+			height := showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
 			ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
 				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 0.6)), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
-					ui.Text("直播仍在继续").Style(s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")))
-					ui.Text("已暂停本地预览").Style(s.FontSize(12), s.TextColor(s.Hex("#eeeeee")))
+					ui.Text(locales.StillStreaming()).Style(s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")))
+					ui.Text(locales.PreviewPaused()).Style(s.FontSize(12), s.TextColor(s.Hex("#eeeeee")))
 				})
 			})
-			ui.ButtonBase().Label(func() string { return ternaryString(expanded.Get(), "显示直播控件", "展开直播") }).
+			ui.ButtonBase().Label(func() string { return ternaryString(expanded.Get(), locales.ShowControls(), locales.ExpandStream()) }).
 				OnFocus(func(focused bool) {
 					if focused {
 						wake()
@@ -414,7 +415,7 @@ func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int],
 	}
 	header.Children(func() {
 		if large {
-			viewerButton("返回聊天", iconChevronLeft, collapse)
+			viewerButton(locales.BackToChat(), iconChevronLeft, collapse)
 		}
 		ui.Text(session.title).TooltipTruncated().Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
 		ui.Row().Style(s.NoShrink(true), s.Radius(5), s.Overflow(s.Clip), s.FontWeight(s.Semibold), s.FontSize(12)).Children(func() {
@@ -428,9 +429,9 @@ func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int],
 			})
 			ui.Text(func() string {
 				if session.publishing && !session.ready.Get() {
-					return "准备中"
+					return locales.Preparing()
 				}
-				return "直播"
+				return locales.Live()
 			}).Style(s.Background(s.Hex("#da373c")), s.TextColor(s.Hex("#ffffff")), s.Padding(2, 6))
 		})
 	})
@@ -455,7 +456,7 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 				if session.camera {
 					icon = iconCameraOff
 				}
-				viewerAction("停止直播", w.stopLive).Style(
+				viewerAction(locales.StopStream(), w.stopLive).Style(
 					s.Width(38), s.Radius(8), s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
 				).Children(func() {
 					ui.Icon(icon).Style(s.FontSize(20), s.TextColor(colorOnlineGreen))
@@ -463,20 +464,20 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 			} else {
 				vol := ui.NewSignal(float64(session.display.Volume.Load()))
 				ui.Icon(iconVolume).Style(s.FontSize(16), s.MarginLeft(6))
-				ui.Slider(vol, 0, 150).Label("直播音量").Style(s.Width(84), s.Margin(0, 6)).OnPress(dragging.Set).
+				ui.Slider(vol, 0, 150).Label(locales.StreamVolume()).Style(s.Width(84), s.Margin(0, 6)).OnPress(dragging.Set).
 					OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
-				viewerButton("退出观看", iconClose, w.stopLive)
+				viewerButton(locales.StopWatching(), iconClose, w.stopLive)
 			}
 			if large {
 				ui.DynamicOn(w.video.fullscreen.Get, func(on bool) {
 					if on {
-						viewerButton("退出全屏", iconContract, func() { w.video.fullscreen.Set(false) })
+						viewerButton(locales.ExitFullscreen(), iconContract, func() { w.video.fullscreen.Set(false) })
 					} else {
-						viewerButton("全屏", iconExpand, func() { w.video.fullscreen.Set(true) })
+						viewerButton(locales.Fullscreen(), iconExpand, func() { w.video.fullscreen.Set(true) })
 					}
 				})
 			} else {
-				viewerButton("展开画面", iconExpand, func() { w.video.expanded.Set(true) })
+				viewerButton(locales.ExpandVideo(), iconExpand, func() { w.video.expanded.Set(true) })
 			}
 		})
 	})

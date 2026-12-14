@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"teamspeak-client/locales"
 )
 
 type Bookmark struct {
@@ -121,13 +123,13 @@ func (s *ProfileStore) Load() (profile Profile, loadErr error) {
 	}
 	name, payload, ok := bytes.Cut(data, []byte("\n"))
 	if !ok {
-		return Profile{}, errors.New("本地资料格式错误")
+		return Profile{}, errors.New(locales.BadProfile())
 	}
 	header := string(name)
 	data = payload
 	if header != "local" {
 		if s.secrets == nil || !strings.HasPrefix(header, "profile-") {
-			return Profile{}, errors.New("无法访问系统密钥库")
+			return Profile{}, errors.New(locales.NoKeychain())
 		}
 		if s.keyID != header {
 			key, err := s.secrets.Get(header)
@@ -148,7 +150,7 @@ func (s *ProfileStore) Load() (profile Profile, loadErr error) {
 		return Profile{}, err
 	}
 	if _, ok := p.Identity(""); !ok {
-		return Profile{}, errors.New("本地资料缺少身份")
+		return Profile{}, errors.New(locales.NoLocalIdentity())
 	}
 	return p, nil
 }
@@ -157,7 +159,7 @@ func (s *ProfileStore) Save(p Profile) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.loaded {
-		return errors.New("本地资料尚未成功读取")
+		return errors.New(locales.ProfileNotLoaded())
 	}
 	return s.write(p, false)
 }

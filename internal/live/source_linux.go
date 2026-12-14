@@ -10,6 +10,8 @@ import (
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/randr"
 	"github.com/jezek/xgb/xproto"
+
+	"teamspeak-client/locales"
 )
 
 func Sources(kind stream.Source) ([]Source, error) {
@@ -28,7 +30,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 		return out, nil
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		return []Source{{Kind: kind, Name: "使用系统选择器", Pick: pickPortal}}, nil
+		return []Source{{Kind: kind, Name: locales.SystemPicker(), Pick: pickPortal}}, nil
 	}
 	conn, err := xgb.NewConn()
 	if err != nil {
@@ -42,7 +44,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 				for i, m := range result.Monitors {
 					out = append(out, Source{
 						Kind:    kind,
-						Name:    fmt.Sprintf("屏幕 %d", i+1),
+						Name:    locales.ScreenNumber(i + 1),
 						CapKind: "x11_screen",
 						Target:  fmt.Sprintf("%d,%d,%d,%d", int(m.X), int(m.Y), int(m.Width), int(m.Height)),
 					})
@@ -50,7 +52,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 			}
 		}
 		if len(out) == 0 {
-			out = append(out, Source{Kind: kind, Name: "屏幕", CapKind: "x11_screen", Target: ""})
+			out = append(out, Source{Kind: kind, Name: locales.Screen(), CapKind: "x11_screen", Target: ""})
 		}
 		return out, nil
 	}

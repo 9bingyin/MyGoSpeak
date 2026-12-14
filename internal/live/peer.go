@@ -15,6 +15,8 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
+
+	"teamspeak-client/locales"
 )
 
 func videoCodec(codec string) webrtc.RTPCodecCapability {
@@ -137,7 +139,7 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 				}
 			}
 		case webrtc.PeerConnectionStateFailed:
-			cancel(errors.New("无法建立 P2P 连接"))
+			cancel(errors.New(locales.P2pFailed()))
 		}
 	}
 	pc.OnConnectionStateChange(observe)
@@ -190,9 +192,9 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 			if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 				log.printf("timeout after 30s: signaling=%s gathering=%s ice=%s peer=%s", pc.SignalingState(), pc.ICEGatheringState(), pc.ICEConnectionState(), pc.ConnectionState())
 				if pc.RemoteDescription() == nil {
-					return errors.New("直播连接超时，未收到对方的 SDP 应答")
+					return errors.New(locales.SdpTimeout())
 				}
-				return errors.New("直播连接超时，P2P 连接未建立")
+				return errors.New(locales.P2pTimeout())
 			}
 		case c := <-local:
 			log.candidate("send", c)
@@ -316,7 +318,7 @@ func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 		}
 	}
 	if len(codecs) == 0 {
-		return errors.New("未找到可用的视频解码器")
+		return errors.New(locales.NoDecoder())
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -407,7 +409,7 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 		}
 	}
 	if !hasVideo {
-		return "", errors.New("对方未提供兼容的 H.264、HEVC 或 AV1 视频")
+		return "", errors.New(locales.NoCompatibleVideo())
 	}
 	if err := pc.SetLocalDescription(desc); err != nil {
 		return "", err
@@ -423,7 +425,7 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
 	defer d.pending.Store(nil)
 	if len(decoders) == 0 {
-		return fmt.Errorf("no %s video decoder available", codec)
+		return errors.New(locales.NoVideoDecoder(codec))
 	}
 
 	wp, err := spawnWorker(nil, "watch-"+codec)

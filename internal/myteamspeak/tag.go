@@ -5,11 +5,12 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
+
+	"teamspeak-client/locales"
 )
 
 // UserTag uses the service-issued public identifier token, never the login session.
@@ -43,7 +44,7 @@ func userTag(ctx context.Context, session, matrix string) (string, error) {
 			continue
 		}
 		if tag != "" || entry.str(2) != matrix {
-			return "", errors.New("账户的聊天标识不匹配")
+			return "", errors.New(locales.ChatMismatch())
 		}
 		tag = entry.str(1)
 	}
@@ -51,7 +52,7 @@ func userTag(ctx context.Context, session, matrix string) (string, error) {
 		return "", nil
 	}
 	if strings.IndexFunc(tag, unicode.IsControl) >= 0 || len([]rune(tag)) > 100 {
-		return "", errors.New("账户的聊天标识无效")
+		return "", errors.New(locales.BadChatId())
 	}
 	reply, err = call(ctx, "tschat", "requestSignedAllowedIdentifierList", request)
 	if err != nil {
@@ -65,7 +66,7 @@ func userTag(ctx context.Context, session, matrix string) (string, error) {
 	token := reply.get(1)
 	if len(token) > 8192 || !token.valid() || len(token.get(1)) != ed25519.SignatureSize || len(token.get(2)) == 0 || token.num(3) == 0 ||
 		!slices.ContainsFunc(token.get(4).all(1), func(id message) bool { return string(id) == tag }) {
-		return "", errors.New("未取得用户标签的有效签名")
+		return "", errors.New(locales.NoTagSignature())
 	}
 	data, err := json.Marshal(struct {
 		Token   []byte `json:"myts_token"`
@@ -76,7 +77,7 @@ func userTag(ctx context.Context, session, matrix string) (string, error) {
 		return "", err
 	}
 	if len(data) > 1024 {
-		return "", errors.New("用户标签过长")
+		return "", errors.New(locales.TagTooLong())
 	}
 	return string(data), nil
 }
@@ -88,6 +89,6 @@ func chatStatus(status message) error {
 	case 5:
 		return ErrSessionExpired
 	default:
-		return fmt.Errorf("读取用户标签失败（%d）", code)
+		return errors.New(locales.TagCode(int(code)))
 	}
 }

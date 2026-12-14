@@ -8,6 +8,8 @@ import (
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+
+	"teamspeak-client/locales"
 )
 
 // A client ID can be reused after a leave or an automatic reconnect.
@@ -17,13 +19,13 @@ type MemberTarget struct {
 	UID                 ts.UID
 }
 
-type MemberAction string
+type MemberAction int
 
 const (
-	Poke        MemberAction = "戳一下"
-	KickChannel MemberAction = "踢出频道"
-	KickServer  MemberAction = "踢出服务器"
-	BanServer   MemberAction = "从服务器封禁"
+	Poke MemberAction = iota + 1
+	KickChannel
+	KickServer
+	BanServer
 )
 
 func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
@@ -36,7 +38,7 @@ func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 	}
 	member, ok := cli.View().Client(target.ID)
 	if !ok || member.UID == nil || *member.UID != target.UID || target.UID == "" {
-		return nil, errors.New("成员已离开，请重新选择")
+		return nil, errors.New(locales.MemberGone())
 	}
 	return cli, nil
 }
@@ -110,7 +112,7 @@ func (s *Session) ActOnMember(ctx context.Context, target MemberTarget, action M
 		return err
 	}
 	if target.ID == cli.ClientID() {
-		return errors.New("无法对自己执行此操作")
+		return errors.New(locales.CannotTargetSelf())
 	}
 	switch action {
 	case Poke:

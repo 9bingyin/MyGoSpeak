@@ -15,6 +15,7 @@ import (
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 type avatarSource struct {
@@ -196,8 +197,8 @@ func (w *Window) badgeCatalog() *ui.Signal[map[string]myteamspeak.Badge] {
 				w.loadingBadges = false
 				if err != nil {
 					ui.Current().AddToast(ui.Toast{
-						ID: "badge-catalog", Type: "error", Title: "加载徽章图标失败：" + err.Error(),
-						Action: "重试", OnAction: func() { w.badgeCatalog() },
+						ID: "badge-catalog", Type: "error", Title: locales.BadgeIconsFailed(err.Error()),
+						Action: locales.Retry(), OnAction: func() { w.badgeCatalog() },
 					})
 					return
 				}

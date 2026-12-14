@@ -17,6 +17,7 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 type draftImage struct {
@@ -25,9 +26,9 @@ type draftImage struct {
 }
 
 func (w *Window) chooseImage() {
-	files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: "选择图片", Filters: []mygo.FileFilter{{Name: "图片", Extensions: []string{"png", "jpg", "jpeg", "gif", "webp"}}}})
+	files, err := mygo.Dialog.Open(mygo.OpenDialogOptions{Title: locales.ChooseImage(), Filters: []mygo.FileFilter{{Name: locales.Image(), Extensions: []string{"png", "jpg", "jpeg", "gif", "webp"}}}})
 	if err != nil {
-		w.notifyError("选择图片失败", err)
+		w.notifyError(locales.ChooseImageFailed(), err)
 		return
 	}
 	if len(files) > 0 {
@@ -80,7 +81,7 @@ func (w *Window) prepareImage(path string, data []byte) {
 			w.cancelImage = nil
 			w.imageBusy.Set(false)
 			if err != nil {
-				w.notifyError("读取图片失败", err)
+				w.notifyError(locales.ReadImageFailed(), err)
 				return
 			}
 			w.draftImage.Set(&draft)
@@ -120,7 +121,7 @@ func (w *Window) sendImage(snap teamspeak.ServerSnapshot, draft *draftImage) {
 			if err != nil {
 				image.Account = nil
 				draft.upload = image
-				w.notifyError("发送图片失败", err)
+				w.notifyError(locales.SendImageFailed(), err)
 				return
 			}
 			w.draftImage.Set(nil)
@@ -136,12 +137,12 @@ func (w *Window) renderComposer() {
 	hasContent := func() bool { return w.draftImage.Get() != nil || strings.TrimSpace(w.composerText.Get()) != "" }
 	placeholder := func() string {
 		if w.snapshot.Get().Status != ts.StatusConnected {
-			return "连接后才能发送消息"
+			return locales.ConnectToSend()
 		}
 		if w.draftImage.Get() != nil {
-			return "添加评论"
+			return locales.AddComment()
 		}
-		return "发送消息"
+		return locales.SendMessage()
 	}
 	ui.Box().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12, 10, 12)).Children(func() {
 		ui.Column().Style(
@@ -156,7 +157,7 @@ func (w *Window) renderComposer() {
 				}
 				ui.Box().Style(s.Width(132), s.Height(120), s.Margin(10, 0, 0, 12), s.Radius(8), s.Overflow(s.Clip), s.Background(colorRowSelectFill)).Children(func() {
 					ui.Image(draft.preview).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
-					ui.ButtonBase().Label("移除图片").OnClick(w.clearImage).Style(
+					ui.ButtonBase().Label(locales.RemoveImage()).OnClick(w.clearImage).Style(
 						s.Position(s.Absolute), s.Top(4), s.Right(4),
 						s.Width(24), s.Height(24), s.Radius(12),
 						s.Align(s.Center), s.Justify(s.Center), s.Background(s.RGBA(0, 0, 0, 0.65)),
@@ -169,16 +170,16 @@ func (w *Window) renderComposer() {
 					OnPaste(w.pasteImage).
 					OnSubmit(w.sendCurrentMessage).
 					Disabled(func() bool { return w.snapshot.Get().Status != ts.StatusConnected }).
-					Label("发送消息").FocusRing(false).
+					Label(locales.SendMessage()).FocusRing(false).
 					Style(s.Grow(1), s.MinWidth(0), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0), s.FontSize(13.5))
 				ui.Show(w.imageBusy.Get, func() { ui.Spinner() }, func() {
-					ui.ButtonBase().Label("选择图片").Tooltip("选择图片").
+					ui.ButtonBase().Label(locales.ChooseImage()).Tooltip(locales.ChooseImage()).
 						Disabled(func() bool { return !canSend() }).OnClick(w.chooseImage).
 						Style(chatButtonStyle...).Children(func() {
 						ui.Icon(iconPaperclip).Style(s.FontSize(17), s.TextColor(s.Palette.TextMuted))
 					})
 				})
-				ui.ButtonBase().Label("发送").Tooltip("发送 (Enter)").
+				ui.ButtonBase().Label(locales.Send()).Tooltip(locales.SendEnter()).
 					Disabled(func() bool { return !canSend() || !hasContent() }).
 					OnClick(w.sendCurrentMessage).Style(chatButtonStyle...).Children(func() {
 					ui.Icon(iconSend).Style(s.FontSize(18), s.TextColor(func() s.Color {

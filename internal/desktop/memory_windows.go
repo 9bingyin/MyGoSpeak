@@ -5,9 +5,11 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"teamspeak-client/locales"
 )
 
-const processDetailLabel = "私有工作集"
+var processDetailLabel = locales.PrivateMemory
 
 var getProcessMemoryInfo = windows.NewLazySystemDLL("kernel32.dll").NewProc("K32GetProcessMemoryInfo")
 

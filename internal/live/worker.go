@@ -14,9 +14,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/i18n"
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/liveengine"
+	"teamspeak-client/locales"
 )
 
 const MediaWorkerArg = "--media-worker"
@@ -45,6 +47,7 @@ func startWorker(extraFD *os.File, label string, preview *os.File, log DebugLog)
 		return nil, err
 	}
 	cmd := exec.Command(exe, MediaWorkerArg)
+	cmd.Env = append(os.Environ(), "MYGO_LOCALE="+i18n.Locale())
 	configureWorkerCmd(cmd, extraFD)
 	var previewFD uintptr
 	if preview != nil {
@@ -453,7 +456,7 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 			}
 			deadline = time.Time{}
 		} else if !deadline.IsZero() && time.Now().After(deadline) {
-			return errors.New("预览未收到画面")
+			return errors.New(locales.NoPreview())
 		}
 		select {
 		case <-stop:
@@ -558,10 +561,10 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 			count++
 		} else if now.Sub(lastCapture) > 5*time.Second {
 			if current == nil {
-				return errors.New("未收到采集画面，请确认共享来源可见且已授权")
+				return errors.New(locales.NoCapture())
 			}
 			if isCamera(req.CapKind) {
-				return errors.New("摄像头连续 5 秒未返回画面")
+				return errors.New(locales.CameraTimeout())
 			}
 		}
 		// A still desktop still needs a frame when a viewer requests an IDR.
@@ -837,7 +840,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		if cause != nil {
 			return cause
 		}
-		return fmt.Errorf("no %s video decoder available", req.Codec)
+		return errors.New(locales.NoVideoDecoder(req.Codec))
 	}
 
 	defer func() {
@@ -892,7 +895,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 			sendLog("decoder=%s stalled, switching fallback", req.Decoders[decIdx-1])
 			if err == nil {
-				err = errors.New("video decoder stalled")
+				err = errors.New(locales.DecoderStalled())
 			}
 			if err := openNext(err); err != nil {
 				out.sendError(err)

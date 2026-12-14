@@ -2,9 +2,15 @@ package desktop
 
 import (
 	"cmp"
+	"slices"
 
+	"github.com/egoist/mygo"
+
+	"github.com/egoist/mygo/i18n"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"teamspeak-client/locales"
 )
 
 type themePreset struct {
@@ -95,14 +101,24 @@ func (w *Window) applyTheme() {
 }
 
 func (w *Window) renderSettingsAppearanceTab() {
+	tags := []string{"", "zh-Hans", "en"}
+	var chosen string
+	if mygo.App.IsReady() {
+		chosen = mygo.App.ChosenLocale()
+	}
+	language := ui.NewSignal(max(0, slices.Index(tags, chosen)))
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		ui.Text("外观模式").Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.Segmented(w.themeMode, "跟随系统", "深色", "浅色")
+		ui.Text(locales.Language()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+		ui.Segmented(language, locales.System(), i18n.Autonym(tags[1]), i18n.Autonym(tags[2])).OnChange(func() { mygo.App.SetLocale(tags[language.Peek()]) })
 	})
-	w.renderThemeChoices("浅色主题", w.lightTheme, lightThemes)
-	w.renderThemeChoices("深色主题", w.darkTheme, darkThemes)
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+		ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+		ui.Segmented(w.themeMode, locales.System(), locales.Dark(), locales.Light())
+	})
+	w.renderThemeChoices(locales.LightTheme(), w.lightTheme, lightThemes)
+	w.renderThemeChoices(locales.DarkTheme(), w.darkTheme, darkThemes)
 	ui.Show(func() bool { return w.lightTheme.Get() != 0 || w.darkTheme.Get() != 0 }, func() {
-		settingsCard("Catppuccin 强调色", func() {
+		settingsCard(locales.AccentColor(), func() {
 			palette := ui.NewMemo(func() *themePreset {
 				light, dark := &lightThemes[w.lightTheme.Get()], &darkThemes[w.darkTheme.Get()]
 				if dark.colors != nil && (ui.Current().Theme().Dark || light.colors == nil) {
@@ -111,7 +127,7 @@ func (w *Window) renderSettingsAppearanceTab() {
 				return light
 			})
 			accents := ui.SegmentedBase(w.themeAccent)
-			accents.Group.Label("强调色").Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Wrap(true), s.Gap(9)).Children(func() {
+			accents.Group.Label(locales.Accent()).Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Wrap(true), s.Gap(9)).Children(func() {
 				for _, name := range accentNames {
 					accents.Segment().Label(name).Tooltip(name).Style(
 						s.Width(32), s.Height(32), s.Radius(16), s.Padding(3), s.BorderWidth(2), s.BorderColor(s.Transparent), controlMotion,
@@ -133,13 +149,13 @@ func (w *Window) renderThemeChoices(title string, selected *ui.Signal[int], them
 		ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
 			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 			ui.Show(func() bool { return ui.Current().Theme().Dark == themes[0].base.Dark }, func() {
-				ui.Text("使用中").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(locales.InUse()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 		cards := ui.SegmentedBase(selected)
 		cards.Group.Label(title).Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Wrap(true), s.Gap(12)).Children(func() {
 			for i, preset := range themes {
-				name := cmp.Or(preset.name, "默认")
+				name := cmp.Or(preset.name, locales.Default())
 				cards.Segment().Label(title+" "+name).Style(
 					s.Direction(s.Vertical), s.Align(s.Center), s.Gap(6), s.Radius(10), controlMotion,
 					s.TextColor(s.Palette.TextMuted), s.Hover(s.Y(-1), s.TextColor(s.Palette.Text)), s.Pressed(s.Scale(0.98)),

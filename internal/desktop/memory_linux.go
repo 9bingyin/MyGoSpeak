@@ -4,9 +4,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"teamspeak-client/locales"
 )
 
-const processDetailLabel = "匿名常驻"
+var processDetailLabel = locales.AnonymousMemory
 
 func processMemory(pid int) (resident, anonymous uint64) {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")

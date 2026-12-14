@@ -14,6 +14,7 @@ import (
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 type workspaceMode uint8
@@ -82,7 +83,7 @@ func (w *Window) renderUnifiedToolbar() {
 
 		ui.Spacer()
 	}).
-		Label("主工具栏").
+		Label(locales.Toolbar()).
 		Style(
 			s.Width(s.Fill),
 			s.Height(TopBarHeight),
@@ -108,9 +109,9 @@ func (w *Window) renderAppAudioPopover() {
 		s.Align(s.Stretch),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-			ui.Text("共享应用音频").Style(s.FontSize(13), s.FontWeight(s.Semibold))
+			ui.Text(locales.ShareAppAudio()).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 			ui.Spacer()
-			ui.Button("刷新").
+			ui.Button(locales.Refresh()).
 				Disabled(w.appAudio.loading).
 				OnClick(w.refreshAppAudioList).
 				Style(s.FontSize(12), s.Padding(4, 8))
@@ -122,15 +123,15 @@ func (w *Window) renderAppAudioPopover() {
 			apps := w.appAudio.apps.Get()
 
 			if loading && len(apps) == 0 {
-				ui.Text("正在查找应用…").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				ui.Text(locales.FindingApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
 				return
 			}
 			if loadErr != "" {
-				ui.Text("读取应用列表失败："+loadErr).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Padding(8, 2))
+				ui.Text(locales.AppsFailed(loadErr)).Style(s.FontSize(12), s.TextColor(s.Palette.Danger), s.Padding(8, 2))
 				return
 			}
 			if len(apps) == 0 {
-				ui.Text("没有可共享的应用音频").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				ui.Text(locales.NoApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
 				return
 			}
 
@@ -174,7 +175,7 @@ func (w *Window) renderAppAudioPopover() {
 									)
 									ui.Text(app.Name).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
 									ui.Show(selected, func() {
-										ui.Text("共享中").Style(s.FontSize(11), s.TextColor(s.Palette.Accent), s.NoShrink(true))
+										ui.Text(locales.Sharing()).Style(s.FontSize(11), s.TextColor(s.Palette.Accent), s.NoShrink(true))
 									})
 								})
 							})
@@ -185,28 +186,28 @@ func (w *Window) renderAppAudioPopover() {
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Stretch)).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.Text("应用音量").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(locales.AppVolume()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Spacer()
 				ui.Text(func() string {
 					return fmt.Sprintf("%d%%", int(math.Round(w.appAudio.volume.Get()*100)))
 				}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Slider(w.appAudio.volume, 0, 1).
-				Label("应用音量").
+				Label(locales.AppVolume()).
 				OnChange(w.applyAudioSettings).
 				Style(s.Width(s.Fill))
 		})
 
 		ui.Show(func() bool { return w.snapshot.Get().Status != ts.StatusConnected }, func() {
-			ui.Text("连接服务器后才能共享").Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.ConnectToShare()).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		}, func() {
 			ui.Show(func() bool { return w.outgoingMuted() && w.appAudio.activeID.Get() != "" }, func() {
-				ui.Text("闭麦或离开时，共享音频也会静音").Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
+				ui.Text(locales.ShareMuteHint()).Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
 			})
 		})
 
 		ui.Show(func() bool { return w.appAudio.activeID.Get() != "" }, func() {
-			ui.Button("停止共享").
+			ui.Button(locales.StopSharing()).
 				Disabled(w.appAudio.busy).
 				OnClick(w.stopAppAudio).
 				Style(s.Width(s.Fill))
@@ -227,11 +228,11 @@ func (w *Window) renderConnectionBanner() {
 			s.BorderColor(colorHairline),
 		).Children(func() {
 			ui.Spinner()
-			ui.Text("正在重连…").Style(s.FontSize(12), s.NoShrink(true))
+			ui.Text(locales.Reconnecting()).Style(s.FontSize(12), s.NoShrink(true))
 
 			ui.Spacer()
-			ui.Button("连接日志").OnClick(w.openConnectionLogs).Style(s.FontSize(11), s.Padding(3, 8), s.NoShrink(true))
-			ui.Button("取消").
+			ui.Button(locales.ConnectionLogs()).OnClick(w.openConnectionLogs).Style(s.FontSize(11), s.Padding(3, 8), s.NoShrink(true))
+			ui.Button(locales.Cancel()).
 				OnClick(w.disconnect).
 				Style(s.FontSize(11), s.Padding(3, 8), s.NoShrink(true))
 		})
@@ -246,7 +247,7 @@ func (w *Window) renderConnectingState() {
 		target = bookmarkDisplayName(*bm)
 	}
 	if target == "" {
-		target = "服务器"
+		target = locales.Server()
 	}
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Padding(24)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.MaxWidth(400), s.Align(s.Center), s.Padding(28, 24), s.Radius(16), s.Background(colorElevatedBg), s.Gap(18)).Children(func() {
@@ -256,7 +257,7 @@ func (w *Window) renderConnectingState() {
 				ui.Image(iconDefaultServer).Style(s.Width(48), s.Height(48))
 			}
 			ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5)).Children(func() {
-				ui.Text("正在连接到 "+target).TooltipTruncated().Style(s.MaxWidth(s.Percent(100)), s.SingleLine(true), s.FontSize(17), s.FontWeight(s.Semibold))
+				ui.Text(locales.ConnectingTo(target)).TooltipTruncated().Style(s.MaxWidth(s.Percent(100)), s.SingleLine(true), s.FontSize(17), s.FontWeight(s.Semibold))
 				if snap.Address != "" && target != snap.Address {
 					ui.Text(snap.Address).TooltipTruncated().Style(s.MaxWidth(s.Percent(100)), s.SingleLine(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				}
@@ -269,17 +270,17 @@ func (w *Window) renderConnectingState() {
 						last := logs[len(logs)-1].Line
 						switch {
 						case strings.Contains(last, "tsdns"), strings.Contains(last, "dns srv"):
-							return "正在解析服务器地址"
+							return locales.Resolving()
 						case strings.Contains(last, "clientinit"), strings.Contains(last, "crypto negotiation"), strings.Contains(last, "initivexpand2"):
-							return "正在验证身份"
+							return locales.Authenticating()
 						}
 					}
-					return "正在建立连接"
+					return locales.Establishing()
 				}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 			})
 			ui.Row().Style(s.Gap(10)).Children(func() {
-				ui.Button("连接日志").OnClick(w.openConnectionLogs)
-				ui.Button("取消").OnClick(w.disconnect)
+				ui.Button(locales.ConnectionLogs()).OnClick(w.openConnectionLogs)
+				ui.Button(locales.Cancel()).OnClick(w.disconnect)
 			})
 		})
 	})
@@ -307,63 +308,65 @@ func (w *Window) renderWelcomeState() {
 					s.BorderColor(colorHairline),
 				).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-						ui.Text("快速连接").Style(s.Grow(1), s.MinWidth(0), s.FontSize(16), s.FontWeight(s.Semibold))
-						ui.Button("连接服务器").
-							Tooltip("设置密码和默认频道").
+						ui.Text(locales.QuickConnect()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(16), s.FontWeight(s.Semibold))
+						ui.Button(locales.ConnectServer()).
+							Tooltip(locales.SetPassword()).
 							OnClick(func() { w.openConnectDialog(nil) }).
 							Style(s.NoShrink(true), s.FontSize(12.5))
 					})
 
-					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 						ui.TextInput(w.quickAddress).
-							Placeholder("服务器地址（可含端口）").
+							Placeholder(locales.AddressWithPort()).
 							OnSubmit(w.submitQuickConnect).
-							Label("服务器地址").
-							Style(s.Grow(1))
+							Label(locales.ServerAddress()).
+							Style(s.Basis(200), s.Grow(1))
 
-						ui.TextInput(w.quickNickname).
-							Placeholder("昵称").
-							OnSubmit(w.submitQuickConnect).
-							Label("昵称").
-							Style(s.Width(156), s.NoShrink(true))
+						ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Width(260), s.MaxWidth(s.Fill)).Children(func() {
+							ui.TextInput(w.quickNickname).
+								Placeholder(locales.Nickname()).
+								OnSubmit(w.submitQuickConnect).
+								Label(locales.Nickname()).
+								Style(s.Grow(1), s.MinWidth(0))
 
-						ui.PrimaryButton("").
-							Label("快速连接").
-							Tooltip("立即连接 (Enter)").
-							Disabled(func() bool { return strings.TrimSpace(w.quickAddress.Get()) == "" }).
-							OnClick(w.submitQuickConnect).
-							Style(
-								s.Height(34),
-								s.Padding(0, 14),
-								s.Radius(8),
-								s.NoShrink(true),
-							).
-							Children(func() {
-								ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
-									ui.Text("连接").Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
-									ui.Icon(iconArrowRight).Style(s.FontSize(14), s.TextColor(s.Palette.AccentText))
+							ui.PrimaryButton("").
+								Label(locales.QuickConnect()).
+								Tooltip(locales.ConnectEnter()).
+								Disabled(func() bool { return strings.TrimSpace(w.quickAddress.Get()) == "" }).
+								OnClick(w.submitQuickConnect).
+								Style(
+									s.Height(34),
+									s.Padding(0, 14),
+									s.Radius(8),
+									s.NoShrink(true),
+								).
+								Children(func() {
+									ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+										ui.Text(locales.Connect()).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(s.Palette.AccentText))
+										ui.Icon(iconArrowRight).Style(s.FontSize(14), s.TextColor(s.Palette.AccentText))
+									})
 								})
-							})
+						})
 					})
 				})
 
 				ui.Show(func() bool { return w.snapshot.Get().LastError != "" }, func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(12, 14), s.Gap(12), s.Radius(10), s.Background(colorDangerSurface)).Children(func() {
-						ui.Text(func() string { return "连接失败：" + w.snapshot.Get().LastError }).Selectable().Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.TextColor(s.Palette.Danger))
-						ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) > 0 }, func() { ui.Button("连接日志").OnClick(w.openConnectionLogs).Style(s.NoShrink(true)) })
+						ui.Text(func() string { return locales.ConnectionError(w.snapshot.Get().LastError) }).Selectable().Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.TextColor(s.Palette.Danger))
+						ui.Show(func() bool { return len(w.snapshot.Get().ConnectLogs) > 0 }, func() { ui.Button(locales.ConnectionLogs()).OnClick(w.openConnectionLogs).Style(s.NoShrink(true)) })
 					})
 				})
 
 				ui.Column().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text("已保存的服务器").Style(s.FontSize(14), s.FontWeight(s.Semibold))
+						ui.Text(locales.SavedServers()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
 							ui.Badge(func() string {
 								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
 							}).Style(s.FontFeatures("tnum"))
 						})
 						ui.Spacer()
-						ui.Button("新建书签").
+						ui.Button(locales.NewBookmark()).
 							OnClick(func() { w.openConnectDialog(nil) }).
 							Style(s.FontSize(12), s.Padding(4, 10))
 					})
@@ -389,7 +392,7 @@ func (w *Window) renderWelcomeState() {
 							).Children(func() {
 								ui.Icon(iconServer).Style(s.FontSize(20), s.TextColor(s.Palette.Accent))
 							})
-							ui.Text("尚未保存服务器").Style(s.FontSize(14), s.FontWeight(s.Medium))
+							ui.Text(locales.NoServers()).Style(s.FontSize(14), s.FontWeight(s.Medium))
 						})
 					}, func() {
 						ui.Box().Style(
@@ -411,7 +414,7 @@ func (w *Window) renderWelcomeState() {
 func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 	name := bookmarkDisplayName(bm)
 	card := ui.ButtonBase().
-		Label("连接 "+name).
+		Label(locales.ConnectTo(name)).
 		OnClick(func() { w.connectBookmark(bm) }).
 		Style(
 			s.Width(s.Fill),
@@ -428,13 +431,13 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 		)
 
 	card.ContextMenu(func(m *ui.Menu) {
-		m.Item("连接").OnClick(func() { w.connectBookmark(bm) })
-		m.Item("编辑书签…").OnClick(func() {
+		m.Item(locales.Connect()).OnClick(func() { w.connectBookmark(bm) })
+		m.Item(locales.EditBookmarkMenu()).OnClick(func() {
 			copyBM := bm
 			w.openConnectDialog(&copyBM)
 		})
 		m.Separator()
-		m.Item("删除书签…").Danger().OnClick(func() {
+		m.Item(locales.DeleteBookmarkMenu()).Danger().OnClick(func() {
 			w.requestDeleteBookmark(bm)
 		})
 	})
@@ -454,7 +457,7 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 			if nick == "" {
 				nick = "TeamSpeakUser"
 			}
-			ui.Text("昵称："+nick).Style(
+			ui.Text(locales.NicknameLabel(nick)).Style(
 				s.FontSize(11),
 				s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true),
@@ -573,7 +576,7 @@ func (w *Window) renderMessageList() {
 
 		ui.Show(func() bool { return !list.AtEnd() }, func() {
 			ui.Button("").
-				Label("回到最新消息").
+				Label(locales.JumpToLatest()).
 				OnClick(list.ScrollToEnd).
 				Style(
 					s.Position(s.Absolute),
@@ -589,7 +592,7 @@ func (w *Window) renderMessageList() {
 				Children(func() {
 					ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
 						ui.Icon(iconArrowDown).Style(s.FontSize(12))
-						ui.Text("最新消息").Style(s.FontSize(12))
+						ui.Text(locales.Latest()).Style(s.FontSize(12))
 					})
 				})
 		})
@@ -599,15 +602,15 @@ func (w *Window) renderMessageList() {
 func (w *Window) chatHeading() string {
 	switch w.workspaceMode() {
 	case workspaceWelcome:
-		return "主页"
+		return locales.Home()
 	case workspaceConnecting:
-		return "正在连接"
+		return locales.Connecting()
 	}
 	snap := w.snapshot.Get()
 	if ch, ok := snap.View.Channel(snap.SelfChannelID); ok && ch.Name != "" {
 		return "# " + ch.Name
 	}
-	return "当前频道"
+	return locales.CurrentChannel()
 }
 
 func sameMessageGroup(prev, cur teamspeak.ChatMessage) bool {

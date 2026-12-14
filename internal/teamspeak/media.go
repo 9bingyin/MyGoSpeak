@@ -13,6 +13,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/file/s3"
 
 	"teamspeak-client/internal/myteamspeak"
+	"teamspeak-client/locales"
 )
 
 // Artwork identifies an icon or a particular revision of a member's avatar.
@@ -123,7 +124,7 @@ func (s *Session) SendImage(ctx context.Context, gen uint64, channel ts.ChannelI
 	// Keep the uploaded reference when the subsequent text command fails.
 	if image.uploaded == nil {
 		if len(image.Data) == 0 || len(image.Data) > myteamspeak.MaxImageBytes {
-			return errors.New("图片大小无效")
+			return errors.New(locales.BadImageSize())
 		}
 		if image.Account != nil && image.ChatUserID != "" {
 			s.mu.RLock()

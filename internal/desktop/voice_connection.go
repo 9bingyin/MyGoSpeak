@@ -10,6 +10,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+
+	"teamspeak-client/locales"
 )
 
 type voiceQuality struct {
@@ -21,15 +23,15 @@ type voiceQuality struct {
 func latencyQuality(ping time.Duration) voiceQuality {
 	switch {
 	case ping < 100*time.Millisecond:
-		return voiceQuality{"极佳", 5, s.Palette.Success}
+		return voiceQuality{locales.Excellent(), 5, s.Palette.Success}
 	case ping < 150*time.Millisecond:
-		return voiceQuality{"良好", 4, s.LightDark(s.Hex("#0f766e"), s.Hex("#2dd4bf"))}
+		return voiceQuality{locales.Good(), 4, s.LightDark(s.Hex("#0f766e"), s.Hex("#2dd4bf"))}
 	case ping < 300*time.Millisecond:
-		return voiceQuality{"一般", 3, s.LightDark(s.Hex("#936100"), s.Hex("#facc15"))}
+		return voiceQuality{locales.Fair(), 3, s.LightDark(s.Hex("#936100"), s.Hex("#facc15"))}
 	case ping <= 400*time.Millisecond:
-		return voiceQuality{"较差", 2, s.LightDark(s.Hex("#c2410c"), s.Hex("#fb923c"))}
+		return voiceQuality{locales.Poor(), 2, s.LightDark(s.Hex("#c2410c"), s.Hex("#fb923c"))}
 	default:
-		return voiceQuality{"极差", 1, colorMutedIcon}
+		return voiceQuality{locales.Bad(), 1, colorMutedIcon}
 	}
 }
 
@@ -56,7 +58,7 @@ func voiceEncryptionPolicy(mode *ts.CodecEncryptionMode, unencrypted *bool) voic
 	default:
 		return voiceEncryption{}
 	}
-	return voiceEncryption{ternaryString(enabled, "安全连接", "非安全连接"), enabled}
+	return voiceEncryption{ternaryString(enabled, locales.Secure(), locales.Insecure()), enabled}
 }
 
 func (w *Window) renderVoiceConnection() {
@@ -86,16 +88,16 @@ func (w *Window) renderVoiceConnection() {
 		if sample := rtt.Get(); sample != nil {
 			return latencyQuality(sample.Mean)
 		}
-		return voiceQuality{"等待采样", 0, s.Palette.TextMuted}
+		return voiceQuality{locales.WaitingSample(), 0, s.Palette.TextMuted}
 	})
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f ms", float64(d)/float64(time.Millisecond)) }
 	tip := func() string {
 		if sample := rtt.Get(); sample != nil {
 			return "Ping " + ms(sample.Mean) + " · " + quality.Get().label
 		}
-		return "等待延迟采样"
+		return locales.WaitingPing()
 	}
-	trigger := ui.ButtonBase().Label("语音详情").OnClick(func() {
+	trigger := ui.ButtonBase().Label(locales.VoiceDetails()).OnClick(func() {
 		if !open.Peek() {
 			refresh()
 		}
@@ -124,8 +126,8 @@ func (w *Window) renderVoiceConnection() {
 		})
 		ui.Effect(func() { quality.Get(); signal.Repaint() })
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Box().OnHover(hovered.Set).Style(s.Width(78), s.Overflow(s.Clip), s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colorOnlineGreen)).Children(func() {
-				ui.Show(hovered, func() { ui.Text("语音详情").Style(dockNameMotion) }, func() { ui.Text("语音已连接").Style(dockStatusMotion) })
+			ui.Box().OnHover(hovered.Set).Style(s.Width(s.Fill), s.SingleLine(true), s.Overflow(s.Clip), s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colorOnlineGreen)).Children(func() {
+				ui.Show(hovered, func() { ui.Text(locales.VoiceDetails()).Style(dockNameMotion) }, func() { ui.Text(locales.VoiceConnected()).Style(dockStatusMotion) })
 			})
 			ui.Text(func() string {
 				snap := w.snapshot.Get()
@@ -140,12 +142,12 @@ func (w *Window) renderVoiceConnection() {
 		panel.Style(panelMotion, s.Width(296), s.Padding(16), s.Gap(10), s.Radius(12), s.Background(colorUserDockBg),
 			s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.24)}))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-			ui.Text("语音详情").Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Semibold))
+			ui.Text(locales.VoiceDetails()).Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Semibold))
 			ui.Text(func() string { return quality.Get().label }).Style(s.FontSize(12), s.TextColor(func() s.Color { return quality.Get().color }))
 		})
 		ui.Show(func() bool { return rtt.Get() != nil }, func() {
 			metricRow("Ping", func() string { return ms(rtt.Get().Mean) })
-			metricRow("延迟标准差", func() string { return ms(rtt.Get().Deviation) })
+			metricRow(locales.LatencyDeviation(), func() string { return ms(rtt.Get().Deviation) })
 		})
 		w.renderVoicePacketLoss()
 		w.renderVoiceEncryption()
@@ -190,8 +192,8 @@ func (w *Window) renderVoicePacketLoss() {
 		}
 	}()
 	ui.Column().Tooltip(status.Get).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		metricRow("丢包率（输入）", in.Get)
-		metricRow("丢包率（输出）", out.Get)
+		metricRow(locales.LossIn(), in.Get)
+		metricRow(locales.LossOut(), out.Get)
 	})
 }
 

@@ -8,6 +8,8 @@ import (
 
 	"github.com/honeybbq/teamspeak-go/stream"
 	"golang.org/x/sys/windows"
+
+	"teamspeak-client/locales"
 )
 
 // Win32 retains callback trampolines for the life of the process. Register
@@ -50,7 +52,7 @@ var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uin
 })
 
 var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintptr {
-	name := fmt.Sprintf("屏幕 %d", len(windowsFound)+1)
+	name := locales.ScreenNumber(len(windowsFound) + 1)
 	windowsFound = append(windowsFound, Source{
 		Kind:    stream.SourceScreen,
 		Name:    name,
@@ -62,7 +64,7 @@ var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintpt
 
 func Sources(kind stream.Source) ([]Source, error) {
 	if kind == stream.SourceCamera {
-		return []Source{{Kind: kind, Name: "默认摄像头", CapKind: "camera", Target: "default"}}, nil
+		return []Source{{Kind: kind, Name: locales.DefaultCamera(), CapKind: "camera", Target: "default"}}, nil
 	}
 	enumMu.Lock()
 	defer enumMu.Unlock()

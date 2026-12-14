@@ -19,6 +19,7 @@ import (
 	"teamspeak-client/internal/live"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -72,10 +73,10 @@ func (w *Window) renderDebugTab() {
 		}, sameHistory[teamspeak.LogEntry])
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Padding(16, 24), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-		ui.Segmented(section, "实时指标", "连接日志", "内存")
+		ui.Segmented(section, locales.Metrics(), locales.ConnectionLogs(), locales.Memory())
 		ui.Spacer()
 		ui.Show(func() bool { return section.Get() == debugLogs }, func() {
-			ui.Button("复制日志").Disabled(func() bool { return len(history.Get()) == 0 }).OnClick(func() {
+			ui.Button(locales.CopyLogs()).Disabled(func() bool { return len(history.Get()) == 0 }).OnClick(func() {
 				var text strings.Builder
 				for i, entry := range w.service.ConnectionLogs() {
 					if i > 0 {
@@ -107,10 +108,10 @@ func (w *Window) renderDebugTab() {
 func (w *Window) pollMetrics() *ui.Signal[debugSample] {
 	ctx, cancel := context.WithCancel(w.ctx)
 	ui.OnCleanup(cancel)
-	sample := ui.NewSignal(debugSample{audioError: "正在读取音频指标…"})
+	sample := ui.NewSignal(debugSample{audioError: locales.ReadingAudio()})
 	audio := w.audioService
 	if audio != nil {
-		w.notifyError("开启音频诊断失败", audio.SetDiagnostics(true))
+		w.notifyError(locales.EnableDiagnosticsFailed(), audio.SetDiagnostics(true))
 		ui.OnCleanup(func() { _ = audio.SetDiagnostics(false) })
 	}
 	go func() {
@@ -131,7 +132,7 @@ func (w *Window) pollMetrics() *ui.Signal[debugSample] {
 			}
 			next.rtt, next.hasRTT = w.service.RoundTrip()
 			if audio == nil {
-				next.audioError = "音频引擎不可用"
+				next.audioError = locales.AudioUnavailable()
 			} else {
 				next.settings = audio.Settings()
 				var err error
@@ -181,9 +182,9 @@ func (w *Window) renderMetrics() {
 			ui.Text(func() string { return w.snapshot.Get().Address }).TooltipTruncated().Style(s.SingleLine(true), s.MinWidth(0), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
 		ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(12)).Children(func() {
-			metricTile("往返延迟", func() string { return latency(sample.Get().rtt.Mean) })
-			metricTile("延迟标准差", func() string { return latency(sample.Get().rtt.Deviation) })
-			metricTile("抖动缓冲", func() string {
+			metricTile(locales.RoundTrip(), func() string { return latency(sample.Get().rtt.Mean) })
+			metricTile(locales.LatencyDeviation(), func() string { return latency(sample.Get().rtt.Deviation) })
+			metricTile(locales.JitterBuffer(), func() string {
 				ms := sample.Get().stats.JitterBufferMs
 				if !connected() || ms == 0 {
 					return "—"
@@ -193,41 +194,41 @@ func (w *Window) renderMetrics() {
 		})
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Wrap(true)).Children(func() {
-		metricPanel("进程与直播", func() {
-			metricRow("进程常驻", func() string { return processSize(sample.Get().resident) })
-			metricRow(processDetailLabel, func() string { return processSize(sample.Get().processDetail) })
-			metricRow("直播状态", func() string {
+		metricPanel(locales.ProcessStreaming(), func() {
+			metricRow(locales.Resident(), func() string { return processSize(sample.Get().resident) })
+			metricRow(processDetailLabel(), func() string { return processSize(sample.Get().processDetail) })
+			metricRow(locales.StreamStatus(), func() string {
 				session := w.video.current.Get()
 				switch {
 				case session == nil:
-					return "空闲"
+					return locales.Idle()
 				case !session.publishing:
-					return "观看中"
+					return locales.Watching()
 				case !session.ready.Get():
-					return "正在开播"
+					return locales.StartingStream()
 				default:
-					return "直播中"
+					return locales.Streaming()
 				}
 			})
-			metricRow("WebRTC 会话", func() string { return fmt.Sprint(sample.Get().peers) })
-			metricRow("媒体子进程", func() string { return fmt.Sprint(sample.Get().pipelines) })
-			metricRow("上次媒体清理", func() string { return metricTime(sample.Get().lastCleanup) })
+			metricRow(locales.Sessions(), func() string { return fmt.Sprint(sample.Get().peers) })
+			metricRow(locales.Workers(), func() string { return fmt.Sprint(sample.Get().pipelines) })
+			metricRow(locales.LastCleanup(), func() string { return metricTime(sample.Get().lastCleanup) })
 		})
-		metricPanel("Go 运行时", func() {
-			metricRow("Go 管理内存", func() string { return processSize(sample.Get().goMemory) })
-			metricRow("Go 堆已用", func() string { return processSize(sample.Get().heapAlloc) })
-			metricRow("已归还系统", func() string { return fmt.Sprintf("%.1f MiB", float64(sample.Get().heapReleased)/(1<<20)) })
-			metricRow("GC 次数", func() string { return fmt.Sprint(sample.Get().gcCount) })
-			metricRow("上次 GC", func() string { return metricTime(sample.Get().lastGC) })
+		metricPanel(locales.GoRuntime(), func() {
+			metricRow(locales.GoMemory(), func() string { return processSize(sample.Get().goMemory) })
+			metricRow(locales.GoHeap(), func() string { return processSize(sample.Get().heapAlloc) })
+			metricRow(locales.Released(), func() string { return fmt.Sprintf("%.1f MiB", float64(sample.Get().heapReleased)/(1<<20)) })
+			metricRow(locales.GcCount(), func() string { return fmt.Sprint(sample.Get().gcCount) })
+			metricRow(locales.LastGC(), func() string { return metricTime(sample.Get().lastGC) })
 			metricRow("Goroutine", func() string { return fmt.Sprint(sample.Get().goroutines) })
 		})
 	})
-	settingsCard("直播媒体引擎", func() {
+	settingsCard(locales.MediaEngine(), func() {
 		ui.Text(func() string {
 			if status := sample.Get().mediaEngine; status != "" {
 				return status
 			}
-			return "空闲"
+			return locales.Idle()
 		}).Style(s.Width(s.Fill), s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 	})
 	ui.DynamicOn(func() string { return sample.Get().audioError }, func(message string) {
@@ -236,12 +237,12 @@ func (w *Window) renderMetrics() {
 			return
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Wrap(true)).Children(func() {
-			metricPanel("麦克风处理", func() {
-				metricRow("噪音抑制", func() string { return noiseLabel(sample.Get().settings.NoiseSuppression) })
+			metricPanel(locales.MicProcessing(), func() {
+				metricRow(locales.NoiseSuppression(), func() string { return noiseLabel(sample.Get().settings.NoiseSuppression) })
 				ui.DynamicOn(func() string { return sample.Get().settings.NoiseSuppression }, func(mode string) {
 					switch mode {
 					case storage.NoiseRNNoise:
-						metricRow("语音概率", func() string {
+						metricRow(locales.VoiceProbability(), func() string {
 							v := sample.Get().stats.SpeechProbability
 							if v == nil {
 								return "—"
@@ -249,13 +250,15 @@ func (w *Window) renderMetrics() {
 							return fmt.Sprintf("%.0f%%", *v*100)
 						})
 					case storage.NoiseDeepFilterNet3:
-						metricRow("局部信噪比", func() string { return decibels(sample.Get().stats.LocalSnrDB, "dB") })
+						metricRow(locales.LocalSNR(), func() string { return decibels(sample.Get().stats.LocalSnrDB, "dB") })
 					}
 				})
-				metricRow("处理后电平", func() string { return decibels(sample.Get().stats.MicLevelDBFS, "dBFS") })
-				metricRow("回声抵消", func() string { return ternaryString(sample.Get().settings.EchoCancellation, "AEC3", "已关闭") })
-				metricRow("回声衰减 (ERLE)", func() string { return decibels(sample.Get().stats.EchoReductionDB, "dB") })
-				metricRow("回声延迟", func() string {
+				metricRow(locales.ProcessedLevel(), func() string { return decibels(sample.Get().stats.MicLevelDBFS, "dBFS") })
+				metricRow(locales.EchoCancellation(), func() string {
+					return ternaryString(sample.Get().settings.EchoCancellation, "AEC3", locales.Disabled())
+				})
+				metricRow(locales.EchoReduction(), func() string { return decibels(sample.Get().stats.EchoReductionDB, "dB") })
+				metricRow(locales.EchoDelay(), func() string {
 					v := sample.Get().stats.EchoDelayMs
 					if v == nil {
 						return "—"
@@ -263,26 +266,28 @@ func (w *Window) renderMetrics() {
 					return fmt.Sprintf("%d ms", *v)
 				})
 			})
-			metricPanel("播放与平衡", func() {
-				metricRow("自动平衡", func() string { return ternaryString(sample.Get().settings.AutoLeveling, "已开启", "已关闭") })
-				metricRow("目标响度", func() string { return fmt.Sprintf("%.0f LUFS", sample.Get().settings.TargetLUFS) })
-				metricRow("语音平均增益", func() string { return decibels(sample.Get().stats.MeanGainDB, "dB") })
-				metricRow("输出音量", func() string { return gainLabel(gainDB(sample.Get().settings.OutputVolume)) })
-				metricRow("累计纠错 (FEC)", func() string { return fmt.Sprintf("%d 帧", sample.Get().stats.FramesFEC) })
-				metricRow("累计丢包隐藏 (PLC)", func() string { return fmt.Sprintf("%d 帧", sample.Get().stats.FramesPLC) })
+			metricPanel(locales.PlaybackLeveling(), func() {
+				metricRow(locales.Leveling(), func() string {
+					return ternaryString(sample.Get().settings.AutoLeveling, locales.Enabled(), locales.Disabled())
+				})
+				metricRow(locales.TargetLoudness(), func() string { return fmt.Sprintf("%.0f LUFS", sample.Get().settings.TargetLUFS) })
+				metricRow(locales.AverageGain(), func() string { return decibels(sample.Get().stats.MeanGainDB, "dB") })
+				metricRow(locales.OutputVolume(), func() string { return gainLabel(gainDB(sample.Get().settings.OutputVolume)) })
+				metricRow(locales.Fec(), func() string { return locales.Frames(int(sample.Get().stats.FramesFEC)) })
+				metricRow(locales.Plc(), func() string { return locales.Frames(int(sample.Get().stats.FramesPLC)) })
 			})
 		})
-		settingsCard("引擎累计", func() {
+		settingsCard(locales.EngineTotals(), func() {
 			ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(3, s.Fr(1))), s.Gap(14)).Children(func() {
-				metricTile("接收包", func() string { return fmt.Sprint(sample.Get().stats.PacketsReceived) })
-				metricTile("迟到包", func() string { return fmt.Sprint(sample.Get().stats.PacketsLate) })
-				metricTile("乱序包", func() string { return fmt.Sprint(sample.Get().stats.PacketsReordered) })
-				metricTile("重复包", func() string { return fmt.Sprint(sample.Get().stats.PacketsDuplicate) })
-				metricTile("无效包", func() string { return fmt.Sprint(sample.Get().stats.PacketsInvalid) })
-				metricTile("采集丢帧", func() string { return fmt.Sprint(sample.Get().stats.CaptureDrops) })
-				metricTile("播放欠载", func() string { return fmt.Sprint(sample.Get().stats.PlaybackUnderruns) })
-				metricTile("采集流错误", func() string { return fmt.Sprint(sample.Get().stats.CaptureStreamErrors) })
-				metricTile("播放流错误", func() string { return fmt.Sprint(sample.Get().stats.PlaybackStreamErrors) })
+				metricTile(locales.ReceivedPackets(), func() string { return fmt.Sprint(sample.Get().stats.PacketsReceived) })
+				metricTile(locales.LatePackets(), func() string { return fmt.Sprint(sample.Get().stats.PacketsLate) })
+				metricTile(locales.OutOfOrderPackets(), func() string { return fmt.Sprint(sample.Get().stats.PacketsReordered) })
+				metricTile(locales.DuplicatePackets(), func() string { return fmt.Sprint(sample.Get().stats.PacketsDuplicate) })
+				metricTile(locales.InvalidPackets(), func() string { return fmt.Sprint(sample.Get().stats.PacketsInvalid) })
+				metricTile(locales.CaptureDrops(), func() string { return fmt.Sprint(sample.Get().stats.CaptureDrops) })
+				metricTile(locales.PlaybackUnderruns(), func() string { return fmt.Sprint(sample.Get().stats.PlaybackUnderruns) })
+				metricTile(locales.CaptureErrors(), func() string { return fmt.Sprint(sample.Get().stats.CaptureStreamErrors) })
+				metricTile(locales.PlaybackErrors(), func() string { return fmt.Sprint(sample.Get().stats.PlaybackStreamErrors) })
 			})
 		})
 	})
@@ -336,7 +341,7 @@ func renderConnectionLogs(history *ui.Signal[[]teamspeak.LogEntry]) {
 			ui.List(history, func(e teamspeak.LogEntry) uint64 { return e.ID }, func(e teamspeak.LogEntry, _ ui.ListRow) {
 				renderLogLine(e.Line)
 			}).FollowEnd().Style(s.Width(s.Fill), s.Grow(1), s.Radius(10), s.Background(colorElevatedBg))
-		}, func() { ui.Text("暂无连接日志").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
+		}, func() { ui.Text(locales.NoLogs()).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	})
 }
 

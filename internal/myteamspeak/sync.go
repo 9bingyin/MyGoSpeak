@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"net"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -26,7 +26,7 @@ const (
 	emptyVersion = "00000000-0000-0000-0000-000000000000"
 )
 
-var ErrSessionExpired = errors.New("登录已过期，请重新登录")
+var ErrSessionExpired = locales.NewError(locales.SessionExpired)
 
 // Snapshot retains the base for optimistic edits, including fields this client doesn't expose.
 type Snapshot struct {
@@ -62,7 +62,7 @@ func (a *Account) exchange(ctx context.Context, method, version string, classes 
 	case 102:
 		return nil, ErrSessionExpired
 	default:
-		return nil, fmt.Errorf("同步失败（%d）", code)
+		return nil, errors.New(locales.SyncCode(int(code)))
 	}
 }
 
@@ -98,13 +98,13 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 	for _, class := range classes {
 		kind := class.num(1)
 		if !class.valid() {
-			return nil, errors.New("同步列表损坏")
+			return nil, errors.New(locales.BadSyncList())
 		}
 		if !slices.Contains(kinds[:], kind) {
 			continue
 		}
 		if received[kind] {
-			return nil, errors.New("重复的同步列表")
+			return nil, errors.New(locales.DuplicateSyncList())
 		}
 		received[kind] = true
 		if class.num(4) != 0 {
@@ -113,7 +113,7 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 		snap.Versions[kind] = class.str(2)
 		for _, entry := range class.all(3) {
 			if !entry.valid() {
-				return nil, errors.New("同步条目损坏")
+				return nil, errors.New(locales.BadItem())
 			}
 			if entry.num(4) != 0 {
 				continue
@@ -128,12 +128,12 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 				continue
 			}
 			if id == "" || item.str(2) != id || content == nil || !content.valid() || snap.Items[id] != nil {
-				return nil, errors.New("同步条目无效或重复")
+				return nil, errors.New(locales.InvalidItem())
 			}
 			if kind == config {
 				if rawConfig != nil {
 					if *rawConfig != nil {
-						return nil, errors.New("存在多个账户配置，无法修改徽章")
+						return nil, errors.New(locales.MultipleConfigs())
 					}
 					*rawConfig = item
 				}
@@ -185,7 +185,7 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 		for id, item := range base.Items {
 			if item.get(protowire.Number(16+kind)) != nil {
 				if snap.Items[id] != nil {
-					return nil, errors.New("同步条目重复")
+					return nil, errors.New(locales.DuplicateItem())
 				}
 				snap.Items[id] = item
 			}
@@ -222,7 +222,7 @@ func (a *Account) pull(ctx context.Context, base *Snapshot, rawConfig *message) 
 				break
 			}
 			if len(path) > len(snap.Items) {
-				return nil, errors.New("书签文件夹循环引用")
+				return nil, errors.New(locales.CyclicFolders())
 			}
 			path = append(path, folder.get(22).str(1))
 			parent = folder.str(7)
@@ -240,7 +240,7 @@ func bookmarkFields(b, old storage.Bookmark) (message, error) {
 		address = host
 		port, err = strconv.ParseUint(p, 10, 16)
 		if err != nil || port == 0 {
-			return nil, errors.New("书签端口无效")
+			return nil, errors.New(locales.InvalidPort())
 		}
 	}
 	ch := b.DefaultChannel
@@ -304,7 +304,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		if kind == config {
 			old = cfg
 		} else if !slices.Equal(old, latest.Items[id]) {
-			return errors.New("同一条目已在其他设备修改，请重新加载云端资料")
+			return errors.New(locales.ItemConflict())
 		}
 		class := changes[kind]
 		if class == nil {
@@ -341,7 +341,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 	}
 	if rawConfig != nil && latest.DisplayedBadges != next.DisplayedBadges {
 		if latest.DisplayedBadges != base.DisplayedBadges {
-			return nil, errors.New("其他设备已修改佩戴的徽章，请重新同步")
+			return nil, errors.New(locales.BadgeConflict())
 		}
 		fields := message{}.number(3, 0)
 		if next.DisplayedBadges != "" {
@@ -349,7 +349,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 			ids := strings.Split(next.DisplayedBadges, ",")
 			for i, id := range ids {
 				if id == "" || i >= 3 || slices.Contains(ids[:i], id) {
-					return nil, errors.New("最多佩戴三枚不同的徽章")
+					return nil, errors.New(locales.BadgeLimit())
 				}
 				fields = fields.text(2, id)
 			}
@@ -404,7 +404,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 			continue
 		}
 		if ref := b.IdentityID; ref != "" && ref != old.IdentityID && latest.Items[ref] == nil && (base.Items[ref] != nil || submitted.Items[ref] == nil) {
-			return nil, errors.New("关联的身份不存在")
+			return nil, errors.New(locales.MissingIdentity())
 		}
 		fields, err := bookmarkFields(b, old)
 		if err != nil {
@@ -440,7 +440,7 @@ func (a *Account) Save(ctx context.Context, base *Snapshot, next storage.Profile
 		return nil, err
 	}
 	if reply.num(1) != 300 {
-		return nil, errors.New("云端未确认修改")
+		return nil, errors.New(locales.NotConfirmed())
 	}
 	return submitted, nil
 }

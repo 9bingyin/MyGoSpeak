@@ -7,6 +7,8 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/stream"
+
+	"teamspeak-client/locales"
 )
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.
@@ -75,7 +77,7 @@ func (s ServerSnapshot) ServerTitle() string {
 	if s.Address != "" {
 		return s.Address
 	}
-	return "未连接"
+	return locales.Disconnected()
 }
 
 // SelfNickname returns the active nickname from ServerView or the configured fallback.

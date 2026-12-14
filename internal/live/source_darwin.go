@@ -15,11 +15,12 @@ import (
 	"golang.org/x/sys/unix"
 
 	"teamspeak-client/internal/liveengine"
+	"teamspeak-client/locales"
 )
 
 func Sources(kind stream.Source) ([]Source, error) {
 	if kind == stream.SourceCamera {
-		return nil, errors.New("macOS 摄像头采集暂未启用")
+		return nil, errors.New(locales.MacCamera())
 	}
 	version, err := unix.Sysctl("kern.osproductversion")
 	if err != nil {
@@ -27,7 +28,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 	}
 	major, _, _ := strings.Cut(version, ".")
 	if n, _ := strconv.Atoi(major); n < 14 {
-		return nil, errors.New("屏幕与窗口共享需要 macOS 14 或更高版本")
+		return nil, errors.New(locales.MacVersion())
 	}
 	if kind == stream.SourceWindow {
 		return windowSources()
@@ -40,16 +41,16 @@ func displaySources() ([]Source, error) {
 	defer cancel()
 	displays, err := screencapture.Displays(ctx)
 	if errors.Is(err, screencapture.ErrPermissionDenied) {
-		return nil, errors.New("请在系统设置的隐私与安全性中允许录制屏幕，然后重新启动客户端")
+		return nil, errors.New(locales.MacPermission())
 	}
 	if err != nil {
 		return nil, err
 	}
 	var sources []Source
 	for i, d := range displays {
-		name := "主屏幕"
+		name := locales.MainScreen()
 		if i > 0 {
-			name = "屏幕 " + strconv.Itoa(i+1)
+			name = locales.ScreenNumber(i + 1)
 		}
 		sources = append(sources, Source{
 			Kind:    stream.SourceScreen,
@@ -66,7 +67,7 @@ func windowSources() ([]Source, error) {
 	defer cancel()
 	windows, err := screencapture.Windows(ctx)
 	if errors.Is(err, screencapture.ErrPermissionDenied) {
-		return nil, errors.New("请在系统设置的隐私与安全性中允许录制屏幕，然后重新启动客户端")
+		return nil, errors.New(locales.MacPermission())
 	}
 	if err != nil {
 		return nil, err
@@ -111,7 +112,7 @@ func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (livee
 	case "sck_window":
 		stream, err = screencapture.CaptureWindow(ctx, screencapture.Window{ID: uint32(id)}, opts)
 	default:
-		return nil, errors.New("不支持的 macOS 采集类型")
+		return nil, errors.New(locales.MacCapture())
 	}
 	if err != nil {
 		return nil, err

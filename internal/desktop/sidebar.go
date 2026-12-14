@@ -14,6 +14,7 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 func (w *Window) renderSidebar() ui.Element {
@@ -62,8 +63,8 @@ func (w *Window) renderBrandHeader() {
 		wordmark(18).Style(s.Grow(1))
 
 		ui.ButtonBase().
-			Label("新建连接").
-			Tooltip("连接服务器 / 添加书签").
+			Label(locales.NewConnection()).
+			Tooltip(locales.ConnectBookmark()).
 			OnClick(func() { w.openConnectDialog(nil) }).
 			Style(
 				s.Width(28),
@@ -88,9 +89,9 @@ func (w *Window) renderDisconnectedSidebarBody() {
 		s.Gap(12),
 	).Children(func() {
 		ui.SearchField(w.sidebarSearch).
-			Placeholder("搜索/连接").
+			Placeholder(locales.SearchConnect()).
 			OnSubmit(w.submitSidebarSearch).
-			Label("搜索书签或连接服务器").
+			Label(locales.SearchBookmark()).
 			Style(
 				s.Width(s.Fill),
 				s.NoShrink(true),
@@ -115,7 +116,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 			).Children(func() {
 				bookmarksCo = ui.CollapsibleBase(w.bookmarksExpanded)
 				bookmarksCo.Trigger.
-					Label("书签").
+					Label(locales.Bookmarks()).
 					Style(
 						s.Grow(1),
 						s.Height(28),
@@ -126,7 +127,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 					).
 					Children(func() {
 						ui.Icon(iconBookmark).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-						ui.Text("书签").Style(s.FontSize(12), s.FontWeight(s.Semibold))
+						ui.Text(locales.Bookmarks()).Style(s.FontSize(12), s.FontWeight(s.Semibold))
 						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
 							ui.Badge(func() string {
 								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
@@ -148,8 +149,8 @@ func (w *Window) renderDisconnectedSidebarBody() {
 					})
 
 				ui.ButtonBase().
-					Label("添加书签").
-					Tooltip("添加服务器书签").
+					Label(locales.AddBookmark()).
+					Tooltip(locales.AddServerBookmark()).
 					OnClick(func() { w.openConnectDialog(nil) }).
 					Style(
 						s.Width(22),
@@ -170,9 +171,9 @@ func (w *Window) renderDisconnectedSidebarBody() {
 				ui.Show(func() bool { return len(w.filteredBookmarks()) == 0 }, func() {
 					ui.Text(func() string {
 						if strings.TrimSpace(w.sidebarSearch.Get()) != "" {
-							return "未找到书签。按 Enter 连接服务器地址"
+							return locales.NoMatchConnect()
 						}
-						return "暂无书签"
+						return locales.NoBookmarks()
 					}).Style(s.Padding(12, 10), s.FontSize(11.5), s.TextColor(s.Palette.TextMuted))
 				}, func() {
 					ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
@@ -191,7 +192,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 	name := bookmarkDisplayName(bm)
 	row := ui.ButtonBase().
-		Label("连接 "+name).
+		Label(locales.ConnectTo(name)).
 		Tooltip(bm.Address).
 		OnClick(func() { w.connectBookmark(bm) }).
 		Style(
@@ -205,13 +206,13 @@ func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 		)
 
 	row.ContextMenu(func(m *ui.Menu) {
-		m.Item("连接").OnClick(func() { w.connectBookmark(bm) })
-		m.Item("编辑书签…").OnClick(func() {
+		m.Item(locales.Connect()).OnClick(func() { w.connectBookmark(bm) })
+		m.Item(locales.EditBookmarkMenu()).OnClick(func() {
 			copyBM := bm
 			w.openConnectDialog(&copyBM)
 		})
 		m.Separator()
-		m.Item("删除书签…").Danger().OnClick(func() {
+		m.Item(locales.DeleteBookmarkMenu()).Danger().OnClick(func() {
 			w.requestDeleteBookmark(bm)
 		})
 	})
@@ -232,7 +233,7 @@ func (w *Window) renderServerSwitcherHeader() {
 		if title := w.snapshot.Get().ServerTitle(); title != "" {
 			return title
 		}
-		return "未连接服务器"
+		return locales.NotOnServer()
 	}
 
 	ui.Row().Style(
@@ -245,7 +246,7 @@ func (w *Window) renderServerSwitcherHeader() {
 		s.BorderColor(colorHairline),
 	).Children(func() {
 		switcher := ui.ButtonBase().
-			Label("切换服务器").
+			Label(locales.SwitchServer()).
 			Tooltip(serverTitle).
 			Style(
 				s.Width(s.Fill),
@@ -259,7 +260,7 @@ func (w *Window) renderServerSwitcherHeader() {
 			)
 
 		switcher.Children(func() {
-			ui.DynamicOn(func() ts.IconID { return w.serverView.Get().Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, "服务器", 19) })
+			ui.DynamicOn(func() ts.IconID { return w.serverView.Get().Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, locales.Server(), 19) })
 			ui.Text(serverTitle).
 				TooltipTruncated().
 				Style(
@@ -298,11 +299,11 @@ func (w *Window) renderServerSwitcherHeader() {
 				m.Separator()
 			}
 
-			m.Item("连接服务器…").OnClick(func() {
+			m.Item(locales.ConnectMenu()).OnClick(func() {
 				w.openConnectDialog(nil)
 			})
 			if hasTarget && !connecting {
-				m.Item("重新连接").OnClick(func() {
+				m.Item(locales.Reconnect()).OnClick(func() {
 					if bm := w.currentBookmark(); bm != nil {
 						w.connectBookmark(*bm)
 					} else {
@@ -311,7 +312,7 @@ func (w *Window) renderServerSwitcherHeader() {
 				})
 			}
 			if connected || connecting {
-				m.Item("断开连接").Danger().OnClick(func() {
+				m.Item(locales.Disconnect()).Danger().OnClick(func() {
 					w.disconnect()
 				})
 			}
@@ -319,10 +320,10 @@ func (w *Window) renderServerSwitcherHeader() {
 			if curBM != nil {
 				bmCopy := *curBM
 				m.Separator()
-				m.Item("编辑当前书签…").OnClick(func() {
+				m.Item(locales.EditCurrent()).OnClick(func() {
 					w.openConnectDialog(&bmCopy)
 				})
-				m.Item("删除当前书签…").Danger().OnClick(func() {
+				m.Item(locales.DeleteCurrent()).Danger().OnClick(func() {
 					w.requestDeleteBookmark(bmCopy)
 				})
 			}
@@ -375,7 +376,7 @@ func (w *Window) renderTreeBody() {
 					}
 				}).
 				SelectionColor(s.Transparent).
-				Label("频道列表").
+				Label(locales.Channels()).
 				Style(s.Height(s.Fill), s.Width(s.Fill), s.Padding(8, 12), s.Gap(4))
 		})
 	}, func() {
@@ -388,7 +389,7 @@ func (w *Window) renderTreeBody() {
 			s.Gap(8),
 		).Children(func() {
 			ui.Show(func() bool { return w.snapshot.Get().Status == ts.StatusConnected }, func() {
-				ui.Text("暂无频道").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				ui.Text(locales.NoChannels()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 	})
@@ -423,7 +424,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	)
 
 	row.Children(func() {
-		ui.DynamicOn(func() ts.IconID { ch, _ := w.serverView.Get().Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, "频道", 20) })
+		ui.DynamicOn(func() ts.IconID { ch, _ := w.serverView.Get().Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, locales.Channel(), 20) })
 
 		ui.Text(channelName).
 			TooltipTruncated().
@@ -468,7 +469,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 		if !ok {
 			return
 		}
-		m.Item("加入频道").
+		m.Item(locales.JoinChannel()).
 			Disabled(ch.ID == snap.SelfChannelID || snap.Status != ts.StatusConnected).
 			OnClick(func() { w.requestJoinChannel(ch) })
 	})
@@ -531,7 +532,7 @@ func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
 		ui.Show(isAway, func() {
 			ui.Show(func() bool { return awayMsg() != "" }, func() {
 				ui.Text(func() string { return "[" + awayMsg() + "]" }).
-					Tooltip(func() string { return "离开：" + awayMsg() }).
+					Tooltip(func() string { return locales.AwayReason(awayMsg()) }).
 					Style(
 						s.FontSize(11),
 						s.TextColor(s.Palette.TextMuted),
@@ -542,23 +543,23 @@ func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
 			ui.Icon(iconAFK).
 				Tooltip(func() string {
 					if msg := awayMsg(); msg != "" {
-						return "离开：" + msg
+						return locales.AwayReason(msg)
 					}
-					return "离开 (AFK)"
+					return locales.AwayAFK()
 				}).
 				Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 		})
 
 		ui.Show(func() bool { v := member.Get().IsInputMuted; return v != nil && *v }, func() {
-			ui.Icon(iconMicOff).Tooltip("已闭麦").Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+			ui.Icon(iconMicOff).Tooltip(locales.MicMuted()).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
 		})
 		mutedLabel := ui.NewMemo(func() string {
 			m := member.Get()
 			if m.UID != nil && w.memberVolumes.Get()[string(*m.UID)].Muted {
-				return "已在本机静音"
+				return locales.LocallyMuted()
 			}
 			if m.IsOutputMuted != nil && *m.IsOutputMuted {
-				return "已静音"
+				return locales.Muted()
 			}
 			return ""
 		})
@@ -614,7 +615,7 @@ type memberIcon struct {
 func memberIcons(view tsclient.ServerView, member ts.ClientEntry) []memberIcon {
 	var icons []memberIcon
 	if member.IconID != nil && *member.IconID != 0 {
-		icons = append(icons, memberIcon{*member.IconID, "用户图标"})
+		icons = append(icons, memberIcon{*member.IconID, locales.UserIcon()})
 	}
 	var groups []ts.ServerGroup
 	for _, id := range member.ServerGroups {
@@ -624,11 +625,11 @@ func memberIcons(view tsclient.ServerView, member ts.ClientEntry) []memberIcon {
 	}
 	slices.SortStableFunc(groups, func(a, b ts.ServerGroup) int { return cmp.Compare(a.SortID, b.SortID) })
 	for _, g := range groups {
-		icons = append(icons, memberIcon{g.IconID, "服务器组：" + g.Name})
+		icons = append(icons, memberIcon{g.IconID, locales.ServerGroup(g.Name)})
 	}
 	if id := member.ChannelGroupID; id != nil {
 		if g, ok := view.ChannelGroup(*id); ok && g.IconID != 0 {
-			icons = append(icons, memberIcon{g.IconID, "频道组：" + g.Name})
+			icons = append(icons, memberIcon{g.IconID, locales.ChannelGroup(g.Name)})
 		}
 	}
 	return icons

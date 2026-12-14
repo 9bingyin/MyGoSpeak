@@ -7,6 +7,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
+
+	"teamspeak-client/locales"
 )
 
 const dockIconSize = 18
@@ -51,25 +53,25 @@ func (w *Window) renderVoiceControls() {
 		s.Width(s.Fill), s.Padding(8, 10, 6, 10), s.Align(s.Center), s.Gap(6),
 	).Children(func() {
 		ui.Show(func() bool { return w.snapshot.Get().Reconnecting }, func() {
-			ui.Text("正在重连…").Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Warning))
+			ui.Text(locales.Reconnecting()).Style(s.Grow(1), s.FontSize(12), s.TextColor(s.Palette.Warning))
 		}, w.renderVoiceConnection)
 
 		shareTip := func() string {
 			id := w.appAudio.activeID.Get()
 			if id == "" {
-				return "共享应用音频"
+				return locales.ShareAppAudio()
 			}
 			name := w.appAudio.activeName.Get()
 			if name == "" {
 				name = id
 			}
 			if w.outgoingMuted() {
-				return "正在共享：" + name + "（已静音）"
+				return locales.SharingMuted(name)
 			}
-			return "正在共享：" + name
+			return locales.SharingApp(name)
 		}
 		shareBtn := ui.ButtonBase().Group().
-			Label("共享应用音频").
+			Label(locales.ShareAppAudio()).
 			Tooltip(shareTip).
 			OnClick(w.toggleAppAudioPopover).
 			Style(
@@ -99,8 +101,8 @@ func (w *Window) renderVoiceControls() {
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 
 		hangup := ui.ButtonBase().
-			Group().Label("断开连接").
-			Tooltip("断开连接").
+			Group().Label(locales.Disconnect()).
+			Tooltip(locales.Disconnect()).
 			OnClick(w.disconnect).
 			Style(
 				s.Width(28),
@@ -170,24 +172,24 @@ func (w *Window) renderUserDockRow() {
 		case snap.Status == ts.StatusConnected:
 			if w.away.Get() {
 				if msg := strings.TrimSpace(w.awayMessage.Get()); msg != "" {
-					return "离开 · " + msg
+					return locales.AwayStatus(msg)
 				}
-				return "离开"
+				return locales.Away()
 			}
 			if w.speakerMuted.Get() {
-				return "已静音"
+				return locales.Muted()
 			}
 			if w.micMuted.Get() {
-				return "已闭麦"
+				return locales.MicMuted()
 			}
-			return "在线"
+			return locales.Online()
 		case snap.Reconnecting || snap.Status == ts.StatusConnecting:
 			return statusLabel(snap.Status, snap.Reconnecting)
 		default:
 			if w.away.Get() {
-				return "离开（未连接）"
+				return locales.AwayDisconnected()
 			}
-			return "离线"
+			return locales.Offline()
 		}
 	}
 
@@ -264,22 +266,22 @@ func (w *Window) renderUserDockRow() {
 
 			w.renderDockAudioControl(dockAudioControlConfig{
 				muted:         w.speakerMuted,
-				mutedLabel:    "取消静音",
-				unmutedLabel:  "静音",
+				mutedLabel:    locales.Unmute(),
+				unmutedLabel:  locales.Mute(),
 				iconNormal:    iconHeadphones,
 				iconMuted:     iconHeadphonesOff,
-				arrowLabel:    "选择扬声器",
-				arrowTooltip:  "输出设备与输出音量",
+				arrowLabel:    locales.ChooseSpeakers(),
+				arrowTooltip:  locales.OutputOptions(),
 				onToggleMuted: func() { w.setSpeakerMuted(w.speakerMuted.Peek()) },
 				device:        w.outputDevice,
-				deviceTitle:   "输出设备",
-				volumeTitle:   "输出音量",
+				deviceTitle:   locales.OutputDevice(),
+				volumeTitle:   locales.OutputVolume(),
 				volumeSig:     w.settings.outputDB,
 			})
 
 			ui.ButtonBase().Group().
-				Label("音频设置").
-				Tooltip("语音和音频设置").
+				Label(locales.AudioSettings()).
+				Tooltip(locales.VoiceAudioSettings()).
 				OnClick(w.openSettings).
 				Style(
 					s.Width(28),
@@ -301,16 +303,16 @@ func (w *Window) renderUserDockRow() {
 
 func (w *Window) renderDockAFKControl() {
 	afkLabel := func() string {
-		return ternaryString(w.away.Get(), "取消离开", "设为离开")
+		return ternaryString(w.away.Get(), locales.BackOnline(), locales.SetAway())
 	}
 	afkTooltip := func() string {
 		if w.away.Get() {
 			if msg := strings.TrimSpace(w.awayMessage.Get()); msg != "" {
-				return "离开：" + msg
+				return locales.AwayReason(msg)
 			}
-			return "取消离开"
+			return locales.BackOnline()
 		}
-		return "设为离开 (AFK)"
+		return locales.SetAwayAFK()
 	}
 
 	ui.Row().Style(
@@ -350,8 +352,8 @@ func (w *Window) renderDockAFKControl() {
 		ui.Box().Style(s.Width(1), s.Height(16), s.When(w.away, s.Background(s.Palette.Warning.Alpha(0.35))))
 
 		arrow := ui.ButtonBase().
-			Label("离开状态菜单").
-			Tooltip("在线状态与离开消息").
+			Label(locales.AwayMenu()).
+			Tooltip(locales.StatusAndMessage()).
 			OnClick(w.toggleAFKPopover).
 			Style(
 				s.Width(16),
@@ -413,21 +415,21 @@ func (w *Window) renderAFKPopover(panel ui.Element) {
 func (w *Window) renderAFKMenuMainView() {
 	toggleActionLabel := func() string {
 		if w.away.Get() {
-			return "取消离开状态"
+			return locales.ClearAway()
 		}
 		if w.snapshot.Get().Status == ts.StatusConnected {
-			return "在当前服务器上设为离开"
+			return locales.AwayOnServer()
 		}
-		return "设为离开"
+		return locales.SetAway()
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Stretch)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8, 4, 8), s.Gap(3)).Children(func() {
 			ui.Text(func() string {
 				if w.away.Get() {
-					return "已离开"
+					return locales.IsAway()
 				}
-				return "在线状态"
+				return locales.Status()
 			}).Style(
 				s.FontSize(12),
 				s.FontWeight(s.Medium),
@@ -441,7 +443,7 @@ func (w *Window) renderAFKMenuMainView() {
 
 			ui.Show(func() bool { return w.away.Get() && strings.TrimSpace(w.awayMessage.Get()) != "" }, func() {
 				ui.Text(func() string {
-					return "离开消息：" + w.awayMessage.Get()
+					return locales.CurrentAwayMessage(w.awayMessage.Get())
 				}).Style(
 					s.FontSize(11.5),
 					s.TextColor(s.Palette.TextMuted),
@@ -481,7 +483,7 @@ func (w *Window) renderAFKMenuMainView() {
 			})
 
 		ui.ButtonBase().
-			Label("设置离开消息").
+			Label(locales.SetAwayMessage()).
 			OnClick(w.openAFKMessageEditor).
 			Style(
 				s.Width(s.Fill),
@@ -494,7 +496,7 @@ func (w *Window) renderAFKMenuMainView() {
 			).
 			Children(func() {
 				ui.Icon(iconEdit).Style(s.FontSize(16), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-				ui.Text("设置离开消息").Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.Grow(1))
+				ui.Text(locales.SetAwayMessage()).Style(s.FontSize(13.5), s.FontWeight(s.Medium), s.Grow(1))
 				ui.Icon(iconChevronRight).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 			})
 	})
@@ -503,7 +505,7 @@ func (w *Window) renderAFKMenuMainView() {
 func (w *Window) renderAFKMessageEditorView() {
 	ui.Column().Style(s.Width(s.Fill), s.Padding(4, 6), s.Gap(12), s.Align(s.Stretch)).Children(func() {
 		ui.ButtonBase().
-			Label("返回").
+			Label(locales.Back()).
 			OnClick(func() { w.afkEditingMsg.Set(false) }).
 			Style(
 				s.Padding(4, 4),
@@ -515,7 +517,7 @@ func (w *Window) renderAFKMessageEditorView() {
 			).
 			Children(func() {
 				ui.Icon(iconChevronLeft).Style(s.FontSize(15), s.TextColor(s.Palette.Accent), s.NoShrink(true))
-				ui.Text("返回").Style(s.FontSize(14), s.FontWeight(s.Semibold))
+				ui.Text(locales.Back()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 			})
 
 		ui.Row().Style(
@@ -531,10 +533,10 @@ func (w *Window) renderAFKMessageEditorView() {
 			s.Gap(6),
 		).Children(func() {
 			ui.TextInput(w.afkDraftMsg).
-				Placeholder("离开消息").
+				Placeholder(locales.AwayMessage()).
 				OnSubmit(w.submitAFKMessage).
 				AutoFocus().
-				Label("离开消息").
+				Label(locales.AwayMessage()).
 				FocusRing(false).
 				Style(
 					s.Grow(1),
@@ -546,8 +548,8 @@ func (w *Window) renderAFKMessageEditorView() {
 
 			ui.Show(func() bool { return w.afkDraftMsg.Get() != "" }, func() {
 				ui.ButtonBase().
-					Label("清空离开消息").
-					Tooltip("清空").
+					Label(locales.ClearMessage()).
+					Tooltip(locales.Clear()).
 					OnClick(func() { w.afkDraftMsg.Set("") }).
 					Style(
 						s.Width(22),
@@ -566,7 +568,7 @@ func (w *Window) renderAFKMessageEditorView() {
 
 		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center)).Children(func() {
 			ui.ButtonBase().
-				Label("离开").
+				Label(locales.Away()).
 				OnClick(w.submitAFKMessage).
 				Style(
 					s.Padding(6, 12),
@@ -574,7 +576,7 @@ func (w *Window) renderAFKMessageEditorView() {
 					s.Hover(s.Background(colorElevatedHover)),
 				).
 				Children(func() {
-					ui.Text("离开").Style(
+					ui.Text(locales.Away()).Style(
 						s.FontSize(13.5),
 						s.FontWeight(s.Semibold),
 						s.TextColor(s.Palette.Accent),
@@ -584,7 +586,7 @@ func (w *Window) renderAFKMessageEditorView() {
 			ui.Spacer()
 
 			ui.ButtonBase().
-				Label("取消").
+				Label(locales.Cancel()).
 				OnClick(func() {
 					w.afkEditingMsg.Set(false)
 					w.afkPopoverOpen.Set(false)
@@ -595,7 +597,7 @@ func (w *Window) renderAFKMessageEditorView() {
 					s.Hover(s.Background(colorMutedPillBg)),
 				).
 				Children(func() {
-					ui.Text("取消").Style(
+					ui.Text(locales.Cancel()).Style(
 						s.FontSize(13.5),
 						s.FontWeight(s.Semibold),
 						s.TextColor(colorMutedIcon),
@@ -622,16 +624,16 @@ type dockAudioControlConfig struct {
 func (w *Window) microphoneControl() dockAudioControlConfig {
 	return dockAudioControlConfig{
 		muted:         w.micMuted,
-		mutedLabel:    "取消闭麦",
-		unmutedLabel:  "闭麦",
+		mutedLabel:    locales.UnmuteMicrophone(),
+		unmutedLabel:  locales.MuteMicrophone(),
 		iconNormal:    iconMic,
 		iconMuted:     iconMicOff,
-		arrowLabel:    "选择麦克风",
-		arrowTooltip:  "输入设备与输入音量",
+		arrowLabel:    locales.ChooseMic(),
+		arrowTooltip:  locales.InputOptions(),
 		onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
 		device:        w.inputDevice,
-		deviceTitle:   "输入设备",
-		volumeTitle:   "输入音量",
+		deviceTitle:   locales.InputDevice(),
+		volumeTitle:   locales.InputVolume(),
 		volumeSig:     w.settings.inputDB,
 	}
 }
@@ -816,7 +818,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
 
 		ui.ButtonBase().Group().
-			Label("语音设置").
+			Label(locales.VoiceSettings()).
 			OnClick(func() {
 				cfg.device.popoverOpen.Set(false)
 				w.openSettings()
@@ -832,7 +834,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 			).
 			Children(func() {
 				ui.Icon(iconSettings).Style(s.TextColor(s.Palette.TextMuted), settingsGear)
-				ui.Text("语音设置").Style(s.FontSize(13.5), s.FontWeight(s.Medium))
+				ui.Text(locales.VoiceSettings()).Style(s.FontSize(13.5), s.FontWeight(s.Medium))
 			})
 	})
 }

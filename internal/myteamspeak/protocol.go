@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
+
+	"teamspeak-client/locales"
 )
 
 // Keep the original wire fields, including repeated and unknown settings, when editing an item.
@@ -109,7 +111,7 @@ func (m message) patch(fields message, remove ...protowire.Number) message {
 	return append(result, fields...)
 }
 
-var ErrUnavailable = errors.New("暂时无法连接 myTeamSpeak，请稍后重试")
+var ErrUnavailable = locales.NewError(locales.CloudUnavailable)
 
 var client = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
@@ -198,7 +200,7 @@ func readMessage(r io.Reader) (message, error) {
 		return nil, err
 	}
 	if len(data) > maxReply || !message(data).valid() {
-		return nil, errors.New("myTeamSpeak 响应格式错误")
+		return nil, errors.New(locales.BadResponse())
 	}
 	return data, nil
 }

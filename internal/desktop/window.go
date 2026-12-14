@@ -21,6 +21,7 @@ import (
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -346,7 +347,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		w.loadPreferences()
 		local, err := store.Load()
 		if err != nil {
-			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "读取本地资料失败：" + err.Error(), Type: "error"})
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadProfileFailed(err.Error()), Type: "error"})
 		} else {
 			w.showProfile(local, true)
 		}
@@ -423,7 +424,7 @@ func (w *Window) notifyError(prefix string, err error) {
 	}
 	title := prefix
 	if err.Error() != "" {
-		title += "：" + err.Error()
+		title = locales.ErrorDetail(title, err.Error())
 	}
 	w.dispatch(func() {
 		if w.mounted {
@@ -602,12 +603,12 @@ func (w *Window) connectWithParams(params teamspeak.ConnectParams, identityID st
 	if w.store != nil {
 		id, ok := w.profile.Peek().Identity(identityID)
 		if !ok {
-			w.notifyError("连接失败", errors.New("请先在设置中选择或创建身份"))
+			w.notifyError(locales.ConnectFailed(), errors.New(locales.ChooseIdentityFirst()))
 			return
 		}
 		key, err := id.Parse()
 		if err != nil {
-			w.notifyError("读取身份失败", err)
+			w.notifyError(locales.ReadIdentityFailed(), err)
 			return
 		}
 		params.Identity = key
@@ -621,7 +622,7 @@ func (w *Window) connectWithParams(params teamspeak.ConnectParams, identityID st
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Connect(ctx, params); err != nil {
-			w.notifyError("连接失败", err)
+			w.notifyError(locales.ConnectFailed(), err)
 		}
 	}()
 }
@@ -645,7 +646,7 @@ func (w *Window) reconnect() {
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Reconnect(ctx); err != nil {
-			w.notifyError("重连失败", err)
+			w.notifyError(locales.ReconnectFailed(), err)
 		}
 	}()
 }
@@ -654,7 +655,7 @@ func (w *Window) disconnect() {
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Disconnect(ctx); err != nil {
-			w.notifyError("断开连接失败", err)
+			w.notifyError(locales.DisconnectFailed(), err)
 		}
 	}()
 }
@@ -682,7 +683,7 @@ func (w *Window) joinChannel(sessionGen uint64, channelID ts.ChannelID, password
 	ctx := w.ctx
 	go func() {
 		if err := w.service.MoveToChannel(ctx, sessionGen, channelID, password); err != nil {
-			w.notifyError("切换频道失败", err)
+			w.notifyError(locales.MoveFailed(), err)
 		}
 	}()
 }
@@ -715,7 +716,7 @@ func (w *Window) setMuteState(mic, speaker bool) {
 			if ctx.Err() == nil {
 				cancel()
 				w.cancelMute = nil
-				w.notifyError("切换静音失败", err)
+				w.notifyError(locales.MuteFailed(), err)
 			}
 		})
 	}()
@@ -731,7 +732,7 @@ func (w *Window) setAway(away bool, message string) {
 	ctx := w.ctx
 	go func() {
 		if err := w.service.SetAway(ctx, away, msg); err != nil {
-			w.notifyError("切换离开状态失败", err)
+			w.notifyError(locales.AwayFailed(), err)
 		}
 	}()
 }
@@ -786,7 +787,7 @@ func (w *Window) sendCurrentMessage() {
 					w.composerText.Set(draft)
 				}
 			})
-			w.notifyError("发送失败", err)
+			w.notifyError(locales.SendFailed(), err)
 		}
 	}()
 }
@@ -864,7 +865,7 @@ func (w *Window) showSettings(tab string) {
 func (w *Window) loadPreferences() {
 	prefs, err := w.store.LoadPreferences()
 	if err != nil {
-		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "读取偏好设置失败：" + err.Error(), Type: "error"})
+		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(err.Error()), Type: "error"})
 		return
 	}
 	w.preferencesLoaded = true
@@ -886,7 +887,7 @@ func (w *Window) loadPreferences() {
 	// Apply manual mute before the first connection can start capturing audio.
 	if prefs.MicrophoneMuted || prefs.SpeakerMuted {
 		if err := w.service.SetMuteState(w.ctx, prefs.MicrophoneMuted, prefs.SpeakerMuted); err != nil {
-			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: "恢复静音设置失败：" + err.Error(), Type: "error"})
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.RestoreMuteFailed(err.Error()), Type: "error"})
 		}
 	}
 }
@@ -917,7 +918,7 @@ func (w *Window) watchPreferences() {
 		}
 		save := func() {
 			w.flushPreferences = nil
-			w.notifyError("保存偏好设置失败", w.store.SavePreferences(next))
+			w.notifyError(locales.SavePrefsFailed(), w.store.SavePreferences(next))
 		}
 		if next.SidebarWidth != prev.SidebarWidth || next.SoundVolume != prev.SoundVolume || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
 			cancel := c.After(200*time.Millisecond, save)
@@ -934,7 +935,7 @@ func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
 	w.outputDevice.selectedID.Set(cur.OutputDeviceID)
 	w.settings.inputDB.Set(gainDB(cur.InputVolume))
 	w.settings.outputDB.Set(gainDB(cur.OutputVolume))
-	w.settings.noiseSuppression.Set(noiseLabel(cur.NoiseSuppression))
+	w.settings.noiseSuppression.Set(cur.NoiseSuppression)
 	w.settings.micLeveling.Set(cur.MicLeveling)
 	w.settings.echoCancellation.Set(cur.EchoCancellation)
 	w.settings.autoLeveling.Set(cur.AutoLeveling)
@@ -943,16 +944,12 @@ func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
 }
 
 func (w *Window) applyAudioSettings() {
-	noise := w.settings.noiseSuppression.Peek()
-	if noise == "关闭" {
-		noise = storage.NoiseOff
-	}
 	next := storage.AudioSettings{
 		InputDeviceID:    w.inputDevice.selectedID.Peek(),
 		OutputDeviceID:   w.outputDevice.selectedID.Peek(),
 		InputVolume:      linearGain(w.settings.inputDB.Peek()),
 		OutputVolume:     linearGain(w.settings.outputDB.Peek()),
-		NoiseSuppression: noise,
+		NoiseSuppression: w.settings.noiseSuppression.Peek(),
 		MicLeveling:      w.settings.micLeveling.Peek(),
 		EchoCancellation: w.settings.echoCancellation.Peek(),
 		AutoLeveling:     w.settings.autoLeveling.Peek(),
@@ -980,12 +977,12 @@ func (w *Window) refreshQuickAudioDevices() {
 			if inErr == nil {
 				w.inputDevice.devices.Set(inputs)
 			} else {
-				w.notifyError("枚举输入设备失败", inErr)
+				w.notifyError(locales.ListInputsFailed(), inErr)
 			}
 			if outErr == nil {
 				w.outputDevice.devices.Set(outputs)
 			} else {
-				w.notifyError("枚举输出设备失败", outErr)
+				w.notifyError(locales.ListOutputsFailed(), outErr)
 			}
 		})
 	}()
@@ -998,7 +995,7 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 	if w.audioService == nil {
 		if w.audioStore != nil {
 			if err := w.audioStore.Save(next); err != nil {
-				w.notifyError("保存音频设置失败", err)
+				w.notifyError(locales.SaveAudioFailed(), err)
 			}
 		}
 		return
@@ -1037,13 +1034,13 @@ func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
 						w.syncQuickAudioSignals(actual)
 					}
 				})
-				w.notifyError("应用音频设置失败", err)
+				w.notifyError(locales.ApplyAudioFailed(), err)
 				continue
 			}
 
 			if store != nil {
 				if err := store.Save(target); err != nil {
-					w.notifyError("保存音频设置失败", err)
+					w.notifyError(locales.SaveAudioFailed(), err)
 				}
 			}
 		}
@@ -1177,7 +1174,7 @@ func (w *Window) refreshAppAudioList() {
 			w.appAudio.loading.Set(false)
 			if err != nil {
 				w.appAudio.loadError.Set(err.Error())
-				w.notifyError("枚举音频应用失败", err)
+				w.notifyError(locales.ListAppsFailed(), err)
 				return
 			}
 			w.appAudio.loadError.Set("")
@@ -1197,11 +1194,11 @@ func (w *Window) selectAppAudio(app audioengine.AudioApp) {
 	}
 	snap := w.snapshot.Peek()
 	if snap.Status != ts.StatusConnected {
-		w.notifyError("共享应用音频失败", errors.New("请先连接到语音频道"))
+		w.notifyError(locales.ShareAudioFailed(), errors.New(locales.JoinVoiceFirst()))
 		return
 	}
 	if w.audioService == nil {
-		w.notifyError("音频引擎未就绪", errors.New("audio engine unavailable"))
+		w.notifyError(locales.AudioNotReady(), errors.New("audio engine unavailable"))
 		return
 	}
 
@@ -1220,7 +1217,7 @@ func (w *Window) selectAppAudio(app audioengine.AudioApp) {
 			}
 			w.refreshAppAudioState()
 			if err != nil {
-				w.notifyError("共享应用音频失败", err)
+				w.notifyError(locales.ShareAudioFailed(), err)
 			}
 		})
 	}()
@@ -1238,7 +1235,7 @@ func (w *Window) stopAppAudio() {
 			w.appAudio.busy.Set(false)
 			w.refreshAppAudioState()
 			if err != nil {
-				w.notifyError("停止共享失败", err)
+				w.notifyError(locales.StopShareFailed(), err)
 			}
 		})
 	}()
@@ -1295,13 +1292,13 @@ func bookmarkDisplayName(bm storage.Bookmark) string {
 func statusLabel(status ts.Status, reconnecting bool) string {
 	switch {
 	case status == ts.StatusConnected:
-		return "已连接"
+		return locales.Connected()
 	case reconnecting:
-		return "正在重连…"
+		return locales.Reconnecting()
 	case status == ts.StatusConnecting:
-		return "正在连接…"
+		return locales.ConnectingStatus()
 	default:
-		return "未连接"
+		return locales.Disconnected()
 	}
 }
 

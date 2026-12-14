@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/live"
+	"teamspeak-client/locales"
 )
 
 func codecLabel(name string) string {
@@ -23,7 +24,7 @@ func codecLabel(name string) string {
 
 func backendName(name string) string {
 	if name == "" {
-		return "自动选择"
+		return locales.Automatic()
 	}
 	for _, entry := range []struct{ match, label string }{
 		{"_nvenc", "NVIDIA NVENC"},
@@ -35,16 +36,16 @@ func backendName(name string) string {
 		{"_d3d11va", "Direct3D 11"},
 		{"_dxva2", "DXVA2"},
 		{"libopenh264", "Cisco OpenH264"},
-		{"libdav1d", "dav1d 软件"},
-		{"libsvtav1", "SVT-AV1 软件"},
-		{"libx264", "x264 软件"},
-		{"libx265", "x265 软件"},
+		{"libdav1d", locales.Dav1d()},
+		{"libsvtav1", locales.Svt()},
+		{"libx264", locales.X264()},
+		{"libx265", locales.X265()},
 	} {
 		if strings.Contains(name, entry.match) {
 			return entry.label + " · " + name
 		}
 	}
-	return "FFmpeg 软件 · " + name
+	return locales.Ffmpeg(name)
 }
 
 func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, error), show func(T)) {
@@ -67,33 +68,33 @@ func (w *Window) renderVideoSettings() {
 		v.DisableOpenH264 = !openH264.Peek()
 		settings.Set(v)
 	}
-	ui.Text("硬件加速").Style(s.FontSize(18), s.FontWeight(s.Semibold))
-	renderSettingsSwitchRow("使用硬件加速", "自动模式下优先用显卡，不可用时改用软件", hardware, "使用硬件加速", apply)
-	renderSettingsSwitchRow("使用 Cisco OpenH264", "用于 H.264 软件编解码", openH264, "使用 Cisco OpenH264", apply)
+	ui.Text(locales.Acceleration()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
+	renderSettingsSwitchRow(locales.UseAcceleration(), locales.AccelerationHint(), hardware, locales.UseAcceleration(), apply)
+	renderSettingsSwitchRow(locales.UseOpenH264(), locales.OpenH264Hint(), openH264, locales.UseOpenH264(), apply)
 	ui.Divider()
-	ui.Text("视频编解码器").Style(s.FontSize(16), s.FontWeight(s.Semibold))
+	ui.Text(locales.VideoCodecs()).Style(s.FontSize(16), s.FontWeight(s.Semibold))
 	ui.DynamicOn(func() [2]bool { return [2]bool{hardware.Get(), openH264.Get()} }, func(_ [2]bool) {
 		v := settings.Peek()
-		loadLiveOptions("正在检测编解码器…", func(ctx context.Context) ([3]live.Options, error) {
+		loadLiveOptions(locales.CheckingCodecs(), func(ctx context.Context) ([3]live.Options, error) {
 			return live.ProbeContext(ctx, v)
 		}, func(opts [3]live.Options) {
 			for i, codec := range live.Codecs {
 				label := codecLabel(codec)
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 					ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
-					backend := func(row string, names []string, selected string) {
+					backend := func(row string, names []string, selected string, encode bool) {
 						liveRow(row, func() {
 							if len(names) == 0 {
-								ui.Text("本机不可用").Style(s.TextColor(s.Palette.TextMuted))
+								ui.Text(locales.Unavailable()).Style(s.TextColor(s.Palette.TextMuted))
 								return
 							}
 							if !slices.Contains(names, selected) {
 								selected = ""
 							}
 							current := ui.NewSignal(selected)
-							ui.SelectNamed(current, append([]string{""}, names...), backendName).Label(label + row).Style(s.Width(280)).OnChange(func() {
+							ui.SelectNamed(current, append([]string{""}, names...), backendName).Label(locales.BackendChoice(label, row)).Style(s.Width(280)).OnChange(func() {
 								next := settings.Peek()
-								if row == "编码" {
+								if encode {
 									next.Backends[i].Encoder = current.Peek()
 								} else {
 									next.Backends[i].Decoder = current.Peek()
@@ -102,8 +103,8 @@ func (w *Window) renderVideoSettings() {
 							})
 						})
 					}
-					backend("编码", opts[i].Encoders, v.Backends[i].Encoder)
-					backend("解码", opts[i].Decoders, v.Backends[i].Decoder)
+					backend(locales.Encode(), opts[i].Encoders, v.Backends[i].Encoder, true)
+					backend(locales.Decode(), opts[i].Decoders, v.Backends[i].Decoder, false)
 				})
 			}
 		})

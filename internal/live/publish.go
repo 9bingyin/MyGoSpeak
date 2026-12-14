@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -12,6 +11,8 @@ import (
 
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/webrtc/v4"
+
+	"teamspeak-client/locales"
 )
 
 type Events struct {
@@ -37,11 +38,11 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	}
 	i := slices.Index(Codecs, c.Codec)
 	if i < 0 {
-		return errors.New("未知视频格式")
+		return errors.New(locales.UnknownFormat())
 	}
 	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
 	if len(encoders) == 0 {
-		return fmt.Errorf("未找到可用的 %s 视频编码器", c.Codec)
+		return errors.New(locales.NoEncoder(c.Codec))
 	}
 	var fallbackEncoders []string
 	if c.Codec != H264 {
@@ -109,7 +110,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 
-	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New("媒体进程启动超时，请检查采集设备")) })
+	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New(locales.WorkerTimeout())) })
 	defer startup.Stop()
 	var ready publishReadyResp
 	for {
@@ -213,18 +214,18 @@ published:
 				case slots <- struct{}{}:
 					defer func() { <-slots }()
 				default:
-					deny("观众已满")
+					deny(locales.StreamFull())
 					return
 				}
 			}
 			if c.Private && !events.Approve(request, r.Viewer()) {
-				deny("未获批准")
+				deny(locales.NotApproved())
 				return
 			}
 			if err := log.serve(request, r, &peerVideo{videoTrack: videoTrack}, audioTrack); err != nil {
 				log.failure("serve", err)
 				if request.Err() == nil && r.State() == stream.RequestPending {
-					deny("无法建立连接")
+					deny(locales.CannotConnect())
 				}
 			}
 		}()
@@ -266,7 +267,7 @@ published:
 	opusPkt := newOpusPacketizer()
 	writeAudio := d.Debug.rtpPacketWriter(audioTrack)
 	const stallTimeout = 8 * time.Second
-	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New("媒体进程超时，未收到画面或采集状态")) })
+	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New(locales.NoCaptureStatus())) })
 	defer watchdog.Stop()
 
 	for {
@@ -314,11 +315,11 @@ func (d *Display) EncoderStatus() string {
 	var parts []string
 	for i, name := range status.Encoders {
 		if name != "" {
-			parts = append(parts, fmt.Sprintf("%s · %d 人", name, status.Viewers[i]))
+			parts = append(parts, locales.ViewerCount(name, status.Viewers[i]))
 		}
 	}
 	if len(parts) == 0 {
-		return "等待观众，编码器已停用"
+		return locales.WaitingViewers()
 	}
 	return strings.Join(parts, " / ")
 }

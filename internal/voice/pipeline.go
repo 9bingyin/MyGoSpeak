@@ -20,6 +20,7 @@ import (
 
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -330,7 +331,7 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 		}
 		p.captureRunning, p.playbackRunning = true, true
 	} else if !p.captureRunning || !p.playbackRunning {
-		return errors.New("音频设备不可用")
+		return errors.New(locales.NoAudioDevice())
 	}
 	if err := p.engine.SetMicMonitor(true); err != nil {
 		if offline {
@@ -419,7 +420,7 @@ func (p *Pipeline) StopAppAudio() error {
 // SetAppAudioVolume updates the linear mix gain (0.0 to 1.0) for shared application audio.
 func (p *Pipeline) SetAppAudioVolume(volume float64) error {
 	if math.IsNaN(volume) || math.IsInf(volume, 0) {
-		return errors.New("invalid app audio volume")
+		return errors.New(locales.InvalidVolume())
 	}
 	volume = max(0.0, min(1.0, volume))
 

@@ -5,6 +5,7 @@
   "version": "0.1.0",
   "main": "./cmd/teamspeak-client",
   "out": "build",
+  "i18n": { "dir": "locales", "source": "zh-Hans" },
   "linux": {
     "webview": false
   }

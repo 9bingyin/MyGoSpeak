@@ -26,15 +26,16 @@ func main() {
 		return
 	}
 
-	mygo.App.WhenReady(func() {
-		configDir, err := mygo.App.Path(mygo.PathAppData)
-		if err != nil {
-			log.Fatalf("resolve user data path: %v", err)
-		}
+	configDir, err := mygo.App.Path(mygo.PathAppData)
+	if err != nil {
+		log.Fatalf("resolve user data path: %v", err)
+	}
 
-		// Keep the existing profile and separate Dev directory across the rename.
-		dataDir := filepath.Join(configDir, strings.Replace(mygo.App.Name(), desktop.AppName, "TeamSpeak Client", 1))
-		mygo.App.SetPath(mygo.PathUserData, dataDir)
+	// Keep the existing profile and separate Dev directory across the rename.
+	dataDir := filepath.Join(configDir, strings.Replace(mygo.App.Name(), desktop.AppName, "TeamSpeak Client", 1))
+	mygo.App.SetPath(mygo.PathUserData, dataDir)
+
+	mygo.App.WhenReady(func() {
 		profiles := storage.NewProfileStore(dataDir, mygo.Secrets)
 		audioStore := storage.NewAudioSettingsStore(dataDir)
 

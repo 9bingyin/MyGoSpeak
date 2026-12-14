@@ -18,6 +18,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 
 	"teamspeak-client/internal/myteamspeak"
+	"teamspeak-client/locales"
 )
 
 var chatLink = regexp.MustCompile(`(?i)\[url(?:=([^\]\s]+))?\]([^\[]+)\[/url\]|(?:https?://|www\.)[^\s<>"\[\]，。！？、；：”’]+`)
@@ -96,7 +97,7 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 			serverUID := w.snapshot.Peek().ServerUID
 			ui.DynamicOn(w.account.user.Get, func(user *myteamspeak.Account) {
 				if user == nil {
-					ui.Text(file.Name + " · 登录 myTeamSpeak 后查看图片").Style(s.TextColor(s.Palette.TextMuted))
+					ui.Text(locales.SignInForImage(file.Name)).Style(s.TextColor(s.Palette.TextMuted))
 					return
 				}
 				w.renderChatImage(file.Name, func(ctx context.Context) ([]byte, error) { return user.DownloadImage(ctx, serverUID, file) })
@@ -127,14 +128,14 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 
 func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, error) {
 	if len(data) > myteamspeak.MaxImageBytes {
-		return nil, "", image.Point{}, errors.New("图片超过 16 MiB")
+		return nil, "", image.Point{}, errors.New(locales.ImageTooLarge())
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", image.Point{}, err
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > (16<<20)/cfg.Height {
-		return nil, "", image.Point{}, errors.New("invalid image dimensions")
+		return nil, "", image.Point{}, errors.New(locales.ImageDimensions())
 	}
 	bitmap, err := ui.DecodeBitmapScaled(data, side)
 	size := image.Pt(cfg.Width, cfg.Height)
@@ -188,7 +189,7 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 				ui.Text(name).Style(s.SingleLine(true), s.MinWidth(0))
 				ui.Text(err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
-			ui.Button("重新加载").OnClick(retry)
+			ui.Button(locales.Reload()).OnClick(retry)
 		})
 	}, func() {
 		ui.Loading(func() { ui.Spinner() }, func() {
@@ -206,7 +207,7 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 					w.chatFileBytes -= file
 				})
 				scale := min(1, 300/width, 200/height)
-				ui.ButtonBase().Label("查看图片 "+name).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
+				ui.ButtonBase().Label(locales.ViewImage(name)).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
 					ui.Image(photo.thumbnail).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
 				})
 			})

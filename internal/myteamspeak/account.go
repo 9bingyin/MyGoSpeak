@@ -13,7 +13,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"math/bits"
 	"regexp"
 	"strings"
@@ -21,6 +20,8 @@ import (
 	"time"
 
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+
+	"teamspeak-client/locales"
 )
 
 type Account struct {
@@ -92,17 +93,17 @@ func authenticate(ctx context.Context, email string, token []byte) (message, err
 	switch code := reply.num(5); code {
 	case 200:
 		if reply.str(2) == "" || reply.str(4) == "" {
-			return nil, errors.New("myTeamSpeak 未返回会话")
+			return nil, errors.New(locales.NoSession())
 		}
 		return reply, nil
 	case 201:
 		return nil, ErrUnavailable
 	case 202:
-		return reply, errors.New("登录失败，请检查邮箱、密码及账号验证方式")
+		return reply, errors.New(locales.LoginFailed())
 	case 203:
-		return reply, errors.New("请先验证账户邮箱")
+		return reply, errors.New(locales.VerifyEmail())
 	default:
-		return reply, fmt.Errorf("myTeamSpeak 登录失败（%d）", code)
+		return reply, errors.New(locales.LoginCode(int(code)))
 	}
 }
 
@@ -183,7 +184,7 @@ func Resume(data []byte) (*Account, error) {
 	credential := m.get(10)
 	if !m.valid() || m.str(1) == "" || m.str(2) == "" || len(m.get(3)) != 32 ||
 		(len(credential) != 0 && (len(credential) != 48 || m.str(4) == "")) {
-		return nil, errors.New("保存的登录信息损坏，请重新登录")
+		return nil, errors.New(locales.InvalidSession())
 	}
 	a := &Account{session: m.str(1), owner: m.str(2), Email: m.str(4), Name: m.str(5), Avatar: AvatarURL(m.str(6))}
 	a.certificate, a.signedAvatar, a.voiceData = m.get(7), m.get(8), m.get(9)
@@ -255,7 +256,7 @@ func (a *Account) Logout(ctx context.Context) error {
 		return err
 	}
 	if code := reply.num(1); code != 204 && code != 103 {
-		return fmt.Errorf("注销会话失败（%d）", code)
+		return errors.New(locales.LogoutCode(int(code)))
 	}
 	return nil
 }
@@ -263,7 +264,7 @@ func (a *Account) Logout(ctx context.Context) error {
 // The v2 key envelope puts the GCM tag before the nonce and ciphertext.
 func unwrap(key, wrapped []byte) ([]byte, error) {
 	if len(wrapped) != 61 || wrapped[0] != 2 {
-		return nil, errors.New("账户缺少可用的同步密钥")
+		return nil, errors.New(locales.NoSyncKey())
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -310,21 +311,21 @@ func (a *Account) open(frame []byte) (message, error) {
 		return nil, err
 	}
 	if !plain.valid() {
-		return nil, errors.New("同步数据校验失败")
+		return nil, errors.New(locales.SyncVerification())
 	}
 	return plain, nil
 }
 
 func (a *Account) openBytes(frame []byte) (message, error) {
 	if len(frame) <= aes.BlockSize+sha512.Size {
-		return nil, errors.New("同步数据不完整")
+		return nil, errors.New(locales.SyncIncomplete())
 	}
 	end := len(frame) - sha512.Size
 	plain := message(frame[aes.BlockSize:end:end])
 	a.crypt(frame[:aes.BlockSize], plain)
 	digest := sha512.Sum512(plain)
 	if subtle.ConstantTimeCompare(digest[:], frame[end:]) != 1 {
-		return nil, errors.New("同步数据校验失败")
+		return nil, errors.New(locales.SyncVerification())
 	}
 	return plain, nil
 }

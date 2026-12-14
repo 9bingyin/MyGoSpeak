@@ -8,11 +8,12 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 func (w *Window) renderConnectModal() {
 	ui.Dialog(w.connectForm.open, func(panel ui.Element) {
-		panel.Label("连接服务器")
+		panel.Label(locales.ConnectServer())
 		canSubmit := func() bool {
 			return strings.TrimSpace(w.connectForm.address.Get()) != ""
 		}
@@ -25,13 +26,13 @@ func (w *Window) renderConnectModal() {
 		ui.Column().Style(dialogSlide, s.Width(420), s.Padding(22), s.Gap(16)).Children(func() {
 			ui.Text(func() string {
 				if w.connectForm.editingID.Get() != "" {
-					return "编辑书签"
+					return locales.EditBookmark()
 				}
-				return "连接服务器"
+				return locales.ConnectServer()
 			}).Style(s.FontSize(17), s.FontWeight(s.Bold))
 
 			ui.Form(func() {
-				ui.Field("服务器地址", func() {
+				ui.Field(locales.ServerAddress(), func() {
 					ui.TextInput(w.connectForm.address).
 						Placeholder("ts.example.com:9987").
 						OnSubmit(submitIfReady).
@@ -39,46 +40,46 @@ func (w *Window) renderConnectModal() {
 						Style(s.Width(s.Fill))
 				})
 
-				ui.Field("身份", func() {
+				ui.Field(locales.Identity(), func() {
 					ui.Row().Style(s.Width(s.Fill)).Children(func() { w.identitySelect(w.connectForm.identityID, true) })
 				})
-				ui.Field("昵称", func() {
+				ui.Field(locales.Nickname(), func() {
 					ui.TextInput(w.connectForm.nickname).
-						Placeholder("留空使用身份昵称").
+						Placeholder(locales.UseNickname()).
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
 
-				ui.Field("书签名称", func() {
+				ui.Field(locales.BookmarkName(), func() {
 					ui.TextInput(w.connectForm.name).
-						Placeholder("留空使用服务器地址").
+						Placeholder(locales.UseAddress()).
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
 
-				ui.Field("服务器密码", func() {
+				ui.Field(locales.ServerPassword(), func() {
 					ui.TextInput(w.connectForm.serverPassword).
 						Password(true).
-						Placeholder("可选").
+						Placeholder(locales.Optional()).
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
 
-				ui.Field("默认频道", func() {
+				ui.Field(locales.DefaultChannel(), func() {
 					ui.TextInput(w.connectForm.defaultChannel).
-						Placeholder("可选").
+						Placeholder(locales.Optional()).
 						OnSubmit(submitIfReady).
 						Style(s.Width(s.Fill))
 				})
 
 				ui.Show(func() bool { return w.account.user.Get() != nil }, func() {
 					ui.Field("", func() {
-						ui.Checkbox(w.connectForm.shareAccount, "在此服务器使用 myTeamSpeak")
+						ui.Checkbox(w.connectForm.shareAccount, locales.UseAccount())
 					})
 				})
 				ui.Show(func() bool { return w.connectForm.editingID.Get() == "" }, func() {
 					ui.Field("", func() {
-						ui.Checkbox(w.connectForm.saveBookmark, "保存为服务器书签")
+						ui.Checkbox(w.connectForm.saveBookmark, locales.SaveBookmark())
 					})
 				})
 			})
@@ -86,20 +87,20 @@ func (w *Window) renderConnectModal() {
 			ui.Show(func() bool {
 				return w.snapshot.Get().LastError != "" && w.connectForm.editingID.Get() == ""
 			}, func() {
-				ui.Text(func() string { return "上次错误：" + w.snapshot.Get().LastError }).
+				ui.Text(func() string { return locales.LastError(w.snapshot.Get().LastError) }).
 					Style(s.FontSize(12), s.TextColor(s.Palette.Danger))
 			})
 
 			ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Spacer()
-				ui.Button("取消").OnClick(func() {
+				ui.Button(locales.Cancel()).OnClick(func() {
 					w.connectForm.open.Set(false)
 				})
 				ui.PrimaryButton(func() string {
 					if w.connectForm.editingID.Get() != "" {
-						return "保存"
+						return locales.Save()
 					}
-					return "连接"
+					return locales.Connect()
 				}).Disabled(func() bool { return !canSubmit() }).OnClick(submitIfReady)
 			})
 		})
@@ -153,25 +154,25 @@ func (w *Window) submitConnectForm() {
 
 func (w *Window) renderChannelPasswordModal() {
 	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
-		panel.Label("加入受密码保护的频道")
+		panel.Label(locales.JoinProtected())
 		ui.Column().Style(dialogSlide, s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
 			ui.Text(func() string {
-				return "加入频道“" + w.passwordPrompt.channelName.Get() + "”"
+				return locales.JoinNamed(w.passwordPrompt.channelName.Get())
 			}).Style(s.FontSize(17), s.FontWeight(s.Bold))
 
 			ui.TextInput(w.passwordPrompt.password).
 				Password(true).
-				Placeholder("频道密码").
+				Placeholder(locales.ChannelPassword()).
 				OnSubmit(w.confirmChannelPassword).
 				AutoFocus().
 				Style(s.Width(s.Fill))
 
 			ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Spacer()
-				ui.Button("取消").OnClick(func() {
+				ui.Button(locales.Cancel()).OnClick(func() {
 					w.passwordPrompt.open.Set(false)
 				})
-				ui.PrimaryButton("加入").OnClick(w.confirmChannelPassword)
+				ui.PrimaryButton(locales.Join()).OnClick(w.confirmChannelPassword)
 			})
 		})
 	})
@@ -189,11 +190,11 @@ func (w *Window) confirmChannelPassword() {
 func (w *Window) renderDeleteBookmarkAlert() {
 	ui.AlertDialog(
 		w.deleteConfirm.open,
-		func() string { return "删除书签“" + w.deleteConfirm.bookmarkName.Get() + "”？" },
-		"删除后无法恢复，不会断开当前连接。",
-		ui.AlertButton{Label: "取消"},
+		func() string { return locales.DeleteNamed(w.deleteConfirm.bookmarkName.Get()) },
+		locales.DeleteWarning(),
+		ui.AlertButton{Label: locales.Cancel()},
 		ui.AlertButton{
-			Label:       "删除",
+			Label:       locales.Delete(),
 			Destructive: true,
 			OnClick: func() {
 				w.deleteBookmark(w.deleteConfirm.bookmarkID)

@@ -4,9 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
+
+	"teamspeak-client/locales"
 )
 
 type Badge struct{ Name, URL string }
@@ -44,7 +45,7 @@ func (a *Account) checkSession(ctx context.Context, session string) error {
 	case 104:
 		return ErrUnavailable
 	default:
-		return fmt.Errorf("验证登录状态失败（%d）", status)
+		return errors.New(locales.SessionCode(int(status)))
 	}
 }
 
@@ -66,7 +67,7 @@ func (a *Account) BadgeIDs(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if code := reply.num(2); code != 0 {
-		return nil, fmt.Errorf("读取徽章失败（%d）", code)
+		return nil, errors.New(locales.BadgesCode(int(code)))
 	}
 	var ids []string
 	for _, entry := range reply.all(1) {
@@ -75,7 +76,7 @@ func (a *Account) BadgeIDs(ctx context.Context) ([]string, error) {
 	return ids, nil
 }
 
-var ErrBadgeUnconfirmed = errors.New("未能确认兑换结果，请查看徽章列表")
+var ErrBadgeUnconfirmed = locales.NewError(locales.BadgeUnconfirmed)
 
 func (a *Account) RedeemBadge(ctx context.Context, code string) error {
 	session := a.sessionID()
@@ -94,11 +95,11 @@ func (a *Account) RedeemBadge(ctx context.Context, code string) error {
 		// Never replay a redemption: the server may have already consumed the code.
 		return ErrBadgeUnconfirmed
 	case 110:
-		return errors.New("兑换码无效")
+		return errors.New(locales.InvalidCode())
 	case 112:
-		return errors.New("已拥有该徽章")
+		return errors.New(locales.AlreadyOwned())
 	default:
-		return fmt.Errorf("无法兑换徽章（%d）", reply.num(3))
+		return errors.New(locales.RedeemCode(int(reply.num(3))))
 	}
 }
 
@@ -109,7 +110,7 @@ type VoiceProfile struct {
 
 func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProfile, error) {
 	if len(a.certificate) == 0 {
-		return VoiceProfile{}, errors.New("请重新登录 myTeamSpeak 获取账户证书")
+		return VoiceProfile{}, errors.New(locales.NeedCertificate())
 	}
 	profile := VoiceProfile{Certificate: a.certificate}
 	if av := a.signedAvatar; av.valid() && av.get(1) != nil && av.num(2) != 0 && len(av.get(3)) == ed25519.SignatureSize {
@@ -124,7 +125,7 @@ func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProf
 		return profile, err
 	}
 	if code := reply.num(2); code != 0 {
-		return profile, fmt.Errorf("读取签名徽章失败（%d）", code)
+		return profile, errors.New(locales.SignedBadgesCode(int(code)))
 	}
 	signed := make(map[string]message)
 	for _, item := range reply.get(1).all(1) {
@@ -140,7 +141,7 @@ func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProf
 		}
 		item := signed[id]
 		if item == nil {
-			return profile, errors.New("未取得佩戴徽章的签名，请重新同步账户")
+			return profile, errors.New(locales.NoBadgeSignature())
 		}
 		list = list.add(1, item)
 		delete(signed, id)

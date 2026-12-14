@@ -16,6 +16,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/liveengine"
+	"teamspeak-client/locales"
 )
 
 const (
@@ -241,12 +242,12 @@ func EngineStatus() string {
 	mediaMetrics.Lock()
 	defer mediaMetrics.Unlock()
 	if len(mediaMetrics.workers) == 0 {
-		return "空闲（独立子进程模式，主进程未加载媒体库）"
+		return locales.MediaIdle()
 	}
 	if mediaMetrics.lastBackend != "" {
-		return "独立子进程运行中 · " + mediaMetrics.lastBackend
+		return locales.MediaActive(mediaMetrics.lastBackend)
 	}
-	return "独立子进程运行中"
+	return locales.MediaRunning()
 }
 
 // Local in-process liveengine singleton, used only inside the media worker subprocess

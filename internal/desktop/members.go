@@ -17,6 +17,7 @@ import (
 	"teamspeak-client/internal/audioengine"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 type memberPrompt struct {
@@ -116,18 +117,18 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 		})
 		ui.DynamicOn(page.Get, func(current string) {
 			width := float32(196)
-			if current == "连接信息" {
+			if current == "connection" {
 				width = 272
 			}
 			ui.Column().Style(s.Width(width), s.Gap(2)).Children(func() {
 				if current != "" {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-						memberItem(menu, iconChevronLeft, "返回", func() { page.Set("") }, false, false).KeepOpen().Style(s.Grow(1), s.Width(s.Auto))
-						if current == "连接信息" {
-							menu.Item().Label("关闭连接信息").OnClick(func() { open.Set(false) }).Style(s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover))).Children(func() { ui.Icon(iconClose).Style(s.FontSize(14)) })
+						memberItem(menu, iconChevronLeft, locales.Back(), func() { page.Set("") }, false, false).KeepOpen().Style(s.Grow(1), s.Width(s.Auto))
+						if current == "connection" {
+							menu.Item().Label(locales.CloseConnectionInfo()).OnClick(func() { open.Set(false) }).Style(s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover))).Children(func() { ui.Icon(iconClose).Style(s.FontSize(14)) })
 						}
 					})
-					if current == "更改音量" {
+					if current == "volume" {
 						w.renderMemberVolume(menu, string(target.UID))
 					} else {
 						w.renderMemberConnection(target)
@@ -139,13 +140,13 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 					ui.Text(member.Nickname).TooltipTruncated().Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0), s.TextColor(s.Palette.TextMuted), s.FontSize(13))
 				})
 				action := func(icon *ui.SVG, kind teamspeak.MemberAction) {
-					memberItem(menu, icon, string(kind), func() { w.memberPrompt.Set(&memberPrompt{target, member.Nickname, kind}) }, kind != teamspeak.Poke, false)
+					memberItem(menu, icon, memberActionLabel(kind), func() { w.memberPrompt.Set(&memberPrompt{target, member.Nickname, kind}) }, kind != teamspeak.Poke, false)
 				}
 				if !self {
 					action(iconPoke, teamspeak.Poke)
-					memberItem(menu, iconVolume, "更改音量", func() { page.Set("更改音量") }, false, true).KeepOpen().Disabled(w.audioService == nil)
+					memberItem(menu, iconVolume, locales.ChangeVolume(), func() { page.Set("volume") }, false, true).KeepOpen().Disabled(w.audioService == nil)
 				}
-				memberItem(menu, iconActivity, "连接信息", func() { page.Set("连接信息") }, false, true).KeepOpen()
+				memberItem(menu, iconActivity, locales.ConnectionInfo(), func() { page.Set("connection") }, false, true).KeepOpen()
 				if !self {
 					ui.Divider().Style(s.Margin(4, 8))
 					action(iconKick, teamspeak.KickChannel)
@@ -177,13 +178,13 @@ func (w *Window) renderMemberVolume(menu *ui.MenuParts, uid string) {
 	ui.Column().Style(s.Width(s.Fill), s.Padding(4, 10, 8, 10), s.Gap(7)).Children(func() {
 		held := ui.NewSignal(false)
 		ui.Row().Style(s.Width(s.Fill), s.Height(21), s.Align(s.Center)).Children(func() {
-			ui.Text("更改音量").Style(s.When(held, s.Opacity(0)), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.ChangeVolume()).Style(s.When(held, s.Opacity(0)), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			ui.Spacer()
 			ui.Show(func() bool { return !held.Get() }, func() {
 				ui.Text(func() string { return gainLabel(db.Get()) }).Style(s.FontSize(12), s.FontFeatures("tnum"))
 			})
 		})
-		slider := ui.StepSlider(db, muteDB, storage.MaxGainDB, 1).Label("成员音量").Style(s.Width(s.Fill)).OnPress(held.Set).OnChange(func() { muted.Set(db.Peek() == muteDB); save() })
+		slider := ui.StepSlider(db, muteDB, storage.MaxGainDB, 1).Label(locales.MemberVolume()).Style(s.Width(s.Fill)).OnPress(held.Set).OnChange(func() { muted.Set(db.Peek() == muteDB); save() })
 		size := slider.Size()
 		ui.Show(held, func() {
 			ui.Text(func() string { return gainLabel(db.Get()) }).Style(s.Position(s.Absolute), s.Top(3), s.Left(func() float32 {
@@ -194,7 +195,7 @@ func (w *Window) renderMemberVolume(menu *ui.MenuParts, uid string) {
 		})
 	})
 	ui.DynamicOn(muted.Get, func(on bool) {
-		memberItem(menu, iconHeadphonesOff, ternaryString(on, "取消静音", "静音"), func() {
+		memberItem(menu, iconHeadphonesOff, ternaryString(on, locales.Unmute(), locales.Mute()), func() {
 			if on && db.Peek() == muteDB {
 				db.Set(0)
 			}
@@ -202,43 +203,60 @@ func (w *Window) renderMemberVolume(menu *ui.MenuParts, uid string) {
 			save()
 		}, false, false).KeepOpen()
 	})
-	memberItem(menu, iconReset, "重置", func() { db.Set(0); muted.Set(false); save() }, true, false).KeepOpen()
+	memberItem(menu, iconReset, locales.Reset(), func() { db.Set(0); muted.Set(false); save() }, true, false).KeepOpen()
+}
+
+func memberActionLabel(action teamspeak.MemberAction) string {
+	switch action {
+	case teamspeak.Poke:
+		return locales.Poke()
+	case teamspeak.KickChannel:
+		return locales.KickChannel()
+	case teamspeak.KickServer:
+		return locales.KickServer()
+	case teamspeak.BanServer:
+		return locales.BanServer()
+	}
+	return ""
 }
 
 func (w *Window) renderMemberPrompt() {
 	ui.DialogFor(w.memberPrompt, func(p *memberPrompt, panel ui.Element) {
-		title := string(p.action)
+		title := memberActionLabel(p.action)
 		panel.Label(title).Style(s.Width(356), s.Padding(20), s.Gap(14))
 		ui.Text(title+" · "+p.name).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.SingleLine(true))
 		text := ui.NewSignal("")
-		banTime := ui.NewSignal("1 小时")
+		banTime := ui.NewSignal("1h")
 		submit := func() {
-			duration, valid := map[string]time.Duration{"10 分钟": 10 * time.Minute, "1 小时": time.Hour, "1 天": 24 * time.Hour, "7 天": 7 * 24 * time.Hour, "永久": 0}[banTime.Peek()]
-			if !valid {
+			duration, err := time.ParseDuration(banTime.Peek())
+			if err != nil {
 				return
 			}
 			message := strings.TrimSpace(text.Peek())
 			w.memberPrompt.Set(nil)
 			ctx := w.mediaCtx
 			go func() {
-				w.notifyError(title+"失败", w.service.ActOnMember(ctx, p.target, p.action, message, duration))
+				w.notifyError(locales.ActionFailed(title), w.service.ActOnMember(ctx, p.target, p.action, message, duration))
 			}()
 		}
 		input := ui.TextInput(text)
 		input.AutoFocus().Style(s.Width(s.Fill))
 		if p.action == teamspeak.Poke {
-			input.Placeholder("留言（可选）").OnSubmit(submit)
+			input.Placeholder(locales.MessageOptional()).OnSubmit(submit)
 		} else {
-			input.Placeholder("原因（可选）")
+			input.Placeholder(locales.ReasonOptional())
 		}
 		if p.action == teamspeak.BanServer {
-			ui.Select(banTime, []string{"10 分钟", "1 小时", "1 天", "7 天", "永久"}).Label("封禁时长").Style(s.Width(s.Fill))
+			names := map[string]func() string{"10m": locales.TenMinutes, "1h": locales.OneHour, "24h": locales.OneDay, "168h": locales.OneWeek, "0": locales.Permanent}
+			ui.SelectNamed(banTime, []string{"10m", "1h", "24h", "168h", "0"}, func(value string) string {
+				return names[value]()
+			}).Label(locales.BanDuration()).Style(s.Width(s.Fill))
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 			ui.Spacer()
-			ui.Button("取消").OnClick(func() { w.memberPrompt.Set(nil) })
+			ui.Button(locales.Cancel()).OnClick(func() { w.memberPrompt.Set(nil) })
 			if p.action == teamspeak.Poke {
-				ui.PrimaryButton("发送").OnClick(submit)
+				ui.PrimaryButton(locales.Send()).OnClick(submit)
 			} else {
 				ui.Button(title).Style(s.TextColor(s.Palette.Danger)).OnClick(submit)
 			}
@@ -255,7 +273,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 		count int
 	}
 	var series [3]history
-	status := ui.NewSignal("正在读取连接信息…")
+	status := ui.NewSignal(locales.LoadingConnection())
 	go func() {
 		for ctx.Err() == nil {
 			info, err := w.service.MemberConnection(ctx, target)
@@ -319,8 +337,8 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					ui.Effect(func() { sample.Get(); graph.Repaint() })
 				})
 			}
-			metric(0, "数据包丢失（输入）", func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
-			metric(1, "数据包丢失（输出）", func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
+			metric(0, locales.PacketLossIn(), func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
+			metric(1, locales.PacketLossOut(), func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
 			metric(2, "Ping", func() string {
 				v := sample.Get()
 				if v.Ping == 0 {
@@ -329,10 +347,10 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 				return fmt.Sprintf("%.1f ± %.1f ms", v.Ping.Seconds()*1000, v.PingDeviation.Seconds()*1000)
 			})
 			ui.Divider()
-			metricRow("闲置时间", func() string { return memberTime(sample.Get().IdleTime) })
-			metricRow("连接时间", func() string { return memberTime(sample.Get().ConnectedTime) })
-			metricRow("已接收", func() string { return memberBytes(sample.Get().Received) })
-			metricRow("已发送", func() string { return memberBytes(sample.Get().Sent) })
+			metricRow(locales.IdleTime(), func() string { return memberTime(sample.Get().IdleTime) })
+			metricRow(locales.ConnectedTime(), func() string { return memberTime(sample.Get().ConnectedTime) })
+			metricRow(locales.Received(), func() string { return memberBytes(sample.Get().Received) })
+			metricRow(locales.Sent(), func() string { return memberBytes(sample.Get().Sent) })
 			ui.DynamicOn(func() string {
 				if ip := sample.Get().IP; ip != nil {
 					return *ip
@@ -343,9 +361,9 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					return
 				}
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text("IP 地址").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text(locales.IpAddress()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					ui.Text(ip).Selectable().TooltipTruncated().Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(12))
-					ui.ButtonBase().Label("复制 IP 地址").OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
+					ui.ButtonBase().Label(locales.CopyIP()).OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
 				})
 			})
 		}, func() { ui.Text(status).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) })

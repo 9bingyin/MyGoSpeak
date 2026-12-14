@@ -13,6 +13,7 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"teamspeak-client/internal/teamspeak"
+	"teamspeak-client/locales"
 )
 
 // Discord application sounds from 0b0t-org/discord-application-sounds, fda3dd9.
@@ -22,26 +23,27 @@ var soundFiles embed.FS
 
 // Integrated LUFS of the decoded MP3s (EBU R128, padded to at least 400 ms).
 var soundList = []struct {
-	id, label string
-	lufs      float64
+	id    string
+	label func() string
+	lufs  float64
 }{
-	{"deafen", "耳机静音", -17.8},
-	{"undeafen", "取消耳机静音", -16.6},
-	{"mute", "麦克风静音", -15.4},
-	{"unmute", "取消麦克风静音", -14.3},
-	{"reconnect", "语音连接成功", -15.8},
-	{"disconnect", "语音连接断开", -18.7},
-	{"user_join", "成员加入当前频道", -17.2},
-	{"user_leave", "成员离开当前频道", -17.8},
-	{"user_moved", "切换频道", -15.7},
-	{"message1", "收到消息", -18.1},
-	{"mention1", "收到戳一戳", -16.7},
-	{"camera_on", "摄像头开启", -14.5},
-	{"camera_off", "摄像头关闭", -18.2},
-	{"stream_started", "开始直播", -16.0},
-	{"stream_ended", "结束直播", -17.0},
-	{"stream_user_joined", "观众加入直播", -17.3},
-	{"stream_user_left", "观众离开直播", -18.4},
+	{"deafen", locales.Deafen, -17.8},
+	{"undeafen", locales.Undeafen, -16.6},
+	{"mute", locales.MuteMic, -15.4},
+	{"unmute", locales.UnmuteMic, -14.3},
+	{"reconnect", locales.VoiceConnect, -15.8},
+	{"disconnect", locales.VoiceDisconnect, -18.7},
+	{"user_join", locales.MemberJoined, -17.2},
+	{"user_leave", locales.MemberLeft, -17.8},
+	{"user_moved", locales.MoveChannel, -15.7},
+	{"message1", locales.NewMessage, -18.1},
+	{"mention1", locales.PokeReceived, -16.7},
+	{"camera_on", locales.CameraOn, -14.5},
+	{"camera_off", locales.CameraOff, -18.2},
+	{"stream_started", locales.StartStream, -16.0},
+	{"stream_ended", locales.EndStream, -17.0},
+	{"stream_user_joined", locales.ViewerJoined, -17.3},
+	{"stream_user_left", locales.ViewerLeft, -18.4},
 }
 
 type soundEffects struct {
@@ -87,7 +89,7 @@ func (w *Window) playSound(id string) {
 	go func() {
 		sound, err := decodeSound(id)
 		if err != nil {
-			w.notifyError("提示音解码失败", err)
+			w.notifyError(locales.DecodeSoundFailed(), err)
 			return
 		}
 		w.dispatch(func() {
@@ -153,28 +155,31 @@ func (fx *soundEffects) renderSettings() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(12, 0), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colorHairline)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.Align(s.Start), s.Gap(4)).Children(func() {
 				ui.Text(label).Style(s.FontSize(14), s.FontWeight(s.Medium))
-				ui.ButtonBase().Label("预览" + label).OnClick(func() { fx.play(id) }).Children(func() {
-					ui.Text("预览音效").Style(s.FontSize(12), s.TextColor(s.Palette.Accent))
+				ui.ButtonBase().Label(locales.PreviewSound(label)).OnClick(func() { fx.play(id) }).Children(func() {
+					ui.Text(locales.PreviewEffect()).Style(s.FontSize(12), s.TextColor(s.Palette.Accent))
 				})
 			})
-			ui.Switch(enabled, "").Label("启用" + label + "提示音").OnChange(func() { fx.disabled.Set(id, !enabled.Peek()) })
+			ui.Switch(enabled, "").Label(locales.EnableSound(label)).OnChange(func() { fx.disabled.Set(id, !enabled.Peek()) })
 		})
 	}
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
-			ui.Text("总音量").Style(s.FontSize(14), s.FontWeight(s.Medium))
-			ui.StepSlider(fx.volume, 0, 150, 1).Label("提示音音量").OnChange(fx.updateVolume).Style(s.Grow(1))
+			ui.Text(locales.MasterVolume()).Style(s.FontSize(14), s.FontWeight(s.Medium))
+			ui.StepSlider(fx.volume, 0, 150, 1).Label(locales.SoundVolume()).OnChange(fx.updateVolume).Style(s.Grow(1))
 			ui.Text(func() string { return fmt.Sprintf("%.0f%%", fx.volume.Get()) }).Style(s.Width(42), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 		})
 		const common = 4
 		for _, sound := range soundList[:common] {
-			row(sound.id, sound.label)
+			row(sound.id, sound.label())
 		}
 		open := ui.NewSignal(false)
 		more := ui.CollapsibleBase(open)
-		more.Trigger.Label("更多音效").Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(16, 0)).Children(func() {
+		more.Trigger.Label(locales.MoreSounds()).Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(16, 0)).Children(func() {
 			ui.Text(func() string {
-				return fmt.Sprintf("%s %d 个音效", ternaryString(open.Get(), "收起", "展开其余"), len(soundList)-common)
+				if open.Get() {
+					return locales.HideSounds(len(soundList) - common)
+				}
+				return locales.ShowSounds(len(soundList) - common)
 			}).Style(s.FontSize(14), s.FontWeight(s.Medium), s.Grow(1))
 			ui.Icon(func() *ui.SVG {
 				if open.Get() {
@@ -186,7 +191,7 @@ func (fx *soundEffects) renderSettings() {
 		more.Panel(func(panel ui.Element) {
 			panel.Style(s.Width(s.Fill))
 			for _, sound := range soundList[common:] {
-				row(sound.id, sound.label)
+				row(sound.id, sound.label())
 			}
 		})
 	})

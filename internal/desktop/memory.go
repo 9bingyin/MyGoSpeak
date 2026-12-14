@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/live"
+	"teamspeak-client/locales"
 )
 
 type memorySample struct {
@@ -98,30 +99,30 @@ func (w *Window) renderMemory() {
 		return m
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Gap(12), s.Align(s.Stretch), s.Wrap(true)).Children(func() {
-		metricPanel("主进程", func() {
-			metricRow("进程常驻", func() string { return processSize(sample.Get().resident) })
-			metricRow(processDetailLabel, func() string { return processSize(sample.Get().detail) })
-			metricRow("Go 管理内存", func() string { return processSize(sample.Get().managed) })
-			metricRow("Go 堆已用", func() string { return processSize(sample.Get().heap) })
-			metricRow("语音引擎 Rust 堆", func() string { return processSize(sample.Get().audio) })
+		metricPanel(locales.MainProcess(), func() {
+			metricRow(locales.Resident(), func() string { return processSize(sample.Get().resident) })
+			metricRow(processDetailLabel(), func() string { return processSize(sample.Get().detail) })
+			metricRow(locales.GoMemory(), func() string { return processSize(sample.Get().managed) })
+			metricRow(locales.GoHeap(), func() string { return processSize(sample.Get().heap) })
+			metricRow(locales.RustHeap(), func() string { return processSize(sample.Get().audio) })
 		})
-		metricPanel("媒体子进程常驻", func() {
-			metricRow("开播", func() string { return bufferSize(sample.Get().publish) })
-			metricRow("观看", func() string { return bufferSize(sample.Get().watch) })
-			metricRow("来源预览", func() string { return bufferSize(sample.Get().preview) })
-			metricRow("设备与编码器探测", func() string { return bufferSize(sample.Get().probe) })
+		metricPanel(locales.MediaMemory(), func() {
+			metricRow(locales.Publishing(), func() string { return bufferSize(sample.Get().publish) })
+			metricRow(locales.Viewing(), func() string { return bufferSize(sample.Get().watch) })
+			metricRow(locales.SourcePreview(), func() string { return bufferSize(sample.Get().preview) })
+			metricRow(locales.DeviceProbe(), func() string { return bufferSize(sample.Get().probe) })
 		})
-		metricPanel("图片缓存", func() {
-			metricRow("聊天缩略图像素", func() string { return bufferSize(sample.Get().thumbs) })
-			metricRow("聊天原图文件", func() string { return bufferSize(sample.Get().files) })
-			metricRow("待发送图片", func() string { return bufferSize(sample.Get().draft) })
-			metricRow("服务器头像与图标像素", func() string { return bufferSize(sample.Get().artwork) })
+		metricPanel(locales.ImageCache(), func() {
+			metricRow(locales.Thumbnails(), func() string { return bufferSize(sample.Get().thumbs) })
+			metricRow(locales.ChatFiles(), func() string { return bufferSize(sample.Get().files) })
+			metricRow(locales.DraftImage(), func() string { return bufferSize(sample.Get().draft) })
+			metricRow(locales.Artwork(), func() string { return bufferSize(sample.Get().artwork) })
 		})
-		metricPanel("内容与缓冲区", func() {
-			metricRow("聊天正文", func() string { return bufferSize(sample.Get().messages) })
-			metricRow("连接日志文本", func() string { return bufferSize(sample.Get().logs) })
-			metricRow("直播画面 YUV", func() string { return bufferSize(sample.Get().frames) })
+		metricPanel(locales.Buffers(), func() {
+			metricRow(locales.ChatText(), func() string { return bufferSize(sample.Get().messages) })
+			metricRow(locales.LogText(), func() string { return bufferSize(sample.Get().logs) })
+			metricRow(locales.Yuv(), func() string { return bufferSize(sample.Get().frames) })
 		})
 	})
-	ui.Text("主进程各项有重叠，不能相加。Go 管理内存包含堆、栈和运行时开销。图片按每像素 4 字节估算，不含 GPU 纹理。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text(locales.MemoryHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 }

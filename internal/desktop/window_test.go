@@ -381,6 +381,29 @@ func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
 	}
 }
 
+func TestWindowLanguage(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), nil)
+	w.showSettings(settingsTabAppearance)
+	flush()
+	for _, test := range []struct{ tag, language, sounds, volume string }{
+		{"en", "Language", "Sounds", "Master volume"},
+		{"zh-Hans", "语言", "提示音", "总音量"},
+	} {
+		tt.SetLocale(test.tag)
+		if !tt.HasExactText(test.language) || !tt.HasExactText("English") || !tt.HasExactText("简体中文") {
+			t.Fatalf("missing language choices for %s", test.tag)
+		}
+		if err := tt.Click(test.sounds); err != nil {
+			t.Fatal(err)
+		}
+		if !tt.HasExactText(test.volume) {
+			t.Fatalf("missing %q", test.volume)
+		}
+		w.showSettings(settingsTabAppearance)
+		flush()
+	}
+}
+
 func TestWindowThemeFollowsSystem(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("choose", func(t *testing.T) {

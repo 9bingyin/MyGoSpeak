@@ -4,9 +4,11 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+
+	"teamspeak-client/locales"
 )
 
-const processDetailLabel = "物理内存占用"
+var processDetailLabel = locales.PhysicalMemory
 
 func processMemory(pid int) (resident, footprint uint64) {
 	addr, err := purego.Dlsym(purego.RTLD_DEFAULT, "proc_pid_rusage")

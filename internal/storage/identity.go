@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"github.com/honeybbq/teamspeak-go/identity"
+
+	"teamspeak-client/locales"
 )
 
 type Identity struct {
@@ -122,7 +124,7 @@ func ImportIdentity(path string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	result := Identity{ID: NewID(), Name: "导入的身份"}
+	result := Identity{ID: NewID(), Name: locales.ImportedIdentity()}
 	value := strings.TrimSpace(string(data))
 	for line := range strings.Lines(value) {
 		key, v, ok := strings.Cut(strings.TrimSpace(line), "=")

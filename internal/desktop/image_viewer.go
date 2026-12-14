@@ -7,6 +7,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"teamspeak-client/locales"
 )
 
 var viewerControls = s.Of(
@@ -17,7 +19,7 @@ var viewerControls = s.Of(
 func (w *Window) renderImageViewer() {
 	ui.DialogFor(w.zoomImage, func(photo *chatImage, panel ui.Element) {
 		expanded := ui.NewSignal(false)
-		panel.Label("图片预览").Style(
+		panel.Label(locales.ImagePreview()).Style(
 			s.Width(s.Percent(86)), s.Height(s.Percent(84)), s.MaxWidth(s.Fill), s.MinWidth(0),
 			s.When(expanded.Get, s.Width(s.Fill), s.Height(s.Fill)),
 			s.Padding(0), s.Gap(0), s.Radius(9), s.Overflow(s.Clip),
@@ -25,9 +27,9 @@ func (w *Window) renderImageViewer() {
 		)
 		ui.Errored(func(err error, retry func()) {
 			ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
-				ui.Text("原图解码失败")
+				ui.Text(locales.DecodeImageFailed())
 				ui.Text(err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-				ui.Button("重新加载").OnClick(retry)
+				ui.Button(locales.Reload()).OnClick(retry)
 			})
 		}, func() { renderZoomableImage(photo, expanded) })
 		ui.Row().Style(
@@ -36,7 +38,7 @@ func (w *Window) renderImageViewer() {
 		).Children(func() {
 			ui.Text(photo.name).Style(s.SingleLine(true), s.MinWidth(0), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
-		viewerButton("关闭预览", iconClose, func() { w.zoomImage.Set(nil) }).Style(
+		viewerButton(locales.ClosePreview(), iconClose, func() { w.zoomImage.Set(nil) }).Style(
 			s.Position(s.Absolute), s.Top(5), s.Right(5), viewerControls,
 		)
 	})
@@ -58,7 +60,7 @@ type imageView struct{ scale, x, y float32 }
 
 func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
 	width, height := float32(photo.size.X), float32(photo.size.Y)
-	stage := ui.Box().Label("图片画布").Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip))
+	stage := ui.Box().Label(locales.ImageCanvas()).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip))
 	size := stage.Size()
 	view := ui.NewSignal(imageView{})
 	fit := ui.NewMemo(func() float32 {
@@ -144,24 +146,24 @@ func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
 			})
 			source = func() ui.ImageSource { return bitmap.Get() }
 		}
-		ui.Image(source).Fit(ui.Contain).Label("原图").Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
+		ui.Image(source).Fit(ui.Contain).Label(locales.OriginalImage()).Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
 			box, v := size.Get(), visible.Get()
 			w, h := width*v.scale, height*v.scale
 			return s.Of(s.Width(w), s.Height(h), s.Left((box.Width-w)/2+v.x), s.Top((box.Height-h)/2+v.y))
 		}))
 	})
 	ui.Row().Style(s.Position(s.Absolute), s.Bottom(34), s.Right(8), s.Padding(2), s.Align(s.Center), s.Radius(7), viewerControls).Children(func() {
-		viewerButton("放大", iconPlus, func() { zoom(visible.Peek().scale*1.2, 0, 0) })
-		viewerButton("缩小", iconMinus, func() { zoom(visible.Peek().scale/1.2, 0, 0) })
-		viewerAction("原始大小", func() { view.Set(imageView{scale: 1}) }).Style(s.Width(54)).Children(func() {
+		viewerButton(locales.ZoomIn(), iconPlus, func() { zoom(visible.Peek().scale*1.2, 0, 0) })
+		viewerButton(locales.ZoomOut(), iconMinus, func() { zoom(visible.Peek().scale/1.2, 0, 0) })
+		viewerAction(locales.ActualSize(), func() { view.Set(imageView{scale: 1}) }).Style(s.Width(54)).Children(func() {
 			ui.Text(func() string { return fmt.Sprintf("%.0f%%", visible.Get().scale*100) }).Style(s.FontSize(12), s.FontFeatures("tnum"), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
 		})
-		viewerButton("适应窗口", iconReset, func() { view.Set(imageView{}) })
+		viewerButton(locales.FitWindow(), iconReset, func() { view.Set(imageView{}) })
 		ui.DynamicOn(expanded.Get, func(full bool) {
 			if full {
-				viewerButton("还原窗口", iconContract, func() { expanded.Set(false) })
+				viewerButton(locales.RestoreWindow(), iconContract, func() { expanded.Set(false) })
 			} else {
-				viewerButton("最大化预览", iconExpand, func() { expanded.Set(true) })
+				viewerButton(locales.MaximizePreview(), iconExpand, func() { expanded.Set(true) })
 			}
 		})
 	})

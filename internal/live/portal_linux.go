@@ -9,6 +9,8 @@ import (
 
 	"github.com/godbus/dbus/v5"
 	"github.com/honeybbq/teamspeak-go/stream"
+
+	"teamspeak-client/locales"
 )
 
 func pickPortal(ctx context.Context, src Source) (selected Source, release func(), err error) {
@@ -41,7 +43,7 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 				return nil, ctx.Err()
 			case msg := <-signals:
 				if msg == nil {
-					return nil, errors.New("系统选择器已关闭")
+					return nil, errors.New(locales.PickerClosed())
 				}
 				if msg.Path != path {
 					continue
@@ -95,13 +97,13 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		return src, nil, err
 	}
 	if len(nodes) == 0 {
-		return src, nil, errors.New("系统未返回共享来源")
+		return src, nil, errors.New(locales.NoShareSource())
 	}
 	if actual, ok := nodes[0].Properties["source_type"].Value().(uint32); ok && actual != kind {
 		if actual == 1 {
-			return src, nil, errors.New("系统选择器返回了整个屏幕，请改用支持窗口选择的系统选择器，或在“屏幕”中共享")
+			return src, nil, errors.New(locales.ScreenInstead())
 		}
-		return src, nil, errors.New("系统返回的共享来源与选择的类型不符")
+		return src, nil, errors.New(locales.WrongSource())
 	}
 	nodeID := fmt.Sprintf("%d", nodes[0].ID)
 	src.CapKind = "pipewire"
@@ -113,9 +115,9 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		}
 		return os.NewFile(uintptr(fd), "pipewire-remote"), nodeID, nil
 	}
-	src.Name = "屏幕共享"
+	src.Name = locales.ScreenShare()
 	if src.Kind == stream.SourceWindow {
-		src.Name = "窗口共享"
+		src.Name = locales.WindowShare()
 	}
 	src.Pick = nil
 	return src, func() { conn.Close() }, nil

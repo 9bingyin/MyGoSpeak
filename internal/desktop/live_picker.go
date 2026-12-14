@@ -13,6 +13,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/live"
+	"teamspeak-client/locales"
 )
 
 type sourcePicker struct {
@@ -41,7 +42,7 @@ func (p *sourcePicker) clear() {
 }
 
 func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
-	panel.Label("直播设置").Style(s.Width(s.Percent(92)), s.MaxWidth(680), s.Height(s.Percent(92)), s.MaxHeight(820), s.Padding(20), s.Gap(14))
+	panel.Label(locales.StreamSettings()).Style(s.Width(s.Percent(92)), s.MaxWidth(680), s.Height(s.Percent(92)), s.MaxHeight(820), s.Padding(20), s.Gap(14))
 	ui.OnCleanup(func() {
 		if p.release != nil {
 			p.release()
@@ -50,17 +51,17 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 		ui.Text(func() string {
 			if p.configure.Get() {
-				return "直播设置"
+				return locales.StreamSettings()
 			}
-			return "选择直播来源"
+			return locales.SelectSource()
 		}).Style(s.FontWeight(s.Semibold), s.FontSize(18))
 		ui.Spacer()
-		ui.ButtonBase().Label("关闭直播设置").OnClick(func() { w.video.picker.Set(nil) }).Children(func() { ui.Icon(iconClose).Style(s.FontSize(18)) })
+		ui.ButtonBase().Label(locales.CloseStreamSettings()).OnClick(func() { w.video.picker.Set(nil) }).Children(func() { ui.Icon(iconClose).Style(s.FontSize(18)) })
 	})
 	ui.Box().Style(s.AlignSelf(s.Center), s.Width(288), s.Height(162), s.Radius(10), s.Overflow(s.Clip), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 		ui.DynamicOn(p.selected.Get, func(src *live.Source) {
 			if src == nil {
-				ui.Text("选择来源后预览").Style(s.FontSize(13), s.TextColor(s.Hex("#b8baca")))
+				ui.Text(locales.PreviewHint()).Style(s.FontSize(13), s.TextColor(s.Hex("#b8baca")))
 				return
 			}
 			var display live.Display
@@ -89,26 +90,26 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 					if err != nil && ctx.Err() == nil {
 						w.dispatch(func() {
 							if ctx.Err() == nil {
-								w.notifyError("预览失败", err)
+								w.notifyError(locales.PreviewFailed(), err)
 							}
 						})
 					}
 				}()
 			})
-			showLivePicture(&display, true, "正在预览…")
+			showLivePicture(&display, true, locales.Previewing())
 		})
 	})
 	ui.Show(p.configure, func() { w.renderBroadcastSettings(p) }, func() {
-		ui.Segmented(p.tab, "应用程序", "屏幕", "摄像头").OnChange(p.clear)
+		ui.Segmented(p.tab, locales.Applications(), locales.Screen(), locales.Camera()).OnChange(p.clear)
 		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.DynamicOn(p.tab.Get, func(tab int) {
 				w.renderSources(p, []stream.Source{stream.SourceWindow, stream.SourceScreen, stream.SourceCamera}[tab])
 			})
 		})
 		ui.Row().Style(s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-			ui.Button("取消").OnClick(func() { w.video.picker.Set(nil) })
+			ui.Button(locales.Cancel()).OnClick(func() { w.video.picker.Set(nil) })
 			ui.Spacer()
-			ui.PrimaryButton("下一步").Disabled(func() bool { return p.selected.Get() == nil }).OnClick(func() { p.configure.Set(true) })
+			ui.PrimaryButton(locales.Next()).Disabled(func() bool { return p.selected.Get() == nil }).OnClick(func() { p.configure.Set(true) })
 		})
 	})
 }
@@ -117,11 +118,11 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
 	choosing := ui.NewSignal(false)
-	loadLiveOptions("正在查找来源…", func(context.Context) ([]live.Source, error) {
+	loadLiveOptions(locales.FindingSources(), func(context.Context) ([]live.Source, error) {
 		return live.Sources(kind)
 	}, func(list []live.Source) {
 		if len(list) == 0 {
-			ui.Text("未找到可用来源").Style(s.TextColor(s.Palette.TextMuted))
+			ui.Text(locales.NoSources()).Style(s.TextColor(s.Palette.TextMuted))
 			return
 		}
 		var thumbnails live.Previewer
@@ -149,7 +150,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 							choosing.Set(false)
 							if err != nil {
 								if !errors.Is(err, context.Canceled) {
-									w.notifyError("无法选择来源", err)
+									w.notifyError(locales.SourceFailed(), err)
 								}
 								return
 							}
@@ -161,7 +162,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 				card := ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Pick != nil && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
 					ui.Show(func() bool { return preview.Get() != nil }, func() { ui.Image(preview.Peek()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill)) }, func() {
 						if src.Minimized {
-							ui.Text("已最小化")
+							ui.Text(locales.Minimized())
 						} else if kind == stream.SourceCamera {
 							ui.Icon(iconCamera).Style(s.FontSize(30))
 						} else {
@@ -235,7 +236,7 @@ func streamLabels(values []int) []string {
 	labels := make([]string, len(values))
 	for i, value := range values {
 		if value == -1 {
-			labels[i] = "源"
+			labels[i] = locales.Source()
 		} else {
 			labels[i] = fmt.Sprint(value)
 		}
@@ -268,16 +269,16 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Grow(1)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(0, 12, 8, 0), panelMotion).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
-				ui.Text("直播画质").Style(s.FontWeight(s.Semibold), s.FontSize(14))
+				ui.Text(locales.Quality()).Style(s.FontWeight(s.Semibold), s.FontSize(14))
 				ui.Spacer()
 				ui.Show(func() bool { return preset.Get() < 0 }, func() {
 					ui.Text(func() string {
-						return fmt.Sprintf("自定义 · %s · %d fps · %d Kbps", heightLabels[height.Get()], live.FrameRates[fps.Get()], int(kbps.Get()))
+						return locales.CustomQuality(heightLabels[height.Get()], live.FrameRates[fps.Get()], int(kbps.Get()))
 					}).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 			cards := ui.SegmentedBase(preset)
-			cards.Group.Label("画质预设").Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Gap(10)).OnChange(func() {
+			cards.Group.Label(locales.QualityPreset()).Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Gap(10)).OnChange(func() {
 				v := live.Presets[preset.Peek()]
 				height.Set(slices.Index(live.Heights, v.Height))
 				fps.Set(slices.Index(live.FrameRates, live.PresetFPS))
@@ -297,17 +298,17 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				}
 			})
 			getAudio = w.renderLiveAudio(src)
-			liveRow("观看权限", func() {
-				liveChoice(privacy, "观看权限", [2]string{"公开", "需要批准"}, [2]*ui.SVG{iconGlobe, iconLock})
+			liveRow(locales.Access(), func() {
+				liveChoice(privacy, locales.Access(), [2]string{locales.Public(), locales.Approval()}, [2]*ui.SVG{iconGlobe, iconLock})
 			})
 			ui.Divider()
 			details := ui.CollapsibleBase(advanced)
-			details.Trigger.Label("高级设置").Style(
+			details.Trigger.Label(locales.Advanced()).Style(
 				s.Width(s.Fill), s.Height(34), s.Gap(8), s.Radius(8), s.Padding(0, 8), controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
 			).Children(func() {
 				ui.Icon(iconSettings).Style(s.FontSize(16))
-				ui.Text("高级设置").Style(s.FontWeight(s.Medium), s.FontSize(13))
+				ui.Text(locales.Advanced()).Style(s.FontWeight(s.Medium), s.FontSize(13))
 				ui.Spacer()
 				ui.Icon(iconChevronDown).Style(s.FontSize(15), chevronMotion, s.When(advanced.Get, s.Rotate(180)))
 			})
@@ -316,36 +317,36 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					s.Width(s.Fill), s.Gap(10), s.Padding(12), s.Background(colorRowHoverSoft), s.Radius(10),
 					ui.Animate(&ui.Transition{Animation: quickMotion}), s.Enter(s.Collapse(true)), s.Exit(s.Collapse(true)),
 				)
-				liveRow("视频编码", func() { ui.Segmented(codec, "H.264", "HEVC", "AV1") })
-				liveRow("分辨率", func() { ui.Segmented(height, heightLabels...) })
-				liveRow("帧率", func() { ui.Segmented(fps, streamLabels(live.FrameRates)...) })
-				liveRow("视频码率 (Kbps)", func() {
-					ui.NumberInput(kbps, 100, 100000, 100).Label("视频码率")
+				liveRow(locales.Codec(), func() { ui.Segmented(codec, "H.264", "HEVC", "AV1") })
+				liveRow(locales.Resolution(), func() { ui.Segmented(height, heightLabels...) })
+				liveRow(locales.FrameRate(), func() { ui.Segmented(fps, streamLabels(live.FrameRates)...) })
+				liveRow(locales.VideoKbps(), func() {
+					ui.NumberInput(kbps, 100, 100000, 100).Label(locales.VideoBitrate())
 				})
-				liveRow("音频码率 (Kbps)", func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
-				liveRow("观众上限", func() {
-					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge("不限") })
-					ui.NumberInput(limit, 0, 65535, 1).Label("观众上限").Tooltip("0 表示不限人数")
+				liveRow(locales.AudioKbps(), func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
+				liveRow(locales.ViewerLimit(), func() {
+					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge(locales.Unlimited()) })
+					ui.NumberInput(limit, 0, 65535, 1).Label(locales.ViewerLimit()).Tooltip(locales.ZeroUnlimited())
 				})
-				liveRow("连接模式", func() {
-					ui.Row().Tooltip("观众直接连接到你的设备").Style(
+				liveRow(locales.ConnectionMode(), func() {
+					ui.Row().Tooltip(locales.DirectHint()).Style(
 						s.Background(colorRowSelectFill), s.Radius(8), s.Padding(6, 12), s.Align(s.Center), s.Gap(6),
 					).Children(func() {
 						ui.Icon(iconPeers).Style(s.FontSize(16))
-						ui.Text("P2P 直连").Style(s.FontSize(13))
+						ui.Text(locales.DirectP2P()).Style(s.FontSize(13))
 					})
 				})
 			})
 		})
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-		ui.Button("返回").Disabled(p.starting).OnClick(func() { p.configure.Set(false) })
+		ui.Button(locales.Back()).Disabled(p.starting).OnClick(func() { p.configure.Set(false) })
 		ui.Text(src.Name).Style(s.MinWidth(0), s.SingleLine(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Spacer()
-		ui.PrimaryButton("开始直播").Disabled(p.starting).OnClick(func() {
+		ui.PrimaryButton(locales.StartStream()).Disabled(p.starting).OnClick(func() {
 			mix, err := getAudio()
 			if err != nil {
-				w.notifyError("无法共享音频", err)
+				w.notifyError(locales.CannotShareAudio(), err)
 				return
 			}
 			settings.Codec = live.Codecs[codec.Peek()]
@@ -399,20 +400,20 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 	mode := ui.NewSignal(initialMode)
 	master := ui.NewSignal(0.0)
 	var apps []audioSource
-	liveRow("应用程序音频", func() {
+	liveRow(locales.ApplicationAudio(), func() {
 		ui.Show(enabled, func() {
-			liveChoice(mode, "音频来源", [2]string{"所选应用", "全部应用"}, [2]*ui.SVG{iconMusic, iconVolume})
+			liveChoice(mode, locales.AudioSource(), [2]string{locales.SelectedApps(), locales.AllApps()}, [2]*ui.SVG{iconMusic, iconVolume})
 		})
-		ui.Switch(enabled, "").Label("共享应用音频")
+		ui.Switch(enabled, "").Label(locales.ShareAppAudio())
 	})
 	ui.Column().Style(
 		s.Width(s.Fill), s.Background(colorRowHoverSoft), s.Radius(10), s.Padding(8, 12), s.Gap(5),
 		ui.Animate(&ui.Transition{Animation: quickMotion}), s.Collapse(func() bool { return !enabled.Get() }),
 	).Children(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
-			liveRow("主音量", func() { liveGain("直播主音量", master) })
+			liveRow(locales.MasterGain(), func() { liveGain(locales.StreamMaster(), master) })
 		})
-		loadLiveOptions("正在查找应用…", live.AudioApps, func(list []live.AudioApp) {
+		loadLiveOptions(locales.FindingApps(), live.AudioApps, func(list []live.AudioApp) {
 			apps = make([]audioSource, 0, len(list))
 			ui.OnCleanup(func() { apps = nil })
 			for _, app := range list {
@@ -423,7 +424,7 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 				ui.Show(func() bool {
 					return mode.Get() == 0 && !slices.ContainsFunc(apps, func(a audioSource) bool { return a.selected.Get() })
 				}, func() {
-					ui.Text("选择应用，或关闭音频共享").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					ui.Text(locales.ChooseApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 				if len(apps) == 0 {
 					return
@@ -441,7 +442,7 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 								}, func() {
 									ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
 								})
-								liveGain(row.app.Name+" 音量", row.db)
+								liveGain(locales.AppGain(row.app.Name), row.db)
 							})
 						}
 					})
@@ -466,7 +467,7 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 			}
 		}
 		if !mix.Enabled() {
-			return mix, errors.New("请选择要共享音频的应用")
+			return mix, errors.New(locales.SelectAudioApps())
 		}
 		return mix, nil
 	}

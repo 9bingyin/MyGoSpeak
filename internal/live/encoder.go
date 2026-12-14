@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/native"
 
 	"teamspeak-client/internal/liveengine"
+	"teamspeak-client/locales"
 )
 
 // Captures are tightly packed I420. Reuse the native call buffer across frames.
@@ -61,7 +62,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 		if e.enc == nil {
 			if len(e.candidates) == 0 {
 				if err == nil {
-					err = errors.New("no video encoder available")
+					err = errors.New(locales.NoVideoEncoder())
 				}
 				return nil, err
 			}
@@ -114,7 +115,7 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 				}
 				return out, nil
 			}
-			err = errors.New("timed out waiting for a decodable keyframe")
+			err = errors.New(locales.KeyframeTimeout())
 		}
 		e.log("encoder=%s failed: %v", e.name, err)
 		e.candidates = e.candidates[1:]

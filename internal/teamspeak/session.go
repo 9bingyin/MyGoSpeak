@@ -20,14 +20,15 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/locales"
 )
 
 var (
-	ErrEmptyAddress    = errors.New("server address is required")
-	ErrEmptyNickname   = errors.New("nickname is required")
-	ErrNoPrivateTarget = errors.New("private message target is required")
-	ErrStaleSession    = errors.New("session changed")
-	ErrNoPreviousConn  = errors.New("no previous connection parameters")
+	ErrEmptyAddress    = locales.NewError(locales.AddressRequired)
+	ErrEmptyNickname   = locales.NewError(locales.NicknameRequired)
+	ErrNoPrivateTarget = locales.NewError(locales.TargetRequired)
+	ErrStaleSession    = locales.NewError(locales.SessionChanged)
+	ErrNoPreviousConn  = locales.NewError(locales.NoPreviousConnection)
 )
 
 // Session manages a single active teamspeak-go client and publishes immutable snapshots.
@@ -103,7 +104,7 @@ func NewSession(voice VoiceController) *Session {
 				return
 			}
 			s.mu.Lock()
-			s.appendSystemLocked(ts.TextMessageTargetServer, "语音："+err.Error())
+			s.appendSystemLocked(ts.TextMessageTargetServer, locales.VoiceError(err.Error()))
 			s.mu.Unlock()
 			s.notify()
 		},
@@ -323,7 +324,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 
 	id := params.Identity
 	if id == nil {
-		err := errors.New("missing TeamSpeak identity")
+		err := errors.New(locales.IdentityMissing())
 		s.failConnectSetup(gen, err)
 		return err
 	}
@@ -744,7 +745,7 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 		s.finishConnectingLocked()
 		s.reconnecting = false
 		s.lastError = ""
-		s.appendSystemLocked(ts.TextMessageTargetServer, "已连接到服务器")
+		s.appendSystemLocked(ts.TextMessageTargetServer, locales.ConnectedServer())
 		s.mu.Unlock()
 		s.notify()
 	})
@@ -780,9 +781,9 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			s.mu.Unlock()
 			return
 		}
-		msg := fmt.Sprintf("被 %s 移出", ev.InvokerName)
+		msg := locales.KickedBy(ev.InvokerName)
 		if ev.ReasonMessage != "" {
-			msg += "：" + ev.ReasonMessage
+			msg = locales.ErrorDetail(msg, ev.ReasonMessage)
 		}
 		s.appendSystemLocked(ts.TextMessageTargetServer, msg)
 		s.mu.Unlock()
@@ -795,9 +796,9 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			s.mu.Unlock()
 			return
 		}
-		body := ev.InvokerName + " 戳了你一下"
+		body := locales.PokedBy(ev.InvokerName)
 		if ev.Message != "" {
-			body += "：" + ev.Message
+			body = locales.ErrorDetail(body, ev.Message)
 		}
 		s.appendSystemLocked(ts.TextMessageTargetServer, body)
 		s.messages[len(s.messages)-1].Poke = true
@@ -848,12 +849,12 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 	if ev.Err != nil {
 		s.lastError = ev.Err.Error()
 		if ev.WillReconnect {
-			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接中断，正在重连：%v", ev.Err))
+			s.appendSystemLocked(ts.TextMessageTargetServer, locales.Interrupted(fmt.Sprint(ev.Err)))
 		} else {
-			s.appendSystemLocked(ts.TextMessageTargetServer, fmt.Sprintf("连接已断开：%v", ev.Err))
+			s.appendSystemLocked(ts.TextMessageTargetServer, locales.LostConnection(fmt.Sprint(ev.Err)))
 		}
 	} else {
-		s.appendSystemLocked(ts.TextMessageTargetServer, "已断开连接")
+		s.appendSystemLocked(ts.TextMessageTargetServer, locales.LeftServer())
 	}
 	s.mu.Unlock()
 	if !ev.WillReconnect {
