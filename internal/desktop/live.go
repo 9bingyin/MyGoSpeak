@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
@@ -166,7 +167,7 @@ func (w *Window) approveViewer(ctx context.Context, v stream.Viewer) bool {
 func (w *Window) renderLiveDialogs() {
 	ui.DialogFor(w.video.picker, func(p *sourcePicker, panel ui.Element) { w.renderSourcePicker(p, panel) })
 	ui.DialogFor(w.video.pending, func(req *watchRequest, panel ui.Element) {
-		panel.Label(locales.WatchRequest()).Style(s.Width(350), s.Gap(18))
+		panel.Label(locales.WatchRequest()).MaterialFunc(w.panelGlass).Style(s.Width(350), s.Gap(18))
 		ui.Text(locales.RequestFrom(req.name)).Style(s.SingleLine(true))
 		yes := false
 		ui.OnCleanup(func() {
@@ -443,14 +444,17 @@ var liveControlGroup = s.Of(
 )
 
 func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAudioControlConfig, dragging *ui.Signal[bool]) {
+	controls := func() ui.Material {
+		return w.glassMaterial(glass.Glass{Style: glass.Clear, Tint: s.RGBA(12, 13, 16, 0.86)})
+	}
 	ui.Row().Style(
 		s.Position(s.Absolute), s.Bottom(8), s.When(w.video.expanded, s.Bottom(18)),
 		s.Width(s.Fill), s.Justify(s.Center), s.Gap(10), liveControlsMotion,
 	).Children(func() {
 		if large {
-			ui.Row().Style(liveControlGroup).Children(func() { w.renderDockAudioControl(mic) })
+			ui.Row().MaterialFunc(controls).Style(liveControlGroup).Children(func() { w.renderDockAudioControl(mic) })
 		}
-		ui.Row().Style(liveControlGroup, s.Gap(4)).Children(func() {
+		ui.Row().MaterialFunc(controls).Style(liveControlGroup, s.Gap(4)).Children(func() {
 			if session.publishing {
 				icon := iconScreenStop
 				if session.camera {

@@ -31,14 +31,14 @@ func (w *Window) renderImageViewer() {
 				ui.Text(err.Error()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Button(locales.Reload()).OnClick(retry)
 			})
-		}, func() { renderZoomableImage(photo, expanded) })
+		}, func() { w.renderZoomableImage(photo, expanded) })
 		ui.Row().Style(
 			s.Height(26), s.NoShrink(true), s.Align(s.Center), s.Padding(0, 10),
 			s.Background(colorContentBg), s.BorderWidth(1, 0, 0, 0), s.BorderColor(colorHairline),
 		).Children(func() {
 			ui.Text(photo.name).Style(s.SingleLine(true), s.MinWidth(0), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
-		viewerButton(locales.ClosePreview(), iconClose, func() { w.zoomImage.Set(nil) }).Style(
+		viewerButton(locales.ClosePreview(), iconClose, func() { w.zoomImage.Set(nil) }).MaterialFunc(w.buttonGlass).Style(
 			s.Position(s.Absolute), s.Top(5), s.Right(5), viewerControls,
 		)
 	})
@@ -58,7 +58,7 @@ func viewerButton(label string, icon *ui.SVG, click func()) ui.Element {
 // Offsets are relative to the viewport center. A zero scale follows the available space.
 type imageView struct{ scale, x, y float32 }
 
-func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
+func (w *Window) renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
 	width, height := float32(photo.size.X), float32(photo.size.Y)
 	stage := ui.Box().Label(locales.ImageCanvas()).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Overflow(s.Clip))
 	size := stage.Size()
@@ -152,7 +152,7 @@ func renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]) {
 			return s.Of(s.Width(w), s.Height(h), s.Left((box.Width-w)/2+v.x), s.Top((box.Height-h)/2+v.y))
 		}))
 	})
-	ui.Row().Style(s.Position(s.Absolute), s.Bottom(34), s.Right(8), s.Padding(2), s.Align(s.Center), s.Radius(7), viewerControls).Children(func() {
+	ui.Row().MaterialFunc(w.panelGlass).Style(s.Position(s.Absolute), s.Bottom(34), s.Right(8), s.Padding(2), s.Align(s.Center), s.Radius(7), viewerControls).Children(func() {
 		viewerButton(locales.ZoomIn(), iconPlus, func() { zoom(visible.Peek().scale*1.2, 0, 0) })
 		viewerButton(locales.ZoomOut(), iconMinus, func() { zoom(visible.Peek().scale/1.2, 0, 0) })
 		viewerAction(locales.ActualSize(), func() { view.Set(imageView{scale: 1}) }).Style(s.Width(54)).Children(func() {

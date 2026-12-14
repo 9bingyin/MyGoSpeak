@@ -201,6 +201,8 @@ type Window struct {
 	themeMode                 *ui.Signal[int]
 	lightTheme, darkTheme     *ui.Signal[int]
 	themeAccent               *ui.Signal[int]
+	liquidGlass               *ui.Signal[bool]
+	glassEnabled              func() bool
 	preferencesLoaded         bool
 	flushPreferences          func()
 
@@ -276,6 +278,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		lightTheme:        ui.NewSignal(0),
 		darkTheme:         ui.NewSignal(0),
 		themeAccent:       ui.NewSignal(0),
+		liquidGlass:       ui.NewSignal(false),
 		treeExpanded:      ui.NewSet[treeNodeKey](),
 		selectedTreeKey:   ui.NewSignal(treeNodeKey{}),
 		seenChannels:      make(map[ts.ChannelID]bool),
@@ -443,6 +446,7 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	ui.Effect(w.applyTheme)
+	w.setupGlass(c)
 	if win := mygo.CurrentWindow(); runtime.GOOS == "windows" && win != nil {
 		ui.Watch(func() mygo.ThemeSource {
 			if c.Theme().Dark || w.video.expanded.Get() {
@@ -469,7 +473,7 @@ func (w *Window) View() {
 		Limits(ui.SplitLimits{FirstMin: minSidebarWidth, FirstMax: maxSidebarWidth, SecondMin: minMainWorkspaceWidth}).
 		Reset(defaultSidebarWidth).
 		Collapsed(w.video.fullscreen).
-		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg)).
+		Style(s.Width(s.Fill), s.Height(s.Fill)).
 		OnKey(func(ev ui.KeyEvent) bool {
 			if ev.Mods != 0 || sidebar.FocusWithin() || workspace.FocusWithin() {
 				return false
@@ -877,6 +881,7 @@ func (w *Window) loadPreferences() {
 	w.lightTheme.Set(themeIndex(lightThemes, prefs.LightTheme))
 	w.darkTheme.Set(themeIndex(darkThemes, prefs.DarkTheme))
 	w.themeAccent.Set(max(0, slices.Index(accentNames[:], prefs.ThemeAccent)))
+	w.liquidGlass.Set(prefs.LiquidGlass)
 	if prefs.SidebarWidth > 0 {
 		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
 	}
@@ -903,6 +908,7 @@ func (w *Window) watchPreferences() {
 			LightTheme:         lightThemes[w.lightTheme.Get()].name,
 			DarkTheme:          darkThemes[w.darkTheme.Get()].name,
 			ThemeAccent:        accentNames[w.themeAccent.Get()],
+			LiquidGlass:        w.liquidGlass.Get(),
 			SidebarWidth:       w.sidebarWidth.Get(),
 			BookmarksCollapsed: !w.bookmarksExpanded.Get(),
 			MicrophoneMuted:    w.manualMicMuted.Get(),

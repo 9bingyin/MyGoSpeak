@@ -2530,6 +2530,18 @@ func (msgs Messages) EnableGain() string {
 	return Catalog.Format(msgs.locale, "enableGain", nil)
 }
 
+// EnableLiquidGlass says "启用液态玻璃"
+// in the language the app shows.
+func EnableLiquidGlass() string {
+	return i18n.Say(func(l string) string { return In(l).EnableLiquidGlass() })
+}
+
+// EnableLiquidGlass says "启用液态玻璃"
+// in the language of msgs.
+func (msgs Messages) EnableLiquidGlass() string {
+	return Catalog.Format(msgs.locale, "enableLiquidGlass", nil)
+}
+
 // EnableSound says "启用{name}提示音"
 // in the language the app shows.
 func EnableSound(name string) string {
@@ -2600,6 +2612,18 @@ func Establishing() string {
 // in the language of msgs.
 func (msgs Messages) Establishing() string {
 	return Catalog.Format(msgs.locale, "establishing", nil)
+}
+
+// EstimateHint says "* 估算值"
+// in the language the app shows.
+func EstimateHint() string {
+	return i18n.Say(func(l string) string { return In(l).EstimateHint() })
+}
+
+// EstimateHint says "* 估算值"
+// in the language of msgs.
+func (msgs Messages) EstimateHint() string {
+	return Catalog.Format(msgs.locale, "estimateHint", nil)
 }
 
 // Excellent says "极佳"
@@ -3706,6 +3730,18 @@ func (msgs Messages) LinkedBookmarks() string {
 	return Catalog.Format(msgs.locale, "linkedBookmarks", nil)
 }
 
+// LiquidGlass says "液态玻璃"
+// in the language the app shows.
+func LiquidGlass() string {
+	return i18n.Say(func(l string) string { return In(l).LiquidGlass() })
+}
+
+// LiquidGlass says "液态玻璃"
+// in the language of msgs.
+func (msgs Messages) LiquidGlass() string {
+	return Catalog.Format(msgs.locale, "liquidGlass", nil)
+}
+
 // ListAppsFailed says "枚举音频应用失败"
 // in the language the app shows.
 func ListAppsFailed() string {
@@ -4148,18 +4184,6 @@ func MemoryAllocation() string {
 // in the language of msgs.
 func (msgs Messages) MemoryAllocation() string {
 	return Catalog.Format(msgs.locale, "memoryAllocation", nil)
-}
-
-// MemoryHint says "* 估算值\u3000— 暂无数据\u3000各项不可相加"
-// in the language the app shows.
-func MemoryHint() string {
-	return i18n.Say(func(l string) string { return In(l).MemoryHint() })
-}
-
-// MemoryHint says "* 估算值\u3000— 暂无数据\u3000各项不可相加"
-// in the language of msgs.
-func (msgs Messages) MemoryHint() string {
-	return Catalog.Format(msgs.locale, "memoryHint", nil)
 }
 
 // MessageOptional says "留言（可选）"
@@ -7880,18 +7904,6 @@ func VoiceStats() string {
 // in the language of msgs.
 func (msgs Messages) VoiceStats() string {
 	return Catalog.Format(msgs.locale, "voiceStats", nil)
-}
-
-// VoiceStatsHint says "* 估算值\u3000离开此页后仅统计音频流错误"
-// in the language the app shows.
-func VoiceStatsHint() string {
-	return i18n.Say(func(l string) string { return In(l).VoiceStatsHint() })
-}
-
-// VoiceStatsHint says "* 估算值\u3000离开此页后仅统计音频流错误"
-// in the language of msgs.
-func (msgs Messages) VoiceStatsHint() string {
-	return Catalog.Format(msgs.locale, "voiceStatsHint", nil)
 }
 
 // WaitingPing says "等待延迟采样"

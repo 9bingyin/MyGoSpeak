@@ -27,6 +27,7 @@ func (w *Window) renderSidebar() ui.Element {
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Background(colorSidebarBg),
+		s.When(w.glassEnabled, s.Background(s.Transparent)),
 	).Children(func() {
 		ui.Show(isHome, func() {
 			w.renderBrandHeader()
@@ -98,6 +99,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 				s.Height(34),
 				s.Radius(8),
 				s.Background(colorElevatedBg),
+				s.When(w.glassEnabled, s.Radius(17), s.Background(colorContentBg.Alpha(0.48))),
 				s.BorderColor(colorHairline),
 				s.FontSize(12.5),
 			)
@@ -111,6 +113,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 				s.Padding(0, 6, 0, 8),
 				s.Radius(8),
 				s.Background(colorElevatedBg),
+				s.When(w.glassEnabled, s.Background(s.Transparent)),
 				s.Align(s.Center),
 				s.Gap(4),
 			).Children(func() {
@@ -247,12 +250,14 @@ func (w *Window) renderServerSwitcherHeader() {
 	).Children(func() {
 		switcher := ui.ButtonBase().
 			Label(locales.SwitchServer()).
+			MaterialFunc(w.buttonGlass).
 			Tooltip(serverTitle).
 			Style(
 				s.Width(s.Fill),
 				s.Height(34),
 				s.Padding(0, 8),
 				s.Radius(7),
+				s.When(w.glassEnabled, s.Radius(17)),
 				s.Align(s.Center),
 				s.Gap(8),
 				s.Hover(s.Background(colorRowSelectFill)),
@@ -419,6 +424,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	row := treeContentRow(r).Style(
 		s.Height(32), s.Padding(0, 4, 0, 9), s.Radius(8), s.Gap(9),
 		s.Background(s.Palette.SurfaceHover),
+		s.When(w.glassEnabled, s.Background(colorRowSelectFill), s.Radius(16)),
 		s.When(isCurrent, s.Background(colorActiveChannelFill)),
 		s.Hover(s.Background(s.Palette.SurfacePressed)),
 	)

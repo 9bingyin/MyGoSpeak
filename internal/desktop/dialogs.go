@@ -13,7 +13,7 @@ import (
 
 func (w *Window) renderConnectModal() {
 	ui.Dialog(w.connectForm.open, func(panel ui.Element) {
-		panel.Label(locales.ConnectServer())
+		panel.Label(locales.ConnectServer()).MaterialFunc(w.panelGlass)
 		canSubmit := func() bool {
 			return strings.TrimSpace(w.connectForm.address.Get()) != ""
 		}
@@ -154,7 +154,7 @@ func (w *Window) submitConnectForm() {
 
 func (w *Window) renderChannelPasswordModal() {
 	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
-		panel.Label(locales.JoinProtected())
+		panel.Label(locales.JoinProtected()).MaterialFunc(w.panelGlass)
 		ui.Column().Style(dialogSlide, s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
 			ui.Text(func() string {
 				return locales.JoinNamed(w.passwordPrompt.channelName.Get())

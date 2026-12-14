@@ -201,5 +201,5 @@ func (w *Window) renderMemory() {
 			}
 		})
 	})
-	ui.Text(locales.MemoryHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text(locales.EstimateHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 }

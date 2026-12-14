@@ -114,6 +114,7 @@ func (w *Window) renderSettingsDialog() {
 			s.MaxWidth(1040),
 			s.Radius(12),
 			s.Background(colorContentBg),
+			s.When(w.glassEnabled, s.Background(s.Transparent)),
 			s.BorderWidth(1),
 			s.BorderColor(colorHairline),
 			s.Shadow(s.BoxShadow{Y: 16, Blur: 48, Color: s.RGBA(0, 0, 0, 0.4)}),
@@ -128,7 +129,7 @@ func (w *Window) renderSettingsDialog() {
 }
 
 func (w *Window) renderSettingsSidebar() {
-	ui.Column().Style(
+	ui.Column().MaterialFunc(w.sidebarGlass).Style(
 		s.Width(228),
 		s.Height(s.Fill),
 		s.NoShrink(true),
@@ -552,7 +553,7 @@ func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
 		})
 
 	sel.Popup(func(panel ui.Element) {
-		panel.Style(
+		panel.MaterialFunc(w.panelGlass).Style(
 			s.Padding(5),
 			s.Radius(8),
 			s.MaxHeight(260),

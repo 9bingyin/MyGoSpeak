@@ -145,10 +145,11 @@ func (w *Window) renderComposer() {
 		return locales.SendMessage()
 	}
 	ui.Box().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12, 10, 12)).Children(func() {
-		ui.Column().Style(
+		ui.Column().MaterialFunc(w.barGlass).Style(
 			s.Width(s.Fill), s.Radius(10), s.Background(colorComposerBg),
 			s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
 			s.Shadow(s.BoxShadow{Y: 2, Blur: 10, Color: s.RGBA(0, 0, 0, 0.16)}),
+			s.When(w.glassEnabled, s.Radius(20), s.BorderColor(s.Transparent)),
 			s.FocusWithin(s.BorderColor(s.Palette.Accent.Alpha(0.7))),
 		).Children(func() {
 			ui.DynamicOn(w.draftImage.Get, func(draft *draftImage) {

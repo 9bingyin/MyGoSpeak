@@ -48,24 +48,23 @@ func (w *Window) renderMainWorkspace() ui.Element {
 		s.Width(s.Fill),
 		s.Height(s.Fill),
 		s.Align(s.Stretch),
-		s.Background(colorContentBg),
 	).Children(func() {
 		ui.Show(func() bool { return !w.video.expanded.Get() }, w.renderUnifiedToolbar)
 
-		ui.DynamicOn(w.workspaceMode, func(m workspaceMode) {
-			switch m {
-			case workspaceWelcome:
-				w.renderWelcomeState()
-			case workspaceConnecting:
-				ui.DynamicOn(func() uint64 { return w.snapshot.Get().SessionGen }, func(uint64) { w.renderConnectingState() })
-			default:
-				ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colorContentBg)).Children(func() {
+			ui.DynamicOn(w.workspaceMode, func(m workspaceMode) {
+				switch m {
+				case workspaceWelcome:
+					w.renderWelcomeState()
+				case workspaceConnecting:
+					ui.DynamicOn(func() uint64 { return w.snapshot.Get().SessionGen }, func(uint64) { w.renderConnectingState() })
+				default:
 					w.renderConnectionBanner()
 					w.renderMessageList()
 					w.renderComposer()
 					w.renderLiveStage()
-				})
-			}
+				}
+			})
 		})
 	})
 }
@@ -298,7 +297,7 @@ func (w *Window) renderWelcomeState() {
 				s.MaxWidth(760),
 				s.Gap(22),
 			).Children(func() {
-				ui.Column().Style(
+				ui.Column().MaterialFunc(w.barGlass).Style(
 					s.Width(s.Fill),
 					s.Padding(20, 22),
 					s.Gap(14),
@@ -577,6 +576,7 @@ func (w *Window) renderMessageList() {
 		ui.Show(func() bool { return !list.AtEnd() }, func() {
 			ui.Button("").
 				Label(locales.JumpToLatest()).
+				MaterialFunc(w.buttonGlass).
 				OnClick(list.ScrollToEnd).
 				Style(
 					s.Position(s.Absolute),

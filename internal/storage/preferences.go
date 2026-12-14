@@ -22,6 +22,7 @@ type Preferences struct {
 	LightTheme         string                  `json:"light_theme,omitempty"`
 	DarkTheme          string                  `json:"dark_theme,omitempty"`
 	ThemeAccent        string                  `json:"theme_accent,omitempty"`
+	LiquidGlass        bool                    `json:"liquid_glass,omitempty"`
 	SidebarWidth       float32                 `json:"sidebar_width"`
 	BookmarksCollapsed bool                    `json:"bookmarks_collapsed"`
 	MicrophoneMuted    bool                    `json:"microphone_muted"`

@@ -73,7 +73,10 @@ func main() {
 			Height:    780,
 			MinWidth:  800,
 			MinHeight: 540,
-			Content:   ui.View(view.View),
+			// Windows can only switch materials on a window created with one.
+			Vibrancy:    mygo.VibrancyGlass,
+			Transparent: runtime.GOOS == "linux",
+			Content:     ui.View(view.View),
 		}
 		if runtime.GOOS == "windows" {
 			opts.TitleBarStyle = mygo.TitleBarHidden

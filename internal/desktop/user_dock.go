@@ -19,12 +19,13 @@ func (w *Window) renderUserDock() {
 		s.NoShrink(true),
 		s.Padding(0, 8, 8, 8),
 	).Children(func() {
-		ui.Column().Style(
+		ui.Column().MaterialFunc(w.barGlass).Style(
 			s.Width(s.Fill),
 			s.Radius(12),
 			s.Background(colorUserDockBg),
 			s.BorderWidth(1),
 			s.BorderColor(colorUserDockBorder),
+			s.When(w.glassEnabled, s.Radius(18), s.BorderColor(s.Transparent)),
 			s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.22)}),
 		).Children(func() {
 			w.renderVoiceConnectedStrip()
@@ -96,7 +97,7 @@ func (w *Window) renderVoiceControls() {
 		})
 
 		ui.Popover(shareBtn, w.appAudio.open, func(panel ui.Element) {
-			panel.Style(panelMotion)
+			panel.MaterialFunc(w.panelGlass).Style(panelMotion)
 			w.renderAppAudioPopover()
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 
@@ -394,7 +395,7 @@ func (w *Window) renderDockAFKControl() {
 }
 
 func (w *Window) renderAFKPopover(panel ui.Element) {
-	panel.Style(
+	panel.MaterialFunc(w.panelGlass).Style(
 		panelMotion,
 		s.Width(272),
 		s.Padding(8),
@@ -718,12 +719,14 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 			Label(cfg.arrowLabel).
 			Tooltip(cfg.arrowTooltip).
 			OnClick(func() {
-				open := cfg.device.popoverOpen.Peek()
-				w.closeQuickAudioPopovers()
-				if !open {
-					cfg.device.popoverOpen.Set(true)
-					w.refreshQuickAudioDevices()
+				if cfg.device.popoverOpen.Peek() {
+					cfg.device.popoverOpen.Set(false)
+					cfg.device.menuOpen.Set(false)
+					return
 				}
+				w.closeQuickAudioPopovers()
+				cfg.device.popoverOpen.Set(true)
+				w.refreshQuickAudioDevices()
 			}).
 			Style(
 				s.Width(16),
@@ -762,7 +765,7 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 }
 
 func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlConfig) {
-	panel.Style(
+	panel.MaterialFunc(w.panelGlass).Style(
 		panelMotion,
 		s.Width(242),
 		s.Padding(6),
@@ -840,7 +843,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 }
 
 func (w *Window) renderQuickDeviceSubmenu(panel ui.Element, cfg dockAudioControlConfig) {
-	panel.Style(
+	panel.MaterialFunc(w.panelGlass).Style(
 		submenuMotion,
 		s.Width(306),
 		s.MaxHeight(320),

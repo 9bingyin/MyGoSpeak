@@ -2,10 +2,12 @@ package desktop
 
 import (
 	"cmp"
+	"runtime"
 	"slices"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/i18n"
+	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -99,6 +101,60 @@ func (w *Window) applyTheme() {
 	}
 }
 
+func (w *Window) setupGlass(c *ui.Context) {
+	w.glassEnabled = func() bool { return w.liquidGlass.Get() && !c.Preferences().ReduceTransparency }
+	vibrant := c.Vibrancy()
+	if win := mygo.CurrentWindow(); win != nil && runtime.GOOS != "linux" {
+		ui.Watch(w.glassEnabled, func(on, _ bool) {
+			if on {
+				win.SetVibrancy(mygo.VibrancyGlass)
+			} else {
+				win.SetVibrancy(mygo.VibrancyNone)
+			}
+		})
+	}
+
+	// The compositor draws behind the root, outside the glass shader's input.
+	c.Root().Style(s.Dynamic(func() s.Attr {
+		if !w.glassEnabled() {
+			return s.Attr{}
+		}
+		native := vibrant.Get()
+		if c.Preferences().HighContrast || (!native && runtime.GOOS != "linux") {
+			return s.Background(colorSidebarBg)
+		}
+		// Keep text legible over an unblurred desktop or an opposite system theme.
+		if !native || w.themeMode.Get() != 0 {
+			return s.Background(colorSidebarBg.Alpha(0.82))
+		}
+		return s.Background(colorSidebarBg.Alpha(0.28))
+	}))
+}
+
+func (w *Window) glassMaterial(g glass.Glass) ui.Material {
+	if !w.glassEnabled() {
+		return nil
+	}
+	return g
+}
+
+func (w *Window) panelGlass() ui.Material {
+	return w.glassMaterial(glass.Glass{Tint: s.Palette.Surface.Alpha(0.72)})
+}
+
+func (w *Window) sidebarGlass() ui.Material {
+	tint := s.LightDark(s.Palette.Surface.Alpha(0.78), s.Palette.Surface.Alpha(0.42))
+	return w.glassMaterial(glass.Glass{Clarity: 0.35, Tint: tint})
+}
+
+func (w *Window) barGlass() ui.Material {
+	return w.glassMaterial(glass.Glass{Tint: s.Palette.Accent.Alpha(0.09)})
+}
+
+func (w *Window) buttonGlass() ui.Material {
+	return w.glassMaterial(glass.Glass{Interactive: true, Tint: s.Palette.Surface.Alpha(0.72)})
+}
+
 func (w *Window) renderSettingsAppearanceTab() {
 	tags := append([]string{""}, locales.Catalog.Languages()...)
 	var chosen string
@@ -122,6 +178,7 @@ func (w *Window) renderSettingsAppearanceTab() {
 		ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
 		ui.Segmented(w.themeMode, locales.System(), locales.Dark(), locales.Light())
 	})
+	renderSettingsSwitchRow(locales.LiquidGlass(), "", w.liquidGlass, locales.EnableLiquidGlass(), nil)
 	w.renderThemeChoices(locales.LightTheme(), w.lightTheme, lightThemes)
 	w.renderThemeChoices(locales.DarkTheme(), w.darkTheme, darkThemes)
 	ui.Show(func() bool { return w.lightTheme.Get() != 0 || w.darkTheme.Get() != 0 }, func() {

@@ -139,7 +139,7 @@ func (w *Window) renderVoiceConnection() {
 		})
 	})
 	ui.PopoverBase(trigger, open, func(panel ui.Element) {
-		panel.Style(panelMotion, s.Width(296), s.Padding(16), s.Gap(10), s.Radius(12), s.Background(colorUserDockBg),
+		panel.MaterialFunc(w.panelGlass).Style(panelMotion, s.Width(296), s.Padding(16), s.Gap(10), s.Radius(12), s.Background(colorUserDockBg),
 			s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.24)}))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			ui.Text(locales.VoiceDetails()).Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Semibold))

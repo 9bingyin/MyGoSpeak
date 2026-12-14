@@ -277,7 +277,7 @@ func (w *Window) renderVoiceStats() {
 				metricRow(locales.PlaybackErrors(), func() string { return fmt.Sprint(sample().stats.PlaybackStreamErrors) })
 			})
 		})
-		ui.Text(locales.VoiceStatsHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		ui.Text(locales.EstimateHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 	})
 }
 

@@ -105,7 +105,7 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 		target := teamspeak.MemberTarget{Generation: snap.SessionGen, Session: snap.ConnectionID, ID: id, UID: *member.UID}
 		self := id == snap.SelfID
 		page := ui.NewSignal("")
-		panel.Style(s.Padding(5), s.Radius(10), s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.25)}))
+		panel.MaterialFunc(w.panelGlass).Style(s.Padding(5), s.Radius(10), s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.25)}))
 		ui.Watch(func() bool {
 			cur := w.snapshot.Get()
 			entry, ok := w.serverView.Get().Client(id)
@@ -223,7 +223,7 @@ func memberActionLabel(action teamspeak.MemberAction) string {
 func (w *Window) renderMemberPrompt() {
 	ui.DialogFor(w.memberPrompt, func(p *memberPrompt, panel ui.Element) {
 		title := memberActionLabel(p.action)
-		panel.Label(title).Style(s.Width(356), s.Padding(20), s.Gap(14))
+		panel.Label(title).MaterialFunc(w.panelGlass).Style(s.Width(356), s.Padding(20), s.Gap(14))
 		ui.Text(title+" · "+p.name).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.SingleLine(true))
 		text := ui.NewSignal("")
 		banTime := ui.NewSignal("1h")

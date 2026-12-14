@@ -415,11 +415,15 @@ func TestWindowThemeFollowsSystem(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("choose", func(t *testing.T) {
 		w, tester, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+		tester.Resize(1120, 900)
 		tester.SetDark(true)
 		w.showSettings(settingsTabAppearance)
 		flush()
 		tester.Advance(400 * time.Millisecond)
-		for _, label := range []string{"浅色主题 Latte", "深色主题 Mocha", "Teal"} {
+		if tester.Checked("启用液态玻璃") {
+			t.Fatal("liquid glass should be off by default")
+		}
+		for _, label := range []string{"启用液态玻璃", "浅色主题 Latte", "深色主题 Mocha", "Teal"} {
 			if err := tester.Click(label); err != nil {
 				t.Fatal(err)
 			}
@@ -427,6 +431,11 @@ func TestWindowThemeFollowsSystem(t *testing.T) {
 		}
 	})
 	w, tester, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), storage.NewProfileStore(dir, nil))
+	w.showSettings(settingsTabAppearance)
+	flush()
+	if !tester.Checked("启用液态玻璃") {
+		t.Fatal("liquid glass preference did not survive restart")
+	}
 	for _, dark := range []bool{true, false, true} {
 		tester.SetDark(dark)
 		var theme *ui.Theme
@@ -440,6 +449,29 @@ func TestWindowThemeFollowsSystem(t *testing.T) {
 			t.Fatalf("dark=%t: background=%v accent=%v", dark, theme.Background, theme.Accent)
 		}
 	}
+}
+
+func TestWindowGlassBackdrop(t *testing.T) {
+	w, tester, flush := newTestHarness(t, newFakeService(teamspeak.ServerSnapshot{}), nil)
+	tester.SetVibrancy(true)
+	check := func(transparent bool) {
+		t.Helper()
+		flush()
+		img := tester.Image()
+		sidebar, toolbar, content := img.RGBAAt(120, 400).A, img.RGBAAt(600, 20).A, img.RGBAAt(600, 480).A
+		if (sidebar < 255) != transparent || (toolbar < 255) != transparent || content != 255 {
+			t.Errorf("transparent=%t: sidebar=%d toolbar=%d content=%d", transparent, sidebar, toolbar, content)
+		}
+	}
+	check(false)
+	w.liquidGlass.Set(true)
+	check(true)
+	tester.SetPreferences(ui.Preferences{ReduceTransparency: true})
+	check(false)
+	tester.SetPreferences(ui.Preferences{})
+	check(true)
+	w.liquidGlass.Set(false)
+	check(false)
 }
 
 func TestWindowPreferencesSurviveRestart(t *testing.T) {
@@ -2086,6 +2118,14 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	tt.MoveTo(ui.Point{X: stage.X + 80, Y: stage.Y + 80})
 	if err := tt.Click("全屏"); err != nil {
 		t.Fatal(err)
+	}
+	for _, open := range []bool{true, false} {
+		if err := tt.Click("选择麦克风"); err != nil {
+			t.Fatal(err)
+		}
+		if _, visible := tt.Find("输入设备"); visible != open {
+			t.Fatalf("live microphone panel visible=%t, want %t", visible, open)
+		}
 	}
 	session.display.SetPreview(&ui.YUVImage{
 		Format: ui.NV12, Width: 16, Height: 16, Strides: [3]int{16, 16},
