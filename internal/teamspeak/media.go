@@ -46,40 +46,62 @@ func (s *Session) DownloadArtwork(ctx context.Context, gen uint64, key Artwork) 
 	return data, err
 }
 
-func (s *Session) PublishProfile(ctx context.Context, target MemberTarget, profile myteamspeak.VoiceProfile) error {
-	cli, err := s.memberClient(target)
-	if err != nil {
+func (s *Session) PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error {
+	s.mu.RLock()
+	cli, user := s.client, s.account
+	s.mu.RUnlock()
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if cli == nil || s.client != cli || s.generation != gen || !s.shareAccount ||
+			s.account != user || cli.Session() != connection || cli.Status() != ts.StatusConnected {
+			return ErrStaleSession
+		}
+		return nil
+	}
+	if err := check(); err != nil {
 		return err
 	}
-	if cli.ClientID() != target.ID || len(profile.Certificate) == 0 {
-		return ts.ErrInvalidCommand
-	}
-	cmd := "updatemytsdata myts_certificate=" + commands.Escape(string(profile.Certificate))
-	if len(profile.Avatar) > 0 {
-		cmd += " myts_avatar=" + commands.Escape(string(profile.Avatar))
-	}
-	cmd += " myts_signed_badge=" + commands.Escape(string(profile.Badges))
-	_, err = cli.Exec(ctx, cmd)
-	return err
-}
 
-func (s *Session) UploadAvatar(ctx context.Context, target MemberTarget, data []byte) error {
-	cli, err := s.memberClient(target)
+	var failures []error
+	send := func(cmd string) {
+		if check() != nil {
+			return
+		}
+		if _, err := cli.Exec(ctx, cmd); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	profile, err := user.VoiceProfile(ctx, badges)
 	if err != nil {
+		failures = append(failures, err)
+	}
+	if len(profile.Certificate) != 0 {
+		cmd := "updatemytsdata myts_certificate=" + commands.Escape(string(profile.Certificate))
+		if len(profile.Avatar) > 0 {
+			cmd += " myts_avatar=" + commands.Escape(string(profile.Avatar))
+		}
+		// Omit badges on lookup failure. An empty value clears them.
+		if profile.Badges != nil {
+			cmd += " myts_signed_badge=" + commands.Escape(string(profile.Badges))
+		}
+		send(cmd)
+	}
+	if tag, err := user.UserTag(ctx, matrix); err != nil {
+		failures = append(failures, err)
+	} else if tag != "" {
+		send("clientupdate client_user_tag=" + commands.Escape(tag))
+	}
+	if err := check(); err != nil {
 		return err
 	}
-	if cli.ClientID() != target.ID || len(data) == 0 {
-		return ts.ErrInvalidCommand
+	if len(failures) == 1 {
+		return failures[0]
 	}
-	if self := cli.View().Self; self == nil || self.Avatar != nil && *self.Avatar != "" {
-		return errors.New("当前服务器已有头像")
-	}
-	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
-		_, err = s3.New(cli, s3.Options{}).UploadAvatar(ctx, data, s3.TransferOptions{})
-	} else {
-		_, err = classic.New(cli, classic.Options{}).UploadAvatar(ctx, data, classic.TransferOptions{})
-	}
-	return err
+	return errors.Join(failures...)
 }
 
 type ImageUpload struct {

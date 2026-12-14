@@ -17,6 +17,9 @@ import (
 	"github.com/honeybbq/teamspeak-go/identity"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/honeybbq/teamspeak-go/versions"
+
+	"teamspeak-client/internal/myteamspeak"
+	"teamspeak-client/internal/storage"
 )
 
 var (
@@ -52,6 +55,8 @@ type Session struct {
 	hasLastParams        bool
 	lastParams           ConnectParams
 	clientInfo           string
+	account              *myteamspeak.Account
+	shareAccount         bool
 	bookmarkID           string
 	serverUID            string
 	address              string
@@ -163,6 +168,7 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 
 	if s.client != nil {
 		snap.Status = s.client.Status()
+		snap.ShareAccount = s.shareAccount
 		if s.connecting && snap.Status == ts.StatusDisconnected {
 			snap.Status = ts.StatusConnecting
 		}
@@ -191,6 +197,53 @@ func (s *Session) notify() {
 
 	for _, fn := range listeners {
 		fn(snap)
+	}
+}
+
+// New credentials only take effect on the next handshake. Opting out also
+// stops publishing and prevents a retry from reusing the old handshake options.
+func (s *Session) SetAccount(user *myteamspeak.Account, bookmarks []storage.Bookmark) {
+	s.mu.Lock()
+	last := &s.lastParams
+	if last.BookmarkID != "" {
+		for _, bm := range bookmarks {
+			if bm.ID == last.BookmarkID {
+				last.DisableMyTeamSpeak = bm.DisableMyTeamSpeak
+				break
+			}
+		}
+	} else if storage.MyTeamSpeakDisabled(bookmarks, last.Address) {
+		last.DisableMyTeamSpeak = true
+	}
+	revoked := s.shareAccount && (s.account != user || last.DisableMyTeamSpeak)
+	s.account = user
+	if !revoked {
+		s.mu.Unlock()
+		return
+	}
+	s.shareAccount = false
+	if s.connectCancel != nil {
+		s.connectCancel()
+	}
+	cli := s.client
+	stopRetry := cli != nil && (s.reconnecting || cli.Status() != ts.StatusConnected)
+	s.mu.Unlock()
+	s.notify()
+	if stopRetry {
+		// The SDK caches ShouldRetry before waiting for backoff.
+		go func() {
+			s.transitionMu.Lock()
+			defer s.transitionMu.Unlock()
+			s.mu.RLock()
+			active := s.client == cli
+			s.mu.RUnlock()
+			if !active {
+				return
+			}
+			if err := s.disconnectLocked(context.Background(), false); err != nil {
+				slog.Error("stopping myTeamSpeak reconnect", "error", err)
+			}
+		}()
 	}
 }
 
@@ -245,6 +298,9 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.hasLastParams = true
 	s.lastParams = params
 	info := s.clientInfo
+	user := s.account
+	shareAccount := !params.DisableMyTeamSpeak && user != nil && user.HasVoiceIdentity()
+	s.shareAccount = shareAccount
 	s.bookmarkID = params.BookmarkID
 	s.address = address
 	s.nickname = nickname
@@ -282,10 +338,12 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		case "darwin":
 			version = versions.OSX_3_X_X_5680278000
 		}
-		// The SDK reuses clientinit on retries, so decline new retries after opt-out.
+	}
+	if info != "" || shareAccount {
+		// Retries reuse the original client options; never retry with revoked credentials.
 		reconnect.ShouldRetry = func(err error, attempt int) bool {
 			s.mu.RLock()
-			shared := s.clientInfo == info
+			shared := s.generation == gen && (info == "" || s.clientInfo == info) && (!shareAccount || s.shareAccount)
 			s.mu.RUnlock()
 			return shared && tsclient.DefaultShouldRetry(err, attempt)
 		}
@@ -297,6 +355,14 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		tsclient.WithVersion(version),
 		tsclient.WithMetaData(info),
 		tsclient.WithReconnect(reconnect),
+	}
+	if shareAccount {
+		opt, err := user.VoiceOption()
+		if err != nil {
+			s.failConnectSetup(gen, err)
+			return err
+		}
+		opts = append(opts, opt)
 	}
 	if params.ServerPassword != "" {
 		opts = append(opts, tsclient.WithServerPassword(params.ServerPassword))
@@ -417,6 +483,7 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	}
 	s.detaching = stateChanged
 	s.client = nil
+	s.shareAccount = false
 	s.serverUID = ""
 	s.sessionCancel = nil
 	s.connectCancel = nil

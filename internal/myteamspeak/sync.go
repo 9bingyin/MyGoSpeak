@@ -145,7 +145,7 @@ func (a *Account) Pull(ctx context.Context) (*Snapshot, error) {
 		if ch == "" && data.num(10) != 0 {
 			ch = "/" + strconv.FormatUint(data.num(10), 10)
 		}
-		bm := storage.Bookmark{ID: id, Name: data.str(1), Address: address, Nickname: data.str(4), IdentityID: ref, ServerPassword: data.str(7), DefaultChannel: ch, ChannelPassword: data.str(9)}
+		bm := storage.Bookmark{ID: id, Name: data.str(1), Address: address, Nickname: data.str(4), IdentityID: ref, ServerPassword: data.str(7), DefaultChannel: ch, ChannelPassword: data.str(9), DisableMyTeamSpeak: data.numOr(22, 1) == 0}
 		var path []string
 		for parent := item.str(7); parent != "" && parent != emptyVersion; {
 			folder := snap.Items[parent]
@@ -203,6 +203,13 @@ func bookmarkFields(b, old storage.Bookmark) (message, error) {
 	}
 	if b.ChannelPassword != old.ChannelPassword {
 		fields = fields.text(9, b.ChannelPassword)
+	}
+	if b.DisableMyTeamSpeak != old.DisableMyTeamSpeak {
+		var enabled uint64 = 1
+		if b.DisableMyTeamSpeak {
+			enabled = 0
+		}
+		fields = fields.number(22, enabled)
 	}
 	return fields, nil
 }

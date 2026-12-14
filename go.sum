@@ -1,5 +1,5 @@
-github.com/9bingyin/teamspeak-go v0.0.0-20261214065708-af08e4c55943 h1:Xvs05LUxm1J27aiaMMQ7Xmyx5eSCniYBKfTls8najpo=
-github.com/9bingyin/teamspeak-go v0.0.0-20261214065708-af08e4c55943/go.mod h1:wEHXL2ujtA3qi5ewO8P2TojFA8ZKtfGZk+tFn1S+mUY=
+github.com/9bingyin/teamspeak-go v0.0.0-20261214100722-34cddcee551c h1:umC6RvcDj5BR3jVc9YEqxZw3P6UyvZPTXPbkBZI0F0w=
+github.com/9bingyin/teamspeak-go v0.0.0-20261214100722-34cddcee551c/go.mod h1:wEHXL2ujtA3qi5ewO8P2TojFA8ZKtfGZk+tFn1S+mUY=
 github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12 h1:C34LW7dhWgjAaAOdNB8z2UCyJsXDjC6UTILljHuqOlI=
 github.com/c2sp/wycheproof v0.0.0-20260105152342-fca0d3ba9f12/go.mod h1:U1QjrC6KepOmtVmJn3QsKOTd9HliGr/da5afPEhLRnk=
 github.com/cloudflare/circl v1.6.2 h1:hL7VBpHHKzrV5WTfHCaBsgx/HGbBYlgrwvNXEVDYYsQ=

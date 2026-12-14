@@ -17,7 +17,6 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
 )
 
 type accountState struct {
@@ -60,6 +59,7 @@ func (w *Window) showProfile(p storage.Profile, reset bool) {
 		icons[bm.Address] = w.bookmarkIcons[bm.Address]
 	}
 	w.bookmarkIcons = icons
+	w.service.SetAccount(w.account.user.Peek(), p.Bookmarks)
 	w.profile.Set(p)
 	if _, ok := p.Identity(w.account.selected.Peek()); reset || !ok || w.account.selected.Peek() == "" {
 		w.account.selected.Set(current.ID)
@@ -161,8 +161,12 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 		}
 	}
 	if err != nil {
+		var saveErr, cleanupErr error
 		if user != nil && myteamspeak.IsUnavailable(w.ctx, err) {
-			if !fresh || mygo.Secrets.Set(accountSecret, user.SessionData()) == nil {
+			if fresh {
+				saveErr = mygo.Secrets.Set(accountSecret, user.SessionData())
+			}
+			if saveErr == nil {
 				w.dispatch(func() {
 					a := &w.account
 					a.busy.Set(false)
@@ -173,7 +177,10 @@ func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
 			}
 		}
 		if fresh && user != nil {
-			_ = user.Logout(w.ctx)
+			cleanupErr = user.Logout(w.ctx)
+		}
+		if saveErr != nil || cleanupErr != nil {
+			err = errors.Join(err, saveErr, cleanupErr)
 		}
 		if !fresh && errors.Is(err, myteamspeak.ErrSessionExpired) {
 			w.notifyError("清除过期登录信息失败", mygo.Secrets.Delete(accountSecret))
@@ -310,6 +317,7 @@ func (w *Window) logout() {
 	a.stop()
 	a.busy.Set(true)
 	a.signingOut = true
+	w.service.SetAccount(nil, nil)
 	a.status.Set("正在退出…")
 	go func() {
 		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) {
@@ -354,6 +362,9 @@ func (w *Window) renderAccountTab() {
 					ui.Column().Style(s.Grow(1), s.Gap(4)).Children(func() {
 						ui.Text(user.Name).Style(s.FontWeight(s.Semibold))
 						ui.Text(user.Email).Selectable().Style(s.TextColor(s.Palette.TextMuted))
+						if !user.HasVoiceIdentity() {
+							ui.Text("请退出后重新登录，以便在语音服务器上验证账户").Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
+						}
 					})
 					ui.Button("退出登录").Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.logout)
 				})
@@ -396,85 +407,36 @@ func (w *Window) renderAccountTab() {
 	})
 	ui.DynamicOn(a.user.Get, func(user *myteamspeak.Account) {
 		if user != nil {
-			w.renderServerProfile(user)
 			settingsCard("徽章", func() { w.renderAccountBadges(user) })
 		}
 	})
 }
 
-func (w *Window) renderServerProfile(user *myteamspeak.Account) {
-	ui.DynamicOn(func() teamspeak.MemberTarget {
+// Bind publication to the connection, not to the lifetime of the settings tab.
+func (w *Window) watchVoiceProfile() {
+	type publication struct {
+		gen, connection uint64
+		badges, matrix  string
+	}
+	ui.Watch(func() publication {
 		snap := w.snapshot.Get()
-		if self := snap.View.Self; snap.Status == ts.StatusConnected && self != nil && self.UID != nil {
-			return teamspeak.MemberTarget{Generation: snap.SessionGen, Session: snap.ConnectionID, ID: snap.SelfID, UID: *self.UID}
+		base := w.account.base.Get()
+		if snap.Status != ts.StatusConnected || snap.Reconnecting || !snap.ShareAccount || base == nil {
+			return publication{}
 		}
-		return teamspeak.MemberTarget{}
-	}, func(target teamspeak.MemberTarget) {
-		if target.UID == "" {
+		return publication{snap.SessionGen, snap.ConnectionID, base.DisplayedBadges, base.ChatUserID}
+	}, func(p, _ publication) {
+		if p.connection == 0 {
 			return
 		}
 		ctx, cancel := context.WithCancel(w.mediaCtx)
 		ui.OnCleanup(cancel)
-		busy := ui.NewSignal(false)
-		status := ui.NewSignal("")
-		run := func(upload bool) {
-			if busy.Peek() {
-				return
+		go func() {
+			err := w.service.PublishProfile(ctx, p.gen, p.connection, p.badges, p.matrix)
+			if ctx.Err() == nil {
+				w.notifyError("同步 myTeamSpeak 资料失败", err)
 			}
-			selected := w.account.base.Peek().DisplayedBadges
-			busy.Set(true)
-			status.Set("正在发送…")
-			go func() {
-				var err error
-				if upload {
-					var data []byte
-					data, err = user.AvatarImage(ctx)
-					if err == nil {
-						err = w.service.UploadAvatar(ctx, target, data)
-					}
-				} else {
-					var profile myteamspeak.VoiceProfile
-					profile, err = user.VoiceProfile(ctx, selected)
-					if err == nil {
-						err = w.service.PublishProfile(ctx, target, profile)
-					}
-				}
-				w.dispatch(func() {
-					if ctx.Err() != nil {
-						return
-					}
-					busy.Set(false)
-					if err != nil {
-						status.Set(err.Error())
-						return
-					}
-					status.Set("已发送")
-				})
-			}()
-		}
-		settingsCard("当前服务器", func() {
-			ui.Text(func() string {
-				self := w.serverView.Get().Self
-				if self == nil {
-					return ""
-				}
-				avatar := "未收到头像"
-				if memberAvatar(*self) != (avatarSource{}) {
-					avatar = "已收到头像"
-				}
-				return fmt.Sprintf("服务器回传 · %s · %d 枚徽章", avatar, len(displayedBadgeIDs(memberBadges(*self))))
-			}).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(8)).Children(func() {
-				ui.Button("发布账户头像和佩戴的徽章").Disabled(busy.Get).OnClick(func() { run(false) })
-				ui.Show(func() bool {
-					self := w.serverView.Get().Self
-					return user.Avatar != "" && self != nil && memberAvatar(*self) == (avatarSource{})
-				}, func() {
-					ui.Button("上传账户头像作为服务器头像").Disabled(busy.Get).OnClick(func() { run(true) })
-				})
-			})
-			ui.Show(func() bool { return status.Get() != "" }, func() { ui.Text(status).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted)) })
-		})
+		}()
 	})
 }
 

@@ -81,16 +81,17 @@ func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProf
 		profile.Avatar = av
 	}
 	if displayed == "" {
+		profile.Badges = []byte{}
 		return profile, nil
 	}
 	reply, err := call(ctx, "user", "getSignedBadges", message{}.text(1, a.session))
 	if err != nil {
-		return VoiceProfile{}, err
+		return profile, err
 	}
 	if code := reply.num(2); code == 109 {
-		return VoiceProfile{}, ErrSessionExpired
+		return profile, ErrSessionExpired
 	} else if code != 0 {
-		return VoiceProfile{}, fmt.Errorf("读取签名徽章失败（%d）", code)
+		return profile, fmt.Errorf("读取签名徽章失败（%d）", code)
 	}
 	signed := make(map[string]message)
 	for _, item := range reply.get(1).all(1) {
@@ -106,7 +107,7 @@ func (a *Account) VoiceProfile(ctx context.Context, displayed string) (VoiceProf
 		}
 		item := signed[id]
 		if item == nil {
-			return VoiceProfile{}, errors.New("未取得佩戴徽章的签名，请重新同步账户")
+			return profile, errors.New("未取得佩戴徽章的签名，请重新同步账户")
 		}
 		list = list.add(1, item)
 		delete(signed, id)

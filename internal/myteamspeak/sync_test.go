@@ -3,6 +3,8 @@ package myteamspeak
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -23,7 +25,7 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data := message{}.text(1, "Old").text(2, "example.org").text(8, "Lobby").number(10, 42).text(13, "hotkey profile")
+	data := message{}.text(1, "Old").text(2, "example.org").text(8, "Lobby").number(10, 42).text(13, "hotkey profile").number(22, 0)
 	remote := message{}.text(2, "bookmark").text(3, "first").add(16, data)
 	uploads := 0
 	original := client.Transport
@@ -53,7 +55,7 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 			if request.str(3) != "cursor" || item.str(3) == "" || item.str(3) != entry.str(2) || item.str(5) != "first" {
 				t.Fatal("inconsistent revision")
 			}
-			if fields := item.get(16); fields.str(1) != "New" || fields.num(10) != 42 || fields.str(13) != "hotkey profile" {
+			if fields := item.get(16); fields.str(1) != "New" || fields.num(10) != 42 || fields.str(13) != "hotkey profile" || fields.num(22) != 1 {
 				t.Fatal("incorrect bookmark patch")
 			}
 			remote = item
@@ -69,6 +71,10 @@ func TestBookmarkSyncPreservesUnknownFieldsAndRejectsConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := base.Profile.Clone()
+	if !next.Bookmarks[0].DisableMyTeamSpeak {
+		t.Fatal("ignored myTeamSpeak opt-out")
+	}
+	next.Bookmarks[0].DisableMyTeamSpeak = false
 	next.Bookmarks[0].Name = "New"
 	store := storage.NewProfileStore(t.TempDir(), nil)
 	if err := a.Stage(store, base, next); err != nil {
@@ -140,6 +146,9 @@ func TestVoiceProfileOnlyPublishesWornBadges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if user.HasVoiceIdentity() {
+		t.Fatal("legacy login cannot authenticate to a voice server")
+	}
 	badge := func(id string) message { return message{}.add(1, message{}.text(1, id)).add(2, signature).number(3, 1) }
 	owned := message{}.add(1, badge("first")).add(1, badge("hidden")).add(1, badge("last"))
 	original := client.Transport
@@ -157,8 +166,74 @@ func TestVoiceProfileOnlyPublishesWornBadges(t *testing.T) {
 	if err != nil || string(profile.Certificate) != "cert" || !bytes.Equal(profile.Avatar, avatar) || !bytes.Equal(profile.Badges, want) {
 		t.Fatalf("wrong voice profile: %v", err)
 	}
-	if _, err := user.VoiceProfile(t.Context(), "missing"); err == nil {
-		t.Fatal("accepted an unsigned badge")
+	if partial, err := user.VoiceProfile(t.Context(), "missing"); err == nil || partial.Badges != nil || !bytes.Equal(partial.Avatar, avatar) || string(partial.Certificate) != "cert" {
+		t.Fatal("missing badge must not discard the signed avatar or send unsigned badges")
+	}
+}
+
+func TestVoiceIdentitySurvivesResume(t *testing.T) {
+	a, err := (&Account{owner: "fixture", session: "test"}).unlock(make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := append([]byte{1, 32}, make([]byte, 31)...)
+	pub := bytes.Repeat([]byte{0x66}, 32)
+	pub[0] = 0x58
+	key := append(message{1}, make([]byte, 31)...)
+	a.voiceData = message{}.add(1, pub).add(2, message{}.add(1, a.seal(key))).number(3, 1790376353).add(4, id).add(5, bytes.Repeat([]byte{42}, 176))
+	user, err := Resume(a.SessionData())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		got, err := user.voiceIdentity()
+		if err != nil || !bytes.Equal(got.PrivateKey, key) || got.CreationTime != 11671560475690139648 || !user.HasVoiceIdentity() || !bytes.Equal(got.ID, id) {
+			t.Fatalf("wrong voice identity after restore: %v", err)
+		}
+		clear(got.PrivateKey)
+	}
+	user.voiceData.get(2).get(1)[20] ^= 1
+	if _, err := user.voiceIdentity(); err == nil {
+		t.Fatal("accepted corrupt encrypted account key")
+	}
+}
+
+func TestSignedUserTag(t *testing.T) {
+	const matrix = "@alice:chat-2.tmspk.net"
+	const tag = "Alice@myteamspeak.com"
+	a := Account{session: "private-session"}
+	token := message{}.add(1, make([]byte, 64)).text(2, "cert").number(3, 123).add(4, message{}.text(1, tag))
+	primary := tag
+	original := client.Transport
+	t.Cleanup(func() { client.Transport = original })
+	client.Transport = testTransport(func(req *http.Request) (*http.Response, error) {
+		raw, err := io.ReadAll(req.Body)
+		if err != nil || req.URL.Path != "/tschat" || !bytes.Equal(raw[1+int(raw[0]):], message{}.text(1, a.session).text(2, matrix)) {
+			t.Fatal("invalid chat request")
+		}
+		var reply message
+		switch string(raw[1 : 1+int(raw[0])]) {
+		case "getActiveIdentifierList":
+			reply = reply.add(1, message{}.text(1, primary).text(2, matrix).number(3, 1)).add(2, message{}.number(1, 1))
+		case "requestSignedAllowedIdentifierList":
+			reply = reply.add(1, token)
+		default:
+			t.Fatal("unexpected method")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
+	})
+	data, err := a.UserTag(t.Context(), matrix)
+	var got struct {
+		Tag     string
+		Token   string `json:"myts_token"`
+		Updated int64
+	}
+	if err != nil || json.Unmarshal([]byte(data), &got) != nil || got.Tag != tag || got.Token != base64.StdEncoding.EncodeToString(token) || got.Updated <= 0 {
+		t.Fatalf("invalid public user tag: %v", err)
+	}
+	primary = "Other"
+	if value, err := a.UserTag(t.Context(), matrix); err == nil || value != "" {
+		t.Fatal("published a tag missing from the signed list")
 	}
 }
 

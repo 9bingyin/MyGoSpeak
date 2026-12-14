@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"teamspeak-client/internal/storage"
-	"teamspeak-client/internal/teamspeak"
 )
 
 func (w *Window) renderConnectModal() {
@@ -72,6 +71,11 @@ func (w *Window) renderConnectModal() {
 						Style(s.Width(s.Fill))
 				})
 
+				ui.Show(func() bool { return w.account.user.Get() != nil }, func() {
+					ui.Field("", func() {
+						ui.Checkbox(w.connectForm.shareAccount, "在此服务器使用 myTeamSpeak")
+					})
+				})
 				ui.Show(func() bool { return w.connectForm.editingID.Get() == "" }, func() {
 					ui.Field("", func() {
 						ui.Checkbox(w.connectForm.saveBookmark, "保存为服务器书签")
@@ -114,54 +118,36 @@ func (w *Window) submitConnectForm() {
 		name = address
 	}
 
-	identityID := w.connectForm.identityID.Peek()
-	bookmarkID := w.connectForm.editingID.Peek()
-	serverPassword := w.connectForm.serverPassword.Peek()
-	defaultChannel := strings.TrimSpace(w.connectForm.defaultChannel.Peek())
-
-	if w.connectForm.saveBookmark.Peek() || bookmarkID != "" {
+	bm := storage.Bookmark{
+		ID:                 w.connectForm.editingID.Peek(),
+		IdentityID:         w.connectForm.identityID.Peek(),
+		Name:               name,
+		Address:            address,
+		Nickname:           nickname,
+		ServerPassword:     w.connectForm.serverPassword.Peek(),
+		DefaultChannel:     strings.TrimSpace(w.connectForm.defaultChannel.Peek()),
+		DisableMyTeamSpeak: !w.connectForm.shareAccount.Peek(),
+	}
+	if w.connectForm.saveBookmark.Peek() || bm.ID != "" {
 		next := slices.Clone(w.profile.Peek().Bookmarks)
-		if bookmarkID == "" {
-			bookmarkID = storage.NewID()
-			next = append(next, storage.Bookmark{
-				ID:             bookmarkID,
-				IdentityID:     identityID,
-				Name:           name,
-				Address:        address,
-				Nickname:       nickname,
-				ServerPassword: serverPassword,
-				DefaultChannel: defaultChannel,
-			})
-		} else {
-			if bm := w.findBookmark(next, bookmarkID); bm != nil {
-				if bm.Address != address || bm.DefaultChannel != defaultChannel {
-					bm.ChannelPassword = ""
-				}
-				bm.IdentityID = identityID
-				bm.Name = name
-				bm.Address = address
-				bm.Nickname = nickname
-				bm.ServerPassword = serverPassword
-				bm.DefaultChannel = defaultChannel
+		if bm.ID == "" {
+			bm.ID = storage.NewID()
+			next = append(next, bm)
+		} else if saved := w.findBookmark(next, bm.ID); saved != nil {
+			bm.Folder = saved.Folder
+			if saved.Address == bm.Address && saved.DefaultChannel == bm.DefaultChannel {
+				bm.ChannelPassword = saved.ChannelPassword
 			}
+			*saved = bm
 		}
 		if !w.saveBookmarks(next) {
 			return
 		}
 	}
-
 	shouldConnect := w.connectForm.connectNow
-	params := teamspeak.ConnectParams{
-		BookmarkID:     bookmarkID,
-		Address:        address,
-		Nickname:       nickname,
-		ServerPassword: serverPassword,
-		DefaultChannel: defaultChannel,
-	}
 	w.connectForm.open.Set(false)
-
 	if shouldConnect {
-		w.connectWithParams(params, identityID)
+		w.connectBookmark(bm)
 	}
 }
 

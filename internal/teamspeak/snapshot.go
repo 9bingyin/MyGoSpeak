@@ -11,13 +11,14 @@ import (
 
 // ConnectParams holds the inputs needed to open a TeamSpeak voice session.
 type ConnectParams struct {
-	Identity        *identity.Identity
-	ChannelPassword string
-	BookmarkID      string
-	Address         string
-	Nickname        string
-	ServerPassword  string
-	DefaultChannel  string
+	Identity           *identity.Identity
+	ChannelPassword    string
+	BookmarkID         string
+	Address            string
+	Nickname           string
+	ServerPassword     string
+	DefaultChannel     string
+	DisableMyTeamSpeak bool
 }
 
 // ChatMessage represents a single rendered chat line in a channel, server, or private thread.
@@ -46,6 +47,7 @@ type ServerSnapshot struct {
 	Streams         []stream.Info
 	ConnectionID    uint64
 	ServerUID       string
+	ShareAccount    bool
 	BookmarkID      string
 	Address         string
 	Nickname        string

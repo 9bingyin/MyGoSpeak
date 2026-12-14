@@ -66,8 +66,8 @@ type Service interface {
 	DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
 	SendImage(context.Context, uint64, ts.ChannelID, *teamspeak.ImageUpload) error
 	DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error)
-	PublishProfile(context.Context, teamspeak.MemberTarget, myteamspeak.VoiceProfile) error
-	UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error
+	SetAccount(*myteamspeak.Account, []storage.Bookmark)
+	PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error
 	MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error)
 	ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error
 	Snapshot() teamspeak.ServerSnapshot
@@ -127,6 +127,7 @@ type connectFormState struct {
 	serverPassword *ui.Signal[string]
 	defaultChannel *ui.Signal[string]
 	saveBookmark   *ui.Signal[bool]
+	shareAccount   *ui.Signal[bool]
 	connectNow     bool
 }
 
@@ -291,6 +292,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			nickname:       ui.NewSignal(""),
 			serverPassword: ui.NewSignal(""),
 			defaultChannel: ui.NewSignal(""),
+			shareAccount:   ui.NewSignal(true),
 			saveBookmark:   ui.NewSignal(true),
 		},
 		passwordPrompt: passwordPromptState{
@@ -431,6 +433,7 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	applyThemeMode(w.themeMode.Peek())
+	w.watchVoiceProfile()
 	if w.preferencesLoaded {
 		w.watchPreferences()
 	}
@@ -610,12 +613,13 @@ func (w *Window) connectWithParams(params teamspeak.ConnectParams, identityID st
 
 func (w *Window) connectBookmark(bm storage.Bookmark) {
 	w.connectWithParams(teamspeak.ConnectParams{
-		BookmarkID:      bm.ID,
-		Address:         bm.Address,
-		Nickname:        bm.Nickname,
-		ServerPassword:  bm.ServerPassword,
-		DefaultChannel:  bm.DefaultChannel,
-		ChannelPassword: bm.ChannelPassword,
+		BookmarkID:         bm.ID,
+		Address:            bm.Address,
+		Nickname:           bm.Nickname,
+		ServerPassword:     bm.ServerPassword,
+		DefaultChannel:     bm.DefaultChannel,
+		ChannelPassword:    bm.ChannelPassword,
+		DisableMyTeamSpeak: bm.DisableMyTeamSpeak,
 	}, bm.IdentityID)
 }
 
@@ -781,6 +785,7 @@ func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 		w.connectForm.nickname.Set(existing.Nickname)
 		w.connectForm.serverPassword.Set(existing.ServerPassword)
 		w.connectForm.defaultChannel.Set(existing.DefaultChannel)
+		w.connectForm.shareAccount.Set(!existing.DisableMyTeamSpeak)
 		w.connectForm.saveBookmark.Set(true)
 		w.connectForm.connectNow = false
 		w.connectForm.open.Set(true)
@@ -794,6 +799,7 @@ func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 	w.connectForm.nickname.Set("")
 	w.connectForm.serverPassword.Set("")
 	w.connectForm.defaultChannel.Set("")
+	w.connectForm.shareAccount.Set(true)
 	w.connectForm.saveBookmark.Set(true)
 	w.connectForm.connectNow = true
 	w.connectForm.open.Set(true)
@@ -1073,10 +1079,7 @@ func (w *Window) submitSidebarSearch() {
 		return
 	}
 	if !strings.ContainsAny(query, " \t") && (strings.Contains(query, ".") || strings.Contains(query, ":") || strings.EqualFold(query, "localhost")) {
-		w.connectWithParams(teamspeak.ConnectParams{
-			Address:  query,
-			Nickname: w.defaultNickname(),
-		}, "")
+		w.quickConnect(query, w.defaultNickname())
 	}
 }
 
@@ -1089,9 +1092,14 @@ func (w *Window) submitQuickConnect() {
 	if nick == "" {
 		nick = w.displayNicknamePeek()
 	}
+	w.quickConnect(addr, nick)
+}
+
+func (w *Window) quickConnect(addr, nick string) {
 	w.connectWithParams(teamspeak.ConnectParams{
-		Address:  addr,
-		Nickname: nick,
+		Address:            addr,
+		Nickname:           nick,
+		DisableMyTeamSpeak: storage.MyTeamSpeakDisabled(w.profile.Peek().Bookmarks, addr),
 	}, "")
 }
 

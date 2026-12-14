@@ -20,6 +20,15 @@ import (
 type Bookmark struct {
 	ID, Name, Address, Nickname                                         string
 	ServerPassword, DefaultChannel, ChannelPassword, IdentityID, Folder string
+	DisableMyTeamSpeak                                                  bool `json:",omitempty"`
+}
+
+// Quick connections have no bookmark ID. Respect any opt-out for this address.
+func MyTeamSpeakDisabled(bookmarks []Bookmark, address string) bool {
+	address = strings.TrimSuffix(address, ":9987")
+	return slices.ContainsFunc(bookmarks, func(b Bookmark) bool {
+		return b.DisableMyTeamSpeak && strings.EqualFold(strings.TrimSuffix(b.Address, ":9987"), address)
+	})
 }
 
 type Profile struct {

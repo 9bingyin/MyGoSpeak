@@ -52,10 +52,10 @@ func (f *fakeService) DownloadChannelImage(context.Context, uint64, ts.ChannelID
 	}
 	return f.channelImage, nil
 }
-func (f *fakeService) PublishProfile(context.Context, teamspeak.MemberTarget, myteamspeak.VoiceProfile) error {
-	return nil
+func (f *fakeService) SetAccount(*myteamspeak.Account, []storage.Bookmark) {}
+func (f *fakeService) PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error {
+	return f.publishProfile(ctx, gen, connection, badges, matrix)
 }
-func (f *fakeService) UploadAvatar(context.Context, teamspeak.MemberTarget, []byte) error { return nil }
 func (f *fakeService) MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
 	return teamspeak.ConnectionInfo{}, nil
 }
@@ -71,14 +71,15 @@ type fakeService struct {
 	onStreamLog  func()
 	nextListener uint64
 
-	clientInfo   string
-	channelImage []byte
-	connectCalls []teamspeak.ConnectParams
-	sentMessages []sentRecord
-	rtt          time.Duration
-	awayChanges  []awayRecord
-	moveCalls    []ts.ChannelID
-	sendErr      error
+	clientInfo     string
+	channelImage   []byte
+	connectCalls   []teamspeak.ConnectParams
+	publishProfile func(context.Context, uint64, uint64, string, string) error
+	sentMessages   []sentRecord
+	rtt            time.Duration
+	awayChanges    []awayRecord
+	moveCalls      []ts.ChannelID
+	sendErr        error
 
 	connectedCh  chan struct{}
 	sentCh       chan struct{}
@@ -350,6 +351,32 @@ func TestWindowClientInfoPrivacy(t *testing.T) {
 	flush()
 	if prefs, err := store.LoadPreferences(); err != nil || prefs.ShareClientInfo || svc.clientInfo != "" {
 		t.Fatalf("opt-out: saved=%t, info=%q, err=%v", prefs.ShareClientInfo, svc.clientInfo, err)
+	}
+}
+
+func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
+	svc := newFakeService(teamspeak.ServerSnapshot{})
+	published := make(chan uint64, 4)
+	svc.publishProfile = func(_ context.Context, _, connection uint64, _, _ string) error {
+		published <- connection
+		return nil
+	}
+	w, _, flush := newTestHarness(t, svc, nil)
+	w.account.user.Set(&myteamspeak.Account{Name: "Alice"})
+	w.account.base.Set(&myteamspeak.Snapshot{})
+	snap := teamspeak.ServerSnapshot{SessionGen: 1, ConnectionID: 1, SelfID: 3, Status: ts.StatusConnected}
+	svc.publish(snap)
+	flush()
+	snap.ShareAccount = true
+	for _, connection := range []uint64{1, 2} {
+		snap.ConnectionID = connection
+		svc.publish(snap)
+		flush()
+		svc.publish(snap)
+		waitForUI(t, flush, "account profile", func() bool { return len(published) != 0 })
+		if got := <-published; got != connection {
+			t.Fatalf("published for connection %d, want %d", got, connection)
+		}
 	}
 }
 
@@ -1433,7 +1460,7 @@ func TestWindowAppAudioGuardsDisconnectRaceAndNaturalExit(t *testing.T) {
 func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	bookmarks := storage.NewProfileStore(t.TempDir(), nil)
 	seed := []storage.Bookmark{
-		{ID: "bm-1", Name: "Alpha Guild", Address: "alpha.ts.local:9987", Nickname: "Bingyin"},
+		{ID: "bm-1", Name: "Alpha Guild", Address: "alpha.ts.local:9987", Nickname: "Bingyin", DisableMyTeamSpeak: true},
 		{ID: "bm-2", Name: "Beta Lounge", Address: "beta.ts.local:9987", Nickname: "Bingyin"},
 	}
 	profile, err := bookmarks.Load()
@@ -1475,7 +1502,7 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 		t.Fatalf("unexpected bookmark buttons after filtering: %v", buttons)
 	}
 
-	win.quickAddress.Set("voice.example.com:9987")
+	win.quickAddress.Set("ALPHA.ts.local")
 	win.quickNickname.Set("Bingyin")
 	flush()
 	if err := tester.Click("快速连接"); err != nil {
@@ -1485,6 +1512,9 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	case <-svc.connectedCh:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for quick Connect call")
+	}
+	if !svc.connectCalls[0].DisableMyTeamSpeak {
+		t.Fatal("quick connect ignored the bookmark's myTeamSpeak opt-out")
 	}
 	flush()
 

@@ -66,7 +66,9 @@ func (m message) get(n protowire.Number) message {
 
 func (m message) str(n protowire.Number) string { return string(m.get(n)) }
 
-func (m message) num(n protowire.Number) uint64 {
+func (m message) num(n protowire.Number) uint64 { return m.numOr(n, 0) }
+
+func (m message) numOr(n protowire.Number, fallback uint64) uint64 {
 	for len(m) > 0 {
 		field, kind, size := protowire.ConsumeField(m)
 		if size < 0 {
@@ -79,7 +81,7 @@ func (m message) num(n protowire.Number) uint64 {
 		}
 		m = m[size:]
 	}
-	return 0
+	return fallback
 }
 
 func (m message) patch(fields message) message {
