@@ -2,15 +2,15 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-changed=src/ffmpeg_shim.h");
-    println!("cargo:rerun-if-changed=src/ffmpeg_shim.c");
-    println!("cargo:rerun-if-changed=src/linux_capture.h");
-    println!("cargo:rerun-if-changed=src/linux_capture.c");
+    println!("cargo:rerun-if-changed=src/ffmpeg/shim.h");
+    println!("cargo:rerun-if-changed=src/ffmpeg/shim.c");
+    println!("cargo:rerun-if-changed=src/capture/linux/shim.h");
+    println!("cargo:rerun-if-changed=src/capture/linux/shim.c");
     println!("cargo:rerun-if-env-changed=LIVEENGINE_FFMPEG_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let mut ff_build = cc::Build::new();
-    ff_build.file("src/ffmpeg_shim.c").warnings(false);
+    ff_build.file("src/ffmpeg/shim.c").warnings(false);
 
     let ffmpeg_env = env::var("LIVEENGINE_FFMPEG_DIR").ok();
     if let Some(ref ffmpeg_dir) = ffmpeg_env {
@@ -55,7 +55,7 @@ fn main() {
 
     if target_os == "linux" {
         let mut cap_build = cc::Build::new();
-        cap_build.file("src/linux_capture.c").warnings(false);
+        cap_build.file("src/capture/linux/shim.c").warnings(false);
         for lib in ["libpipewire-0.3", "x11"] {
             let info = pkg_config::Config::new()
                 .cargo_metadata(false)

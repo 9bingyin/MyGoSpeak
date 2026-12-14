@@ -2,7 +2,6 @@ package live
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -43,7 +42,7 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 				return nil, ctx.Err()
 			case msg := <-signals:
 				if msg == nil {
-					return nil, errors.New(locales.PickerClosed())
+					return nil, ErrPickerClosed
 				}
 				if msg.Path != path {
 					continue
@@ -97,13 +96,13 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		return src, nil, err
 	}
 	if len(nodes) == 0 {
-		return src, nil, errors.New(locales.NoShareSource())
+		return src, nil, ErrNoShareSource
 	}
 	if actual, ok := nodes[0].Properties["source_type"].Value().(uint32); ok && actual != kind {
 		if actual == 1 {
-			return src, nil, errors.New(locales.ScreenInstead())
+			return src, nil, ErrScreenInstead
 		}
-		return src, nil, errors.New(locales.WrongSource())
+		return src, nil, ErrWrongSource
 	}
 	nodeID := fmt.Sprintf("%d", nodes[0].ID)
 	src.CapKind = "pipewire"

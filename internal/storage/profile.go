@@ -15,22 +15,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+)
 
-	"teamspeak-client/locales"
+var (
+	ErrBadProfile       = errors.New("invalid profile header")
+	ErrNoKeychain       = errors.New("profile keychain unavailable")
+	ErrNoLocalIdentity  = errors.New("profile has no local identity")
+	ErrProfileNotLoaded = errors.New("profile not loaded")
 )
 
 type Bookmark struct {
 	ID, Name, Address, Nickname                                         string
 	ServerPassword, DefaultChannel, ChannelPassword, IdentityID, Folder string
 	DisableMyTeamSpeak                                                  bool `json:",omitempty"`
-}
-
-// Quick connections have no bookmark ID. Respect any opt-out for this address.
-func MyTeamSpeakDisabled(bookmarks []Bookmark, address string) bool {
-	address = strings.TrimSuffix(address, ":9987")
-	return slices.ContainsFunc(bookmarks, func(b Bookmark) bool {
-		return b.DisableMyTeamSpeak && strings.EqualFold(strings.TrimSuffix(b.Address, ":9987"), address)
-	})
 }
 
 type Profile struct {
@@ -123,13 +120,13 @@ func (s *ProfileStore) Load() (profile Profile, loadErr error) {
 	}
 	name, payload, ok := bytes.Cut(data, []byte("\n"))
 	if !ok {
-		return Profile{}, errors.New(locales.BadProfile())
+		return Profile{}, ErrBadProfile
 	}
 	header := string(name)
 	data = payload
 	if header != "local" {
 		if s.secrets == nil || !strings.HasPrefix(header, "profile-") {
-			return Profile{}, errors.New(locales.NoKeychain())
+			return Profile{}, ErrNoKeychain
 		}
 		if s.keyID != header {
 			key, err := s.secrets.Get(header)
@@ -150,7 +147,7 @@ func (s *ProfileStore) Load() (profile Profile, loadErr error) {
 		return Profile{}, err
 	}
 	if _, ok := p.Identity(""); !ok {
-		return Profile{}, errors.New(locales.NoLocalIdentity())
+		return Profile{}, ErrNoLocalIdentity
 	}
 	return p, nil
 }
@@ -159,7 +156,7 @@ func (s *ProfileStore) Save(p Profile) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.loaded {
-		return errors.New(locales.ProfileNotLoaded())
+		return ErrProfileNotLoaded
 	}
 	return s.write(p, false)
 }

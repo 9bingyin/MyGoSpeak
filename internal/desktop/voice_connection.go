@@ -178,7 +178,7 @@ func (w *Window) renderVoicePacketLoss() {
 				in.Set(formatPacketLoss(incoming))
 				out.Set(formatPacketLoss(outgoing))
 				if err != nil {
-					status.Set(err.Error())
+					status.Set(errorText(err))
 				}
 			})
 			if err != nil {

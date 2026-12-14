@@ -1,7 +1,6 @@
 package desktop
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -13,179 +12,15 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
-	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/live"
 	"teamspeak-client/locales"
 )
 
-type videoState struct {
-	settings   *ui.Signal[live.Settings]
-	picker     *ui.Signal[*sourcePicker]
-	current    *ui.Signal[*liveSession]
-	expanded   *ui.Signal[bool]
-	fullscreen *ui.Signal[bool]
-	pending    *ui.Signal[*watchRequest]
-}
-
-func newVideoState() videoState {
-	return videoState{
-		settings:   ui.NewSignal(live.Settings{}.Normalize()),
-		picker:     ui.NewSignal[*sourcePicker](nil),
-		current:    ui.NewSignal[*liveSession](nil),
-		expanded:   ui.NewSignal(false),
-		fullscreen: ui.NewSignal(false),
-		pending:    ui.NewSignal[*watchRequest](nil),
-	}
-}
-
-type liveSession struct {
-	display    live.Display
-	cancel     context.CancelFunc
-	publishing bool
-	camera     bool
-	title      string
-	streamID   stream.ID
-	viewers    map[ts.ClientID]string
-	fps        int
-	ready      *ui.Signal[bool]
-}
-
-type watchRequest struct {
-	name     string
-	response chan bool
-}
-
-func (s *liveSession) viewerChanged(fx *soundEffects, view tsclient.ServerView, id ts.ClientID, joined bool) {
-	member, _ := view.Client(id)
-	name := member.Nickname
-	if joined {
-		if s.viewers == nil {
-			s.viewers = make(map[ts.ClientID]string)
-		}
-		s.viewers[id] = name
-	} else {
-		if name == "" {
-			name = s.viewers[id]
-		}
-		delete(s.viewers, id)
-	}
-	fx.event(ternaryString(joined, "stream_user_joined", "stream_user_left"), name)
-}
-
-func (w *Window) stopLive() {
-	if active := w.video.current.Peek(); active != nil {
-		if active.publishing && active.ready.Peek() && !w.closed.Load() {
-			w.sounds.notify(ternaryString(active.camera, "camera_off", "stream_ended"))
-		}
-		active.cancel()
-		w.video.current.Set(nil)
-		w.video.pending.Set(nil)
-		w.video.fullscreen.Set(false)
-		w.video.expanded.Set(false)
-	}
-}
-
-func (w *Window) beginLive(config *live.Config, info stream.Info, release func()) {
-	snap := w.snapshot.Peek()
-	service, ok := w.service.(interface {
-		Streams(uint64, uint64) (*stream.Streams, func(string), error)
-	})
-	if !ok {
-		release()
-		return
-	}
-	streams, debug, err := service.Streams(snap.SessionGen, snap.ConnectionID)
-	if err != nil {
-		release()
-		w.notifyError(locales.StreamUnavailable(), err)
-		return
-	}
-	w.stopLive()
-	ctx, cancel := context.WithCancel(w.mediaCtx)
-	session := &liveSession{cancel: cancel, ready: ui.NewSignal(false), publishing: config != nil, title: info.Name, streamID: info.ID}
-	session.display.Debug = debug
-	session.display.Volume.Store(100)
-	if config != nil {
-		session.title = config.Source.Name
-		session.fps = config.FPS
-		session.camera = config.Source.Kind == stream.SourceCamera
-	} else if member, ok := snap.View.Client(info.ClientID); ok {
-		session.title = member.Nickname + " · " + info.Name
-	}
-	w.video.current.Set(session)
-	w.video.expanded.Set(config == nil)
-	settings := w.video.settings.Peek()
-	player, _ := w.audioService.(live.Playback)
-	go func() {
-		defer release()
-		defer cancel()
-		var err error
-		if config != nil {
-			err = session.display.Publish(ctx, streams, *config, live.Events{
-				Approve: w.approveViewer,
-				Started: func() {
-					w.dispatch(func() {
-						if w.video.current.Peek() == session {
-							session.ready.Set(true)
-							w.sounds.notify(ternaryString(session.camera, "camera_on", "stream_started"))
-						}
-					})
-				},
-				ViewerChanged: func(id ts.ClientID, joined bool) {
-					w.dispatch(func() {
-						if w.video.current.Peek() == session {
-							session.viewerChanged(&w.sounds, w.snapshot.Peek().View, id, joined)
-						}
-					})
-				},
-			})
-		} else {
-			err = session.display.Watch(ctx, streams, info, settings, player)
-		}
-		w.dispatch(func() {
-			if w.video.current.Peek() != session {
-				return
-			}
-			w.stopLive()
-			if err != nil && !errors.Is(err, context.Canceled) {
-				w.notifyError(locales.StreamEnded(), err)
-			}
-		})
-	}()
-}
-
-func (w *Window) approveViewer(ctx context.Context, v stream.Viewer) bool {
-	req := &watchRequest{name: v.Nickname, response: make(chan bool, 1)}
-	if req.name == "" {
-		req.name = locales.UserNumber(int(v.ClientID))
-	}
-	w.dispatch(func() {
-		if ctx.Err() != nil || w.video.pending.Peek() != nil {
-			req.response <- false
-			return
-		}
-		w.video.pending.Set(req)
-	})
-	defer w.dispatch(func() {
-		if w.video.pending.Peek() == req {
-			w.video.pending.Set(nil)
-		}
-	})
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(time.Minute):
-		return false
-	case ok := <-req.response:
-		return ok
-	}
-}
-
 func (w *Window) renderLiveDialogs() {
-	ui.DialogFor(w.video.picker, func(p *sourcePicker, panel ui.Element) { w.renderSourcePicker(p, panel) })
-	ui.DialogFor(w.video.pending, func(req *watchRequest, panel ui.Element) {
+	ui.DialogFor(w.live.picker, func(p *sourcePicker, panel ui.Element) { w.renderSourcePicker(p, panel) })
+	ui.DialogFor(w.live.pending, func(req *watchRequest, panel ui.Element) {
 		panel.Label(locales.WatchRequest()).MaterialFunc(w.panelGlass).Style(s.Width(350), s.Gap(18))
 		ui.Text(locales.RequestFrom(req.name)).Style(s.SingleLine(true))
 		yes := false
@@ -197,8 +32,8 @@ func (w *Window) renderLiveDialogs() {
 		})
 		ui.Row().Style(s.Gap(8)).Children(func() {
 			ui.Spacer()
-			ui.Button(locales.Deny()).OnClick(func() { w.video.pending.Set(nil) })
-			ui.Button(locales.Allow()).OnClick(func() { yes = true; w.video.pending.Set(nil) })
+			ui.Button(locales.Deny()).OnClick(func() { w.live.pending.Set(nil) })
+			ui.Button(locales.Allow()).OnClick(func() { yes = true; w.live.pending.Set(nil) })
 		})
 	})
 }
@@ -207,12 +42,12 @@ func (w *Window) renderStreamButtons() {
 	ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 10, 10, 10), s.BorderWidth(0, 0, 1, 0), s.BorderColor(colorHairline)).Children(func() {
 		button := func(camera bool, label string, idle, sharing *ui.SVG, rise, tilt float32) {
 			active := func() bool {
-				session := w.video.current.Get()
+				session := w.live.current.Get()
 				return session != nil && session.publishing && session.camera == camera
 			}
 			disabled := func() bool {
 				snap := w.snapshot.Get()
-				session := w.video.current.Get()
+				session := w.live.current.Get()
 				return !snap.StreamP2P || snap.Reconnecting || snap.Status != ts.StatusConnected || snap.SelfChannelID == 0 || session != nil && !active()
 			}
 			tip := func() string {
@@ -232,7 +67,7 @@ func (w *Window) renderStreamButtons() {
 					w.stopLive()
 					return
 				}
-				w.video.picker.Set(newSourcePicker(camera, w.video.settings.Peek()))
+				w.live.picker.Set(newSourcePicker(camera, w.live.settings.Peek()))
 			}).Style(
 				controlMotion, s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
 				s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)),
@@ -267,20 +102,20 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 	}
 	ui.Show(func() bool { return lookup() != "" }, func() {
 		ui.ButtonBase().Label(locales.WatchStream()).Tooltip(locales.WatchStream()).OnClick(func() {
-			if current := w.video.current.Peek(); current != nil {
+			if current := w.live.current.Peek(); current != nil {
 				if current.publishing && id != w.snapshot.Peek().SelfID {
 					w.notifyError(locales.CannotWatch(), errors.New(locales.StopFirst()))
 					return
 				}
 				if current.publishing {
-					w.video.expanded.Set(true)
+					w.live.expanded.Set(true)
 					return
 				}
 			}
 			for _, info := range w.snapshot.Peek().Streams {
 				if info.ClientID == id && id != w.snapshot.Peek().SelfID {
-					if current := w.video.current.Peek(); current != nil && current.streamID == info.ID {
-						w.video.expanded.Set(true)
+					if current := w.live.current.Peek(); current != nil && current.streamID == info.ID {
+						w.live.expanded.Set(true)
 						return
 					}
 					w.beginLive(nil, info, func() {})
@@ -296,7 +131,7 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 // The UI reads only the newest YUV frame and uploads it directly to MyGo's GPU
 // YUV shader (NV12/I420). An occluded window never queues frames on the main
 // thread, and an inactive publisher pauses preview IPC in the media worker.
-func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] {
+func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 	c := ui.Current()
 	hidden, active := c.WindowHidden(), c.WindowActive()
 	paused := func() bool { return hidden.Get() || local && !active.Get() }
@@ -338,12 +173,12 @@ func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] 
 }
 
 func (w *Window) renderLiveStage() {
-	ui.DynamicOn(w.video.current.Get, func(session *liveSession) {
+	ui.DynamicOn(w.live.current.Get, func(session *liveSession) {
 		if session == nil {
 			return
 		}
-		expanded := w.video.expanded
-		fullscreen := w.video.fullscreen
+		expanded := w.live.expanded
+		fullscreen := w.live.fullscreen
 		collapse := func() { fullscreen.Set(false); expanded.Set(false) }
 		ui.Watch(fullscreen.Get, func(full, _ bool) {
 			if !full {
@@ -467,7 +302,7 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 		return w.glassMaterial(glass.Glass{Style: glass.Clear, Tint: s.RGBA(12, 13, 16, 0.86)})
 	}
 	ui.Row().Style(
-		s.Position(s.Absolute), s.Bottom(8), s.When(w.video.expanded, s.Bottom(18)),
+		s.Position(s.Absolute), s.Bottom(8), s.When(w.live.expanded, s.Bottom(18)),
 		s.Width(s.Fill), s.Justify(s.Center), s.Gap(10), liveControlsMotion,
 	).Children(func() {
 		if large {
@@ -492,15 +327,15 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 				viewerButton(locales.StopWatching(), iconClose, w.stopLive)
 			}
 			if large {
-				ui.DynamicOn(w.video.fullscreen.Get, func(on bool) {
+				ui.DynamicOn(w.live.fullscreen.Get, func(on bool) {
 					if on {
-						viewerButton(locales.ExitFullscreen(), iconContract, func() { w.video.fullscreen.Set(false) })
+						viewerButton(locales.ExitFullscreen(), iconContract, func() { w.live.fullscreen.Set(false) })
 					} else {
-						viewerButton(locales.Fullscreen(), iconExpand, func() { w.video.fullscreen.Set(true) })
+						viewerButton(locales.Fullscreen(), iconExpand, func() { w.live.fullscreen.Set(true) })
 					}
 				})
 			} else {
-				viewerButton(locales.ExpandVideo(), iconExpand, func() { w.video.expanded.Set(true) })
+				viewerButton(locales.ExpandVideo(), iconExpand, func() { w.live.expanded.Set(true) })
 			}
 		})
 	})

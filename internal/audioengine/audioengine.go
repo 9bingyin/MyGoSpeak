@@ -5,6 +5,7 @@
 package audioengine
 
 import (
+	"errors"
 	"io"
 	"time"
 
@@ -73,6 +74,17 @@ type AudioApp struct {
 	Active bool
 }
 
+var ErrNoAudioDevice = errors.New("no audio device available")
+
+type NoiseMode string
+
+const (
+	NoiseRNNoise        NoiseMode = "RNNoise"
+	NoiseDeepFilterNet3 NoiseMode = "DeepFilterNet 3"
+	NoiseWebRTC         NoiseMode = "WebRTC"
+	NoiseOff            NoiseMode = "off"
+)
+
 // Speech uses the system voice independently of the call audio device.
 //
 //mygo:native
@@ -118,7 +130,7 @@ type Engine interface {
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.
 	SetInputMuted(muted bool) error
 	// SetNoiseSuppression selects RNNoise, DeepFilterNet 3, WebRTC, or off.
-	SetNoiseSuppression(mode string) error
+	SetNoiseSuppression(mode NoiseMode) error
 	// SetMicLeveling adjusts outgoing microphone speech before manual gain.
 	SetMicLeveling(enabled bool) error
 	// SetEchoCancellation toggles WebRTC AEC3 acoustic echo cancellation on the capture path.

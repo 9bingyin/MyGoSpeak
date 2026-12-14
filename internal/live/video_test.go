@@ -3,13 +3,11 @@ package live
 import (
 	"bytes"
 	"context"
-	"image"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
@@ -26,16 +24,16 @@ func TestMain(m *testing.M) {
 
 func TestBroadcastDefaults(t *testing.T) {
 	for height, kbps := range map[int]int{480: 1500, 720: 3000, 1080: 5000} {
-		got := Settings{Height: height}.Normalize()
+		got := Settings{Height: height}.Normalized()
 		if got.Height != height || got.FPS != 30 || got.Kbps != kbps {
 			t.Errorf("%dp: got %+v", height, got)
 		}
 	}
-	if got := (Settings{}).Normalize(); got.Height != 720 || got.Kbps != 3000 {
+	if got := (Settings{}).Normalized(); got.Height != 720 || got.Kbps != 3000 {
 		t.Errorf("default: %+v", got)
 	}
 	custom := Settings{Height: 1080, FPS: 60, Kbps: 8700, Codec: HEVC, AudioKbps: 192}
-	if got := custom.Normalize(); got != custom {
+	if got := custom.Normalized(); got != custom {
 		t.Errorf("custom settings changed: %+v", got)
 	}
 }
@@ -45,18 +43,16 @@ func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	defer cancel()
 
 	// Clear cache to force a real subprocess probe.
-	probeCache.Lock()
-	probeCache.items = nil
-	probeCache.Unlock()
+	m := new(Manager)
 
-	opts, err := ProbeContext(ctx, Settings{SoftwareOnly: true}.Normalize())
+	opts, err := m.ProbeContext(ctx, Settings{SoftwareOnly: true}.Normalized())
 	if err != nil {
 		t.Fatalf("subprocess probe failed: %v", err)
 	}
 	if len(opts[0].Decoders) == 0 {
 		t.Fatal("expected at least one H.264 decoder from worker probe")
 	}
-	active, _, lastCleanup := MediaStats()
+	active, _, lastCleanup := m.MediaStats()
 	if active != 0 {
 		t.Fatalf("expected 0 active workers after probe, got %d", active)
 	}
@@ -65,15 +61,22 @@ func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	}
 }
 
+func TestWorkerErrorPreservesMacCaptureSentinel(t *testing.T) {
+	if got := workerError(ErrMacCapture.Error()); got != ErrMacCapture {
+		t.Fatalf("worker error lost its identity: %v", got)
+	}
+}
+
 func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
-	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
 	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
 		t.Skipf("H.264 encoder/decoder unavailable: %v", err)
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = eng.Close() })
 
 	// Exact light background color from earlier Windows sRGB->Linear regression test:
 	// BGRA=(246, 249, 240, 255) -> RGB=(240, 249, 246). BT.709 limited-range Y should be ~225.
@@ -149,20 +152,21 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 }
 
 func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
-	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = eng.Close() })
 	f, err := eng.ConvertBGRAToI420(320, 180, 320*4, make([]byte, 320*180*4), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	enc := publishEncoder{
-		engine: eng, settings: Settings{Codec: H264}.Normalize(), log: t.Logf,
+		engine: eng, settings: Settings{Codec: H264}.Normalized(), log: t.Logf,
 		candidates: []string{"missing_encoder", opts[0].Encoders[0]},
 	}
 	defer enc.close()
@@ -182,14 +186,15 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 }
 
 func TestH264KeyframeOnRequest(t *testing.T) {
-	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = eng.Close() })
 	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
 		Codec:   H264,
 		Backend: opts[0].Encoders[0],
@@ -296,14 +301,15 @@ func TestVideoDropsUnterminatedFrame(t *testing.T) {
 }
 
 func TestVideoDynamicResize(t *testing.T) {
-	opts, err := ProbeDirect(Settings{SoftwareOnly: true}.Normalize())
+	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
 	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
 		t.Skip("H.264 encoder/decoder unavailable")
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = eng.Close() })
 	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
 		Codec:   H264,
 		Backend: opts[0].Encoders[0],
@@ -374,12 +380,12 @@ func TestYUVBinaryRoundTrip(t *testing.T) {
 	if err != nil || kind != msgYUVFrame {
 		t.Fatalf("YUV IPC: %d %v", kind, err)
 	}
-	out, ptsUs, err := decodeYUVPayload(raw)
+	out, err := decodeYUVPayload(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Format != ui.NV12 || out.Matrix != ui.BT709 || out.FullRange || ptsUs != in.PTSUs {
-		t.Fatalf("metadata mismatch: %+v pts=%d", out, ptsUs)
+	if out.Format != "nv12" || out.Matrix != "bt709" || out.FullRange || out.PTSUs != in.PTSUs {
+		t.Fatalf("metadata mismatch: %+v pts=%d", out, out.PTSUs)
 	}
 	if !bytes.Equal(out.Planes[0], in.Y) || !bytes.Equal(out.Planes[1], in.U) {
 		t.Fatal("plane bytes mismatch")
@@ -392,7 +398,7 @@ func TestYUVBinaryRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = decodeYUVPayload(raw); err == nil {
+	if _, err = decodeYUVPayload(raw); err == nil {
 		t.Fatal("accepted truncated NV12 chroma stride")
 	}
 }
@@ -407,8 +413,7 @@ func TestDisplayReusesOnlyReplacedFrames(t *testing.T) {
 		}
 	}
 	reader := newIPCReader(&wire)
-	var d Display
-	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+	var d Session
 	var first []byte
 	for i := range 3 {
 		_, buf, err := reader.recvFor(&d)
@@ -423,7 +428,7 @@ func TestDisplayReusesOnlyReplacedFrames(t *testing.T) {
 		if err := d.queueFrame(buf); err != nil {
 			t.Fatal(err)
 		}
-		if !d.UpdateBitmap(bm) || d.shown.image.Planes[0][0] != byte(i) {
+		if !d.ConsumeFrame(func(*Frame) {}) || d.shown.image.Planes[0][0] != byte(i) {
 			t.Fatal("frame was lost")
 		}
 	}
@@ -513,7 +518,7 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			settings := Settings{Codec: tc.codec}.Normalize()
+			settings := Settings{Codec: tc.codec}.Normalized()
 			var h264Enc []string
 			if tc.codec == HEVC {
 				h264Enc = []string{"libopenh264"}

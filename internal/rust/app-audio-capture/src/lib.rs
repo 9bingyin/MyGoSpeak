@@ -1,0 +1,279 @@
+#![deny(unsafe_code, clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use capture_system_or_process_audio::core::schema::Reason;
+use capture_system_or_process_audio::{
+    ByteOrder, CaptureManager, Channel, DiscoveryQuery, DitherMode, Failure, Format, Layout,
+    OutputConverterConfig, PartialReason, ReadError, SampleType, Stop, discover_query, request,
+};
+use ringbuf::HeapProd;
+use ringbuf::traits::Producer;
+
+pub use capture_system_or_process_audio::{Cancellation, CaptureTarget};
+use thiserror::Error;
+
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const FRAME_SAMPLES: usize = 960;
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error(transparent)]
+    Capability(#[from] capture_system_or_process_audio::CapabilityError),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("{0:?}")]
+    Format(Reason),
+    #[error("{0:?}")]
+    Read(ReadError),
+    #[error("{0:?}")]
+    Stream(Failure),
+    #[error("audio capture thread panicked")]
+    WorkerPanicked,
+    #[error("audio application not found: {0}")]
+    AppNotFound(String),
+}
+
+pub struct AudioApp {
+    pub pid: u32,
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+}
+
+fn app_discovery_query() -> DiscoveryQuery {
+    DiscoveryQuery {
+        include_applications: true,
+        include_processes: false,
+        include_output_devices: false,
+        include_input_devices: false,
+        ..DiscoveryQuery::default()
+    }
+}
+
+pub fn targets(exclude_pid: u32) -> Result<Vec<CaptureTarget>, CaptureError> {
+    let catalog = discover_query(&app_discovery_query())?;
+    let self_pid = std::process::id();
+    let mut seen = HashSet::new();
+    Ok(catalog
+        .applications
+        .into_iter()
+        .filter(|target| {
+            let pid = target.pid();
+            let id = target.logical_id();
+            pid != Some(self_pid)
+                && (exclude_pid == 0 || pid != Some(exclude_pid))
+                && !id.is_empty()
+                && seen.insert(id.to_owned())
+        })
+        .collect())
+}
+
+pub fn audio_apps(exclude_pid: u32) -> Result<Vec<AudioApp>, CaptureError> {
+    let mut apps = Vec::new();
+    for target in targets(exclude_pid)? {
+        let id = target.logical_id();
+        let name = target
+            .name()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| target.app_id())
+            .map_or(id, Arc::as_ref);
+        let active = target.active_audio().unwrap_or(false);
+        apps.push(AudioApp {
+            pid: target.pid().unwrap_or_default(),
+            id: id.to_string(),
+            name: name.to_string(),
+            active,
+        });
+    }
+
+    apps.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| a.name.cmp(&b.name)));
+    Ok(apps)
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Manages a cross-platform single-application audio capture session feeding a lock-free SPSC ring.
+pub struct Capture {
+    app_id: String,
+    alive: Arc<AtomicBool>,
+    cancel: Cancellation,
+    worker: Option<JoinHandle<Result<(), CaptureError>>>,
+}
+
+impl Capture {
+    /// Opens an application audio stream for `app_id` and streams 48kHz stereo PCM into `prod`.
+    pub fn start(app_id: &str, prod: HeapProd<[f32; 2]>) -> Result<Self, CaptureError> {
+        let target = targets(0)?
+            .into_iter()
+            .find(|target| target.logical_id() == app_id)
+            .ok_or_else(|| CaptureError::AppNotFound(app_id.to_owned()))?;
+        Self::start_target(target, prod, Duration::from_millis(50), false)
+    }
+
+    pub fn start_target(
+        target: CaptureTarget,
+        mut prod: HeapProd<[f32; 2]>,
+        timeout: Duration,
+        log_drops: bool,
+    ) -> Result<Self, CaptureError> {
+        let app_id = target.logical_id().to_owned();
+        let stereo_48k = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            SAMPLE_RATE,
+            2,
+            Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+        )
+        .map_err(CaptureError::Format)?;
+
+        let req = request(vec![target]).with_output_converter(Some(OutputConverterConfig::new(
+            stereo_48k,
+            DitherMode::None,
+        )));
+        let mut manager = CaptureManager::open(req)?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let worker_alive = Arc::clone(&alive);
+        let cancel = Cancellation::new();
+        let worker_cancel = cancel.clone();
+        let worker = thread::Builder::new()
+            .name("app-audio-capture".to_string())
+            .spawn(move || {
+                let _alive_guard = AliveGuard(worker_alive);
+                let mut lost = 0;
+                let result = loop {
+                    if worker_cancel.is_cancelled() {
+                        break Ok(());
+                    }
+                    match manager.read_with_cancel(FRAME_SAMPLES, timeout, worker_cancel.clone()) {
+                        Ok(result) => {
+                            for chunk in &result.chunks {
+                                let samples = chunk.bytes().as_chunks::<4>().0;
+                                let frames = samples
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|pair| pair.map(f32::from_le_bytes));
+                                if log_drops {
+                                    push_stereo(&mut prod, frames, &mut lost);
+                                } else {
+                                    prod.push_iter(frames);
+                                }
+                            }
+                            match result.reason {
+                                PartialReason::Eof | PartialReason::Cancelled => break Ok(()),
+                                PartialReason::Failure(err) => {
+                                    break Err(CaptureError::Stream(err));
+                                }
+                                _ => {}
+                            }
+                        }
+                        Err(err) => break Err(CaptureError::Read(err)),
+                    }
+                };
+                manager.stop(Stop::Abort);
+                let _ = manager.wait_cleanup(Duration::from_millis(500));
+                result
+            })?;
+        Ok(Self {
+            app_id,
+            alive,
+            cancel,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    pub fn alive_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn try_finish(&mut self) -> Option<Result<(), CaptureError>> {
+        let handle = self.worker.take_if(|worker| worker.is_finished())?;
+        Some(
+            handle
+                .join()
+                .map_err(|_| CaptureError::WorkerPanicked)
+                .and_then(|result| result),
+        )
+    }
+
+    pub fn stop(&mut self) -> Result<(), CaptureError> {
+        if let Some(handle) = self.worker.take() {
+            self.alive.store(false, Ordering::Release);
+            self.cancel.cancel();
+            return handle.join().map_err(|_| CaptureError::WorkerPanicked)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+pub fn push_stereo(
+    prod: &mut HeapProd<[f32; 2]>,
+    samples: impl ExactSizeIterator<Item = [f32; 2]>,
+    lost: &mut u64,
+) {
+    let count = samples.len();
+    let dropped = count.saturating_sub(prod.push_iter(samples)) as u64;
+    if dropped != 0 {
+        let prev = *lost;
+        *lost = lost.saturating_add(dropped);
+        if prev == 0 || prev / u64::from(SAMPLE_RATE) != *lost / u64::from(SAMPLE_RATE) {
+            eprintln!("audio capture buffer full: dropped_frames={lost}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::{
+        HeapRb,
+        traits::{Consumer, Split},
+    };
+
+    #[test]
+    fn stereo_ring_keeps_order_and_counts_drops() {
+        let (mut prod, mut cons) = HeapRb::new(2).split();
+        let mut lost = 0;
+        push_stereo(
+            &mut prod,
+            [[0.25, -0.25], [0.5, -0.5], [1.0, -1.0]].into_iter(),
+            &mut lost,
+        );
+        assert_eq!(
+            (cons.try_pop(), cons.try_pop(), cons.try_pop(), lost),
+            (Some([0.25, -0.25]), Some([0.5, -0.5]), None, 1)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a live desktop audio daemon (PipeWire/PulseAudio/WASAPI/CoreAudio)"]
+    fn host_discovery_smoke() -> Result<(), CaptureError> {
+        audio_apps(0).map(drop)
+    }
+}

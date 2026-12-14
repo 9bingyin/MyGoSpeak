@@ -5,9 +5,15 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-
-	"teamspeak-client/internal/live"
 )
+
+type LiveSettings struct {
+	SoftwareOnly                        bool
+	DisableOpenH264                     bool
+	Backends                            [3]struct{ Encoder, Decoder string }
+	Codec                               string
+	Height, FPS, Kbps, AudioKbps, Limit int
+}
 
 type MemberVolume struct {
 	DB    float64 `json:"db"`
@@ -16,7 +22,7 @@ type MemberVolume struct {
 
 // Preferences belong to this device across local and cloud profiles.
 type Preferences struct {
-	Video              live.Settings           `json:"video"`
+	Live               LiveSettings            `json:"video"`
 	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
 	Theme              int                     `json:"theme"`
 	LightTheme         string                  `json:"light_theme,omitempty"`

@@ -11,7 +11,7 @@
 mod mygo;
 
 mod aec;
-mod app_capture;
+mod app_mix;
 mod capture;
 mod codec;
 mod denoise;
@@ -23,6 +23,7 @@ mod leveler;
 mod mixer;
 mod resampler;
 mod speech;
+mod state;
 mod stats;
 
 pub use speech::make_speech;
@@ -36,22 +37,95 @@ use std::time::{Duration, Instant};
 use capture::CapturePipeline;
 use codec::MAX_OPUS_FRAME_BYTES;
 use denoise::NoiseMode;
-use device::{Command, MixerEvent, SharedState, run_controller, run_mixer_worker};
+use device::{Command, run_controller};
 use dsp::FRAME_SAMPLES;
 use error::AudioError;
+use mixer::run_mixer_worker;
 use mygo::{AudioApp, Buffer, Device, Engine, Error, SpeakerGain, SpeakerLevel, Stats};
+use state::{MixerEvent, SharedState};
 use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
 #[global_allocator]
 static ALLOCATOR: &StatsAlloc<std::alloc::System> = &INSTRUMENTED_SYSTEM;
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
-    NativeAudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
+    AudioEngine::new().map(|engine| Arc::new(engine) as Arc<dyn Engine>)
 }
 
 impl From<AudioError> for Error {
     fn from(err: AudioError) -> Self {
         Error::other(err.to_string())
+    }
+}
+
+impl From<device::Device> for mygo::Device {
+    fn from(src: device::Device) -> Self {
+        Self {
+            id: src.id,
+            name: src.name,
+            is_default: src.is_default,
+        }
+    }
+}
+impl From<app_audio_capture::AudioApp> for mygo::AudioApp {
+    fn from(src: app_audio_capture::AudioApp) -> Self {
+        Self {
+            pid: src.pid,
+            id: src.id,
+            name: src.name,
+            active: src.active,
+        }
+    }
+}
+impl From<mygo::SpeakerGain> for state::SpeakerGain {
+    fn from(src: mygo::SpeakerGain) -> Self {
+        Self {
+            volume: src.volume,
+            level_key: src.level_key,
+        }
+    }
+}
+impl From<mygo::SpeakerLevel> for state::SpeakerLevel {
+    fn from(src: mygo::SpeakerLevel) -> Self {
+        Self {
+            level_key: src.level_key,
+            gain_db: src.gain_db,
+            learned_at: src.learned_at,
+        }
+    }
+}
+impl From<state::SpeakerLevel> for mygo::SpeakerLevel {
+    fn from(src: state::SpeakerLevel) -> Self {
+        Self {
+            level_key: src.level_key,
+            gain_db: src.gain_db,
+            learned_at: src.learned_at,
+        }
+    }
+}
+impl From<stats::Stats> for mygo::Stats {
+    fn from(src: stats::Stats) -> Self {
+        Self {
+            rust_heap_bytes: src.rust_heap_bytes,
+            playback_stream_errors: src.playback_stream_errors,
+            capture_stream_errors: src.capture_stream_errors,
+            playback_underruns: src.playback_underruns,
+            capture_drops: src.capture_drops,
+            packets_received: src.packets_received,
+            packets_invalid: src.packets_invalid,
+            packets_late: src.packets_late,
+            packets_duplicate: src.packets_duplicate,
+            packets_reordered: src.packets_reordered,
+            frames_fec: src.frames_fec,
+            frames_plc: src.frames_plc,
+            jitter_buffer_ms: src.jitter_buffer_ms,
+            mic_level_dbfs: src.mic_level_dbfs,
+            speech_probability: src.speech_probability,
+            local_snr_db: src.local_snr_db,
+            echo_reduction_db: src.echo_reduction_db,
+            echo_delay_ms: src.echo_delay_ms,
+            mean_gain_db: src.mean_gain_db,
+        }
     }
 }
 
@@ -62,13 +136,13 @@ struct EngineWorkers {
     mix_handle: Option<JoinHandle<()>>,
 }
 
-struct NativeAudioEngine {
+struct AudioEngine {
     workers: Mutex<EngineWorkers>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
 }
 
-impl NativeAudioEngine {
+impl AudioEngine {
     fn new() -> Result<Self, Error> {
         let shared = Arc::new(SharedState::new());
         let capture = Arc::new(Mutex::new(CapturePipeline::new()?));
@@ -119,8 +193,13 @@ impl NativeAudioEngine {
     }
 
     fn send_mixer(&self, ev: MixerEvent) -> Result<(), Error> {
-        let workers = self.workers.lock().map_err(|_| AudioError::LockPoisoned)?;
-        let tx = workers.mixer_tx.as_ref().ok_or(AudioError::Closed)?;
+        let tx = self
+            .workers
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .mixer_tx
+            .clone()
+            .ok_or(AudioError::Closed)?;
         tx.send(ev).map_err(|_| AudioError::Closed)?;
         Ok(())
     }
@@ -154,20 +233,25 @@ impl NativeAudioEngine {
     }
 
     fn shutdown(&self) {
-        let (ctl_handle, mix_handle) = {
+        let (cmd_tx, mixer_tx, ctl_handle, mix_handle) = {
             let Ok(mut workers) = self.workers.lock() else {
                 return;
             };
-            if let Some(tx) = workers.cmd_tx.take() {
-                let _ = tx.send(Command::Shutdown);
-            }
-            if let Some(tx) = workers.mixer_tx.take() {
-                let _ = tx.send(MixerEvent::Shutdown);
-            }
-            (workers.ctl_handle.take(), workers.mix_handle.take())
+            (
+                workers.cmd_tx.take(),
+                workers.mixer_tx.take(),
+                workers.ctl_handle.take(),
+                workers.mix_handle.take(),
+            )
         };
+        if let Some(tx) = cmd_tx {
+            let _ = tx.send(Command::Shutdown);
+        }
         if let Some(h) = ctl_handle {
             let _ = h.join();
+        }
+        if let Some(tx) = mixer_tx {
+            let _ = tx.send(MixerEvent::Shutdown);
         }
         if let Some(h) = mix_handle {
             let _ = h.join();
@@ -175,24 +259,32 @@ impl NativeAudioEngine {
     }
 }
 
-impl Drop for NativeAudioEngine {
+impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-impl Engine for NativeAudioEngine {
+impl Engine for AudioEngine {
     fn close(&self) -> Result<(), Error> {
         self.shutdown();
         Ok(())
     }
 
     fn input_devices(&self) -> Result<Vec<Device>, Error> {
-        self.send_command(Command::InputDevices)
+        Ok(self
+            .send_command(Command::InputDevices)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     fn output_devices(&self) -> Result<Vec<Device>, Error> {
-        self.send_command(Command::OutputDevices)
+        Ok(self
+            .send_command(Command::OutputDevices)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     fn start_playback(&self, device_id: String) -> Result<(), Error> {
@@ -212,7 +304,11 @@ impl Engine for NativeAudioEngine {
     }
 
     fn audio_apps(&self) -> Result<Vec<AudioApp>, Error> {
-        self.send_command(Command::AudioApps)
+        Ok(self
+            .send_command(Command::AudioApps)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     fn start_app_audio(&self, app_id: String) -> Result<(), Error> {
@@ -258,13 +354,12 @@ impl Engine for NativeAudioEngine {
         Ok(())
     }
 
-    fn set_noise_suppression(&self, mode: String) -> Result<(), Error> {
-        let mode = match mode.as_str() {
-            "RNNoise" => NoiseMode::RnNoise,
-            "DeepFilterNet 3" => NoiseMode::DeepFilterNet3,
-            "WebRTC" => NoiseMode::WebRtc,
-            "off" => NoiseMode::Off,
-            _ => return Err(Error::other("unknown noise suppression mode".to_string())),
+    fn set_noise_suppression(&self, mode: mygo::NoiseMode) -> Result<(), Error> {
+        let mode = match mode {
+            mygo::NoiseMode::NoiseRNNoise => NoiseMode::RnNoise,
+            mygo::NoiseMode::NoiseDeepFilterNet3 => NoiseMode::DeepFilterNet3,
+            mygo::NoiseMode::NoiseWebRTC => NoiseMode::WebRtc,
+            mygo::NoiseMode::NoiseOff => NoiseMode::Off,
         };
         self.capture
             .lock()
@@ -307,13 +402,20 @@ impl Engine for NativeAudioEngine {
     }
 
     fn restore_speaker_levels(&self, levels: Vec<SpeakerLevel>) -> Result<(), Error> {
-        self.send_mixer(MixerEvent::RestoreSpeakerLevels(levels))
+        self.send_mixer(MixerEvent::RestoreSpeakerLevels(
+            levels.into_iter().map(Into::into).collect(),
+        ))
     }
 
     fn speaker_levels(&self) -> Result<Vec<SpeakerLevel>, Error> {
         let (tx, rx) = mpsc::channel();
         self.send_mixer(MixerEvent::SpeakerLevels(tx))?;
-        Ok(rx.recv().map_err(|_| AudioError::Closed)?)
+        Ok(rx
+            .recv()
+            .map_err(|_| AudioError::Closed)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     fn write_speaker_opus(
@@ -328,7 +430,7 @@ impl Engine for NativeAudioEngine {
             speaker_key,
             seq,
             arrival_us,
-            gain,
+            gain: gain.into(),
             packet: opus_packet,
         })
     }
@@ -410,7 +512,7 @@ impl Engine for NativeAudioEngine {
                 .map_err(|_| AudioError::LockPoisoned)?
                 .update_stats(&mut stats, self.shared.stats.enabled(), Instant::now());
         }
-        Ok(stats)
+        Ok(stats.into())
     }
 }
 

@@ -20,7 +20,7 @@ import (
 
 func Sources(kind stream.Source) ([]Source, error) {
 	if kind == stream.SourceCamera {
-		return nil, errors.New(locales.MacCamera())
+		return nil, ErrMacCamera
 	}
 	version, err := unix.Sysctl("kern.osproductversion")
 	if err != nil {
@@ -28,7 +28,7 @@ func Sources(kind stream.Source) ([]Source, error) {
 	}
 	major, _, _ := strings.Cut(version, ".")
 	if n, _ := strconv.Atoi(major); n < 14 {
-		return nil, errors.New(locales.MacVersion())
+		return nil, ErrMacVersion
 	}
 	if kind == stream.SourceWindow {
 		return windowSources()
@@ -41,7 +41,7 @@ func displaySources() ([]Source, error) {
 	defer cancel()
 	displays, err := screencapture.Displays(ctx)
 	if errors.Is(err, screencapture.ErrPermissionDenied) {
-		return nil, errors.New(locales.MacPermission())
+		return nil, ErrMacPermission
 	}
 	if err != nil {
 		return nil, err
@@ -67,7 +67,7 @@ func windowSources() ([]Source, error) {
 	defer cancel()
 	windows, err := screencapture.Windows(ctx)
 	if errors.Is(err, screencapture.ErrPermissionDenied) {
-		return nil, errors.New(locales.MacPermission())
+		return nil, ErrMacPermission
 	}
 	if err != nil {
 		return nil, err
@@ -112,7 +112,7 @@ func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (livee
 	case "sck_window":
 		stream, err = screencapture.CaptureWindow(ctx, screencapture.Window{ID: uint32(id)}, opts)
 	default:
-		return nil, errors.New(locales.MacCapture())
+		return nil, ErrMacCapture
 	}
 	if err != nil {
 		return nil, err

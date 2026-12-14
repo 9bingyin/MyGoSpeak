@@ -135,7 +135,9 @@ int le_decode_mjpeg_to_bgra(
     int *out_w,
     int *out_h
 );
-void le_free_bytes(uint8_t *ptr);
+void *le_yuyv_open(int w, int h, int bt709, int full_range);
+int le_yuyv_convert(void *ctx, const uint8_t *src, int stride, int w, int h, uint8_t **out);
+void le_yuyv_close(void *ctx);
 
 #ifdef __cplusplus
 }

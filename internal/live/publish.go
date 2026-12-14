@@ -3,7 +3,6 @@ package live
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -22,28 +21,28 @@ type Events struct {
 	ViewerChanged func(id ts.ClientID, joined bool)
 }
 
-func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
+func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
 	defer func() {
 		d.pending.Store(nil)
 		d.publishStatus.Store(nil)
 		d.Debug.failure("publish", result)
 	}()
-	c.Settings = c.Settings.Normalize()
+	c.Settings = c.Settings.Normalized()
 
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 
-	opts, err := ProbeContext(ctx, c.Settings)
+	opts, err := d.manager.ProbeContext(ctx, c.Settings)
 	if err != nil {
 		return err
 	}
 	i := slices.Index(Codecs, c.Codec)
 	if i < 0 {
-		return errors.New(locales.UnknownFormat())
+		return ErrUnknownFormat
 	}
 	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
 	if len(encoders) == 0 {
-		return errors.New(locales.NoEncoder(c.Codec))
+		return &CodecError{Codec: c.Codec, Decoder: false}
 	}
 	var fallbackEncoders []string
 	if c.Codec != H264 {
@@ -77,7 +76,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 	defer preview.Close()
-	wp, err := startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
+	wp, err := d.manager.startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
 	_ = writer.Close()
 	if err != nil {
 		return err
@@ -111,7 +110,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 
-	startup := time.AfterFunc(15*time.Second, func() { stop(errors.New(locales.WorkerTimeout())) })
+	startup := time.AfterFunc(15*time.Second, func() { stop(ErrWorkerTimeout) })
 	defer startup.Stop()
 	var ready publishReadyResp
 	for {
@@ -126,7 +125,7 @@ func (d *Display) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		case msgLog:
 			d.Debug.printf("%s", string(payload))
 		case msgError:
-			return errors.New(string(payload))
+			return workerError(string(payload))
 		case msgPublishReady:
 			if err := json.Unmarshal(payload, &ready); err != nil {
 				return err
@@ -223,7 +222,7 @@ published:
 				deny(locales.NotApproved())
 				return
 			}
-			if err := log.serve(request, r, &peerVideo{videoTrack: videoTrack}, audioTrack); err != nil {
+			if err := d.manager.serve(log, request, r, &peerVideo{videoTrack: videoTrack}, audioTrack); err != nil {
 				log.failure("serve", err)
 				if request.Err() == nil && r.State() == stream.RequestPending {
 					deny(locales.CannotConnect())
@@ -268,7 +267,7 @@ published:
 	opusPkt := newOpusPacketizer()
 	writeAudio := d.Debug.rtpPacketWriter(audioTrack)
 	const stallTimeout = 8 * time.Second
-	watchdog := time.AfterFunc(stallTimeout, func() { stop(errors.New(locales.NoCaptureStatus())) })
+	watchdog := time.AfterFunc(stallTimeout, func() { stop(ErrNoCaptureStatus) })
 	defer watchdog.Stop()
 
 	for {
@@ -303,12 +302,12 @@ published:
 		case msgLog:
 			d.Debug.printf("%s", string(payload))
 		case msgError:
-			return errors.New(string(payload))
+			return workerError(string(payload))
 		}
 	}
 }
 
-func (d *Display) EncoderStatus() string {
+func (d *Session) EncoderStatus() string {
 	status := d.publishStatus.Load()
 	if status == nil {
 		return ""

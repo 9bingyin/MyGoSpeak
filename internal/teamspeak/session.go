@@ -19,17 +19,19 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/honeybbq/teamspeak-go/versions"
 
-	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/internal/storage"
 	"teamspeak-client/locales"
 )
 
 var (
-	ErrEmptyAddress    = locales.NewError(locales.AddressRequired)
-	ErrEmptyNickname   = locales.NewError(locales.NicknameRequired)
-	ErrNoPrivateTarget = locales.NewError(locales.TargetRequired)
-	ErrStaleSession    = locales.NewError(locales.SessionChanged)
-	ErrNoPreviousConn  = locales.NewError(locales.NoPreviousConnection)
+	ErrEmptyAddress     = errors.New("server address is required")
+	ErrEmptyNickname    = errors.New("nickname is required")
+	ErrNoPrivateTarget  = errors.New("private message target is required")
+	ErrStaleSession     = errors.New("session has changed")
+	ErrNoPreviousConn   = errors.New("no previous connection")
+	ErrIdentityMissing  = errors.New("connection identity is missing")
+	ErrMemberGone       = errors.New("member no longer exists")
+	ErrCannotTargetSelf = errors.New("cannot target the local client")
+	ErrBadImageSize     = errors.New("image size is outside the supported range")
 )
 
 type voiceChannel struct {
@@ -66,7 +68,7 @@ type Session struct {
 	lastParams           ConnectParams
 	clientInfo           string
 	sharedClientInfo     string
-	account              *myteamspeak.Account
+	account              *AccountProfile
 	shareAccount         bool
 	bookmarkID           string
 	serverUID            string
@@ -85,12 +87,7 @@ type Session struct {
 	confirmedAwayMessage string
 	speaking             map[ts.ClientID]bool
 	lastError            string
-	logMu                sync.Mutex
-	logGeneration        uint64
-	connectLogs          []LogEntry
-	nextLogID            uint64
-	onStreamLog          func()
-	connectLogLevel      slog.LevelVar
+	logs                 connectionLog
 	nextMessageID        uint64
 	messages             []ChatMessage
 	nextListenerID       uint64
@@ -238,20 +235,24 @@ func (s *Session) notify() {
 
 // New credentials only take effect on the next handshake. Opting out also
 // stops publishing and prevents a retry from reusing the old handshake options.
-func (s *Session) SetAccount(user *myteamspeak.Account, bookmarks []storage.Bookmark) {
+func (s *Session) SetAccount(user *AccountProfile, disabled func(bookmarkID, address string) (bool, bool)) {
 	s.mu.Lock()
-	last := &s.lastParams
-	if last.BookmarkID != "" {
-		for _, bm := range bookmarks {
-			if bm.ID == last.BookmarkID {
-				last.DisableMyTeamSpeak = bm.DisableMyTeamSpeak
-				break
+	if disabled != nil {
+		for {
+			id, address := s.lastParams.BookmarkID, s.lastParams.Address
+			s.mu.Unlock()
+			value, ok := disabled(id, address)
+			s.mu.Lock()
+			if id != s.lastParams.BookmarkID || address != s.lastParams.Address {
+				continue
 			}
+			if ok {
+				s.lastParams.DisableMyTeamSpeak = value
+			}
+			break
 		}
-	} else if storage.MyTeamSpeakDisabled(bookmarks, last.Address) {
-		last.DisableMyTeamSpeak = true
 	}
-	revoked := s.shareAccount && (s.account != user || last.DisableMyTeamSpeak)
+	revoked := s.shareAccount && (s.account != user || s.lastParams.DisableMyTeamSpeak)
 	s.account = user
 	if !revoked {
 		s.mu.Unlock()
@@ -348,7 +349,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.bookmarkID = params.BookmarkID
 	s.address = address
 	s.nickname = nickname
-	s.connectLogLevel.Set(slog.LevelDebug)
+	s.logs.level.Set(slog.LevelDebug)
 	s.phase = tsclient.ConnectPhaseOpen
 	s.connecting = true
 	s.reconnecting = false
@@ -359,7 +360,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.speaking = nil
 	s.lastError = ""
 	s.messages = nil
-	s.clearLogsLocked()
+	s.logs.reset(s.generation)
 	s.mu.Unlock()
 	if switchingServer {
 		s.syncVoiceMuteState()
@@ -368,7 +369,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 
 	id := params.Identity
 	if id == nil {
-		err := errors.New(locales.IdentityMissing())
+		err := ErrIdentityMissing
 		s.failConnectSetup(gen, err)
 		return err
 	}
@@ -392,7 +393,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 		s.mu.RUnlock()
 		return shared && shouldRetry(err, attempt)
 	}
-	logger := s.newConnectLogger(gen)
+	logger := s.logs.logger(gen)
 	opts := []tsclient.Option{
 		tsclient.WithLogger(logger),
 		tsclient.WithTrace(s.serverTrace(gen)),
@@ -465,7 +466,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 				s.bookmarkID = ""
 				s.address = ""
 				s.lastError = ""
-				s.clearLogsLocked()
+				s.logs.reset(s.generation)
 			} else {
 				s.lastError = err.Error()
 			}
@@ -550,7 +551,7 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.address = ""
 	s.speaking = nil
 	s.messages = nil
-	s.clearLogsLocked()
+	s.logs.reset(s.generation)
 	s.lastError = ""
 	s.mu.Unlock()
 
@@ -792,12 +793,12 @@ func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
 	}
 	return &tsclient.Trace{
 		ResolveStart: func(info tsclient.ResolveStartInfo) {
-			s.appendConnectLog(gen, fmt.Sprintf("time=%s level=DEBUG resolve attempt=%d", time.Now().Format("15:04:05.000"), info.Attempt))
+			s.logs.append(gen, fmt.Sprintf("time=%s level=DEBUG resolve attempt=%d", time.Now().Format("15:04:05.000"), info.Attempt))
 			progress(tsclient.ConnectPhaseOpen)
 		},
 		ConnectStart: func(tsclient.ConnectStartInfo) { progress(tsclient.ConnectPhaseHandshake) },
 		AttemptFailed: func(info tsclient.AttemptFailedInfo) {
-			s.appendConnectLog(gen, fmt.Sprintf("time=%s level=DEBUG connect target=%s phase=%v waiting=%s duration=%s %T: %v", time.Now().Format("15:04:05.000"), info.Target, info.Phase, info.WaitingFor, info.Duration, info.Err, info.Err))
+			s.logs.append(gen, fmt.Sprintf("time=%s level=DEBUG connect target=%s phase=%v waiting=%s duration=%s %T: %v", time.Now().Format("15:04:05.000"), info.Target, info.Phase, info.WaitingFor, info.Duration, info.Err, info.Err))
 		},
 		HandshakeDone: func(info tsclient.HandshakeDoneInfo) {
 			publicKey = info.ServerPublicKey
@@ -911,7 +912,7 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 	s.reconnecting = ev.WillReconnect
 	s.finishConnectingLocked()
 	if ev.WillReconnect {
-		s.connectLogLevel.Set(slog.LevelDebug)
+		s.logs.level.Set(slog.LevelDebug)
 	} else {
 		s.lastChannel = voiceChannel{}
 	}
@@ -1049,78 +1050,13 @@ func (s *Session) failConnectSetup(gen uint64, err error) {
 			s.bookmarkID = ""
 			s.address = ""
 			s.lastError = ""
-			s.clearLogsLocked()
+			s.logs.reset(s.generation)
 		} else {
 			s.lastError = err.Error()
 		}
 	}
 	s.mu.Unlock()
 	s.notify()
-}
-
-type logLineWriter struct {
-	emit func(string)
-}
-
-func (w logLineWriter) Write(p []byte) (int, error) {
-	for line := range strings.SplitSeq(strings.TrimRight(string(p), "\r\n"), "\n") {
-		if line != "" {
-			w.emit(line)
-		}
-	}
-	return len(p), nil
-}
-
-func (s *Session) finishConnectingLocked() {
-	s.connecting = false
-	s.connectLogLevel.Set(slog.LevelError + 1)
-}
-
-func (s *Session) newConnectLogger(gen uint64) *slog.Logger {
-	handler := slog.NewTextHandler(logLineWriter{
-		emit: func(line string) {
-			s.appendConnectLog(gen, line)
-		},
-	}, &slog.HandlerOptions{
-		Level: &s.connectLogLevel,
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
-				return slog.String(slog.TimeKey, a.Value.Time().Format("15:04:05.000"))
-			}
-			return a
-		},
-	})
-	return slog.New(handler)
-}
-
-// SDK logging can run under its client lock. Never take s.mu or call the SDK from the writer.
-func (s *Session) clearLogsLocked() {
-	s.logMu.Lock()
-	s.logGeneration = s.generation
-	s.connectLogs = nil
-	s.logMu.Unlock()
-}
-
-// ConnectionLogs returns the current read-only history without building a server snapshot.
-func (s *Session) ConnectionLogs() []LogEntry {
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	return slices.Clip(s.connectLogs)
-}
-
-func (s *Session) SetStreamLogCallback(fn func()) {
-	s.mu.Lock()
-	s.onStreamLog = fn
-	s.mu.Unlock()
-}
-
-func (s *Session) appendConnectLog(gen uint64, line string) {
-	s.logMu.Lock()
-	defer s.logMu.Unlock()
-	if s.logGeneration == gen {
-		s.nextLogID++
-		s.connectLogs = appendHistory(s.connectLogs, LogEntry{ID: s.nextLogID, Line: line}, 500)
-	}
 }
 
 // ForgetConnection drops the last account's reconnect parameters on sign-out.
@@ -1136,26 +1072,7 @@ func (s *Session) ForgetConnection(ctx context.Context) error {
 	return s.disconnectLocked(ctx, true)
 }
 
-func (s *Session) appendStreamLog(gen, connection uint64, message string) {
-	line := "time=" + time.Now().Format("15:04:05.000") + " level=DEBUG [live] " + message
-	s.mu.Lock()
-	if s.generation != gen || s.client == nil || s.client.Session() != connection || s.streams == nil || s.reconnecting {
-		s.mu.Unlock()
-		return
-	}
-	s.appendConnectLog(gen, line)
-	changed := s.onStreamLog
-	s.mu.Unlock()
-	if changed != nil {
-		changed()
-	}
-}
-
-func (s *Session) Streams(gen, connection uint64) (*stream.Streams, func(string), error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if gen != s.generation || s.client == nil || s.client.Session() != connection || s.streams == nil || !s.streams.Supported() || s.reconnecting {
-		return nil, nil, ErrStaleSession
-	}
-	return s.streams, func(message string) { s.appendStreamLog(gen, connection, message) }, nil
+func (s *Session) finishConnectingLocked() {
+	s.connecting = false
+	s.logs.level.Set(slog.LevelError + 1)
 }

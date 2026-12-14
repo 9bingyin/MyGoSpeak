@@ -9,8 +9,6 @@ import (
 	"io"
 	"sync"
 
-	"github.com/egoist/mygo/ui"
-
 	"teamspeak-client/internal/liveengine"
 )
 
@@ -95,7 +93,7 @@ func (ir *ipcReader) recv() (byte, []byte, error) {
 	return ir.recvFor(nil)
 }
 
-func (ir *ipcReader) recvFor(d *Display) (byte, []byte, error) {
+func (ir *ipcReader) recvFor(d *Session) (byte, []byte, error) {
 	var hdr [5]byte
 	if _, err := io.ReadFull(ir.r, hdr[:]); err != nil {
 		return 0, nil, err
@@ -156,20 +154,29 @@ func (iw *ipcWriter) sendYUV(f liveengine.YUVFrame) error {
 	return iw.send(msgYUVFrame, buf[:], f.Y, f.U, f.V)
 }
 
-func decodeYUVPayload(buf []byte) (*ui.YUVImage, int64, error) {
+type Frame struct {
+	Format, Matrix string
+	Width, Height  int
+	Planes         [3][]byte
+	Strides        [3]int
+	FullRange      bool
+	PTSUs          int64
+}
+
+func decodeYUVPayload(buf []byte) (*Frame, error) {
 	if len(buf) < yuvHeaderLen {
-		return nil, 0, io.ErrUnexpectedEOF
+		return nil, io.ErrUnexpectedEOF
 	}
-	format := ui.I420
+	format := "i420"
 	if buf[0] == 1 {
-		format = ui.NV12
+		format = "nv12"
 	}
-	matrix := ui.BT709
+	matrix := "bt709"
 	switch buf[1] {
 	case 1:
-		matrix = ui.BT601
+		matrix = "bt601"
 	case 2:
-		matrix = ui.BT2020
+		matrix = "bt2020"
 	}
 	fullRange := buf[2] != 0
 	off := 3
@@ -189,19 +196,20 @@ func decodeYUVPayload(buf []byte) (*ui.YUVImage, int64, error) {
 	lenU := getU32()
 	lenV := getU32()
 	if buf[0] > 1 || buf[1] > 2 || buf[2] > 1 || w <= 0 || h <= 0 || w > 16384 || h > 16384 || uint64(lenY)+uint64(lenU)+uint64(lenV) != uint64(len(buf)-off) {
-		return nil, 0, errors.New("invalid YUV payload")
+		return nil, errors.New("invalid YUV payload")
 	}
 	cw, ch := (w+1)/2, (h+1)/2
 	valid := func(stride, width, height, size int) bool { return stride >= width && stride <= size/height }
-	if !valid(yStride, w, h, lenY) || format == ui.NV12 && (!valid(uStride, 2*cw, ch, lenU) || lenV != 0) || format == ui.I420 && (!valid(uStride, cw, ch, lenU) || !valid(vStride, cw, ch, lenV)) {
-		return nil, 0, errors.New("invalid YUV plane size")
+	if !valid(yStride, w, h, lenY) || format == "nv12" && (!valid(uStride, 2*cw, ch, lenU) || lenV != 0) || format == "i420" && (!valid(uStride, cw, ch, lenU) || !valid(vStride, cw, ch, lenV)) {
+		return nil, errors.New("invalid YUV plane size")
 	}
 	y := buf[off : off+lenY]
 	off += lenY
 	u := buf[off : off+lenU]
 	off += lenU
 	v := buf[off : off+lenV]
-	return &ui.YUVImage{
+	return &Frame{
+		PTSUs:     ptsUs,
 		Format:    format,
 		Width:     w,
 		Height:    h,
@@ -209,7 +217,7 @@ func decodeYUVPayload(buf []byte) (*ui.YUVImage, int64, error) {
 		Strides:   [3]int{yStride, uStride, vStride},
 		Matrix:    matrix,
 		FullRange: fullRange,
-	}, ptsUs, nil
+	}, nil
 }
 
 func encodeVideoPayload(trackIdx byte, keyframe bool, ptsUs int64, data []byte) []byte {

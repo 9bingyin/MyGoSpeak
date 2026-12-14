@@ -48,6 +48,7 @@ func main() {
 			audioPipeline = voice.NewPipeline(engine, audioStore)
 			if savedAudio, loadErr := audioStore.Load(); loadErr != nil {
 				log.Printf("load audio settings: %v", loadErr)
+				audioStore = nil
 			} else if applyErr := audioPipeline.ApplySettings(savedAudio); applyErr != nil {
 				log.Printf("apply saved audio settings: %v", applyErr)
 			}
@@ -61,7 +62,7 @@ func main() {
 			if win != nil {
 				win.Update(fn)
 			}
-		})
+		}, mygo.Secrets)
 		if audioPipeline != nil {
 			view.SetAudioControls(audioPipeline, audioStore)
 		}

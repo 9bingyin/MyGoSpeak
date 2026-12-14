@@ -1,0 +1,368 @@
+package live
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"maps"
+	"runtime/debug"
+)
+
+type Manager struct {
+	mu         sync.Mutex
+	probeCache struct {
+		sync.Mutex
+		items map[probeReq][3]Options
+	}
+	activePeers atomic.Int64
+	workers     map[int]string
+	lastCleanup time.Time
+	lastBackend string
+	reclaim     *time.Timer
+}
+
+func (m *Manager) trackWorker(pid int, backend string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if backend != "" {
+		if m.workers == nil {
+			m.workers = make(map[int]string)
+		}
+		m.workers[pid] = backend
+		m.lastBackend = backend
+		if m.reclaim != nil {
+			m.reclaim.Stop()
+		}
+		return
+	}
+	delete(m.workers, pid)
+	if len(m.workers) == 0 {
+		m.lastCleanup = time.Now()
+		if m.lastBackend != "probe" && m.lastBackend != "audio-apps" {
+			// Coalesce thumbnail workers and let the UI release its last bitmap first.
+			m.reclaim = time.AfterFunc(2*time.Second, debug.FreeOSMemory)
+		}
+	}
+}
+
+func (m *Manager) WorkerProcesses() map[int]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return maps.Clone(m.workers)
+}
+
+func (m *Manager) MediaStats() (active int, peers int64, lastCleanup time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.workers), m.activePeers.Load(), m.lastCleanup
+}
+
+type workerProc struct {
+	previewFD uintptr
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	in        *ipcWriter
+	out       *ipcReader
+	done      chan struct{}
+	once      sync.Once
+	stderrMu  sync.Mutex
+	stderrBuf []byte
+}
+
+func (m *Manager) spawnWorker(extraFD *os.File, label string) (*workerProc, error) {
+	return m.startWorker(extraFD, label, nil, nil)
+}
+
+func (m *Manager) startWorker(extraFD *os.File, label string, preview *os.File, log DebugLog) (*workerProc, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(exe, MediaWorkerArg)
+	configureWorkerCmd(cmd, extraFD)
+	var previewFD uintptr
+	if preview != nil {
+		previewFD, err = inheritPreview(cmd, preview)
+		if err != nil {
+			return nil, err
+		}
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, writer, err := os.Pipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	defer writer.Close()
+	wp := &workerProc{previewFD: previewFD, cmd: cmd, stdin: stdin, stdout: stdout, in: newIPCWriter(stdin), out: newIPCReader(stdout), done: make(chan struct{})}
+	// The parent owns stdout so Wait cannot discard a short-lived child's final response.
+	cmd.Stdout = writer
+	cmd.Stderr = wp
+	if log != nil {
+		cmd.Stderr = io.MultiWriter(wp, log)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return nil, err
+	}
+	if err := attachWorkerProcess(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		_ = stdout.Close()
+		_ = stdin.Close()
+		return nil, err
+	}
+	m.trackWorker(cmd.Process.Pid, label)
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			fmt.Fprintf(wp, "\n%v", err)
+		}
+		m.trackWorker(cmd.Process.Pid, "")
+		close(wp.done)
+	}()
+	return wp, nil
+}
+
+func (w *workerProc) Write(p []byte) (int, error) {
+	w.stderrMu.Lock()
+	defer w.stderrMu.Unlock()
+	w.stderrBuf = append(w.stderrBuf, p...)
+	if len(w.stderrBuf) > 4096 {
+		w.stderrBuf = w.stderrBuf[len(w.stderrBuf)-4096:]
+	}
+	return len(p), nil
+}
+
+func (w *workerProc) stderrTail() string {
+	w.stderrMu.Lock()
+	defer w.stderrMu.Unlock()
+	return strings.TrimSpace(string(w.stderrBuf))
+}
+
+func (w *workerProc) exitError(err error) error {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return err
+	}
+	// Wait briefly for stderr pipe to flush if the worker just crashed.
+	select {
+	case <-w.done:
+	case <-time.After(150 * time.Millisecond):
+	}
+	if detail := w.stderrTail(); detail != "" {
+		return errors.New(detail)
+	}
+	return err
+}
+
+func (w *workerProc) close() {
+	w.once.Do(func() {
+		kill := time.AfterFunc(1200*time.Millisecond, func() { _ = w.cmd.Process.Kill() })
+		defer kill.Stop()
+		_ = w.stdin.Close()
+		<-w.done
+		_ = w.stdout.Close()
+	})
+}
+
+func (m *Manager) ProbeContext(ctx context.Context, s Settings) ([3]Options, error) {
+	key := probeReq{SoftwareOnly: s.SoftwareOnly, DisableOpenH264: s.DisableOpenH264}
+	m.probeCache.Lock()
+	if opts, ok := m.probeCache.items[key]; ok {
+		m.probeCache.Unlock()
+		return opts, nil
+	}
+	m.probeCache.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	wp, err := m.spawnWorker(nil, "probe")
+	if err != nil {
+		return [3]Options{}, err
+	}
+	defer wp.close()
+
+	stopWatch := context.AfterFunc(ctx, wp.close)
+	defer stopWatch()
+
+	if err := wp.in.sendJSON(msgProbeReq, key); err != nil {
+		return [3]Options{}, err
+	}
+	if kind, payload, err := wp.out.recv(); err != nil {
+		if ctx.Err() != nil {
+			return [3]Options{}, ctx.Err()
+		}
+		return [3]Options{}, wp.exitError(err)
+	} else {
+		if kind != msgProbeResp {
+			return [3]Options{}, fmt.Errorf("unexpected probe response kind %d", kind)
+		}
+		var resp probeResp
+		if err := json.Unmarshal(payload, &resp); err != nil {
+			return [3]Options{}, err
+		}
+		if resp.Err != "" {
+			return [3]Options{}, errors.New(resp.Err)
+		}
+		m.probeCache.Lock()
+		if m.probeCache.items == nil {
+			m.probeCache.items = make(map[probeReq][3]Options)
+		}
+		m.probeCache.items[key] = resp.Options
+		m.probeCache.Unlock()
+		return resp.Options, nil
+	}
+}
+
+// AudioApps enumerates capturable applications inside a short-lived worker subprocess
+// so the main UI process never loads Liveengine/WASAPI/PulseAudio.
+func (m *Manager) AudioApps(ctx context.Context) ([]AudioApp, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	wp, err := m.spawnWorker(nil, "audio-apps")
+	if err != nil {
+		return nil, err
+	}
+	defer wp.close()
+
+	stopWatch := context.AfterFunc(ctx, wp.close)
+	defer stopWatch()
+
+	if err := wp.in.sendJSON(msgAudioAppsReq, audioAppsReq{ExcludePID: uint32(os.Getpid())}); err != nil {
+		return nil, err
+	}
+	kind, payload, err := wp.out.recv()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, wp.exitError(err)
+	}
+	if kind != msgAudioAppsResp {
+		return nil, fmt.Errorf("unexpected audio apps response kind %d", kind)
+	}
+	var resp audioAppsResp
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		return nil, err
+	}
+	if resp.Err != "" {
+		return nil, errors.New(resp.Err)
+	}
+	return resp.Apps, nil
+}
+
+// A picker serializes thumbnails through one process. Cancellation retires that
+// process, so a late stop or frame cannot affect the next source.
+type Previewer struct {
+	manager *Manager
+	mu      sync.Mutex
+	worker  *workerProc
+}
+
+func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*Frame)) (err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var fd *os.File
+	target := src.Target
+	if src.openFD != nil {
+		fd, target, err = src.openFD(ctx)
+		if err != nil {
+			return err
+		}
+		defer fd.Close()
+		p.resetWorkerLocked()
+		defer p.resetWorkerLocked()
+	}
+	if p.worker == nil {
+		p.worker, err = p.manager.spawnWorker(fd, "preview")
+		if err != nil {
+			return err
+		}
+	}
+	wp := p.worker
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	cancel := context.AfterFunc(ctx, wp.close)
+	timeout := time.AfterFunc(6*time.Second, func() { stop(context.DeadlineExceeded) })
+	defer func() {
+		if timeout != nil {
+			timeout.Stop()
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			err = cause
+		}
+		if !cancel() || err != nil {
+			p.resetWorkerLocked()
+		}
+	}()
+	req := previewOpenReq{CapKind: src.CapKind, Target: target, HasExtraFD: fd != nil, One: one, MaxHeight: 480, FPS: 15}
+	if one {
+		req.MaxHeight = 270
+	}
+	if err = wp.in.sendJSON(msgPreviewOpen, req); err != nil {
+		return err
+	}
+	for {
+		var kind byte
+		var payload []byte
+		kind, payload, err = wp.out.recv()
+		if err != nil {
+			return wp.exitError(err)
+		}
+		switch kind {
+		case msgYUVFrame:
+			if timeout != nil {
+				if !timeout.Stop() {
+					return context.DeadlineExceeded
+				}
+				if isCamera(src.CapKind) && !one {
+					timeout.Reset(6 * time.Second)
+				} else {
+					timeout = nil
+				}
+			}
+			yuv, decodeErr := decodeYUVPayload(payload)
+			if decodeErr != nil {
+				return decodeErr
+			}
+			if ctx.Err() == nil {
+				show(yuv)
+			}
+		case msgDone:
+			return nil
+		case msgError:
+			return workerError(string(payload))
+		}
+	}
+}
+
+func (p *Previewer) resetWorkerLocked() {
+	if p.worker != nil {
+		p.worker.close()
+		p.worker = nil
+	}
+}
+
+func (p *Previewer) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetWorkerLocked()
+}
+
+func (m *Manager) NewPreviewer() *Previewer { return &Previewer{manager: m} }

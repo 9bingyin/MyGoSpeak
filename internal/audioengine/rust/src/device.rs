@@ -1,122 +1,37 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig,
 };
-use ringbuf::traits::{Consumer, Observer, Producer, Split};
+use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use rubato::Resampler;
 
-use crate::app_capture::{AppAudioCapture, list_audio_apps};
 use crate::capture::CapturePipeline;
-use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
+use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::error::AudioError;
-use crate::mixer::{SpeakerMixer, TRACK_IDLE_TIMEOUT};
-use crate::mygo::{AudioApp, Device, SpeakerGain, SpeakerLevel};
+use crate::state::{MixerEvent, SharedState};
+use app_audio_capture::{AudioApp, Capture as AppAudioCapture, audio_apps};
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
 use crate::resampler::{MonoResampler, RESAMPLE_CHUNK, fixed_resampler};
-use crate::stats::AtomicStats;
 
 const CAPTURE_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC capture ring
 const PLAYBACK_RING_SAMPLES: usize = FRAME_SAMPLES * 4; // 80ms lock-free SPSC playback ring
 const RENDER_REF_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC AEC far-end reference ring
 const APP_AUDIO_RING_SAMPLES: usize = FRAME_SAMPLES * 8; // 160ms lock-free SPSC shared app audio ring
-const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
-const DEFAULT_GAIN: f32 = 1.0;
-const MAX_GAIN: f32 = 10.0; // +20 dB
-const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
 const LOW_LATENCY_BUFFER_FRAMES: u32 = 480; // 10ms hardware buffer preference at 48kHz
 const CALLBACK_CHUNK_FRAMES: usize = 480; // bounded chunk size inside CPAL callbacks
-
-pub struct SharedState {
-    pub stats: AtomicStats,
-    pub output_muted: AtomicBool,
-    pub input_muted: AtomicBool,
-    pub auto_leveling: AtomicBool,
-    pub playback_active: AtomicBool,
-    app_audio_volume_bits: AtomicU32,
-    input_volume_bits: AtomicU32,
-    output_volume_bits: AtomicU32,
-    app_audio_alive: Mutex<Option<Arc<AtomicBool>>>,
-}
-
-impl SharedState {
-    pub fn new() -> Self {
-        Self {
-            stats: AtomicStats::new(),
-            output_muted: AtomicBool::new(false),
-            input_muted: AtomicBool::new(false),
-            auto_leveling: AtomicBool::new(true),
-            playback_active: AtomicBool::new(false),
-            app_audio_volume_bits: AtomicU32::new(DEFAULT_APP_AUDIO_VOLUME.to_bits()),
-            input_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
-            output_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
-            app_audio_alive: Mutex::new(None),
-        }
-    }
-
-    pub fn set_app_audio_alive(&self, flag: Option<Arc<AtomicBool>>) {
-        if let Ok(mut guard) = self.app_audio_alive.lock() {
-            *guard = flag;
-        }
-    }
-
-    pub fn is_app_audio_active(&self) -> bool {
-        self.app_audio_alive
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|flag| flag.load(Ordering::Acquire)))
-            .unwrap_or(false)
-    }
-
-    pub fn set_app_audio_volume(&self, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_APP_AUDIO_VOLUME
-        };
-        self.app_audio_volume_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn app_audio_volume(&self) -> f32 {
-        f32::from_bits(self.app_audio_volume_bits.load(Ordering::Relaxed))
-    }
-
-    pub fn set_input_volume(&self, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, MAX_GAIN)
-        } else {
-            DEFAULT_GAIN
-        };
-        self.input_volume_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn input_volume(&self) -> f32 {
-        f32::from_bits(self.input_volume_bits.load(Ordering::Relaxed))
-    }
-
-    pub fn set_output_volume(&self, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, MAX_GAIN)
-        } else {
-            DEFAULT_GAIN
-        };
-        self.output_volume_bits
-            .store(clamped.to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn output_volume(&self) -> f32 {
-        f32::from_bits(self.output_volume_bits.load(Ordering::Relaxed))
-    }
-}
 
 pub enum Command {
     InputDevices(Sender<Result<Vec<Device>, AudioError>>),
@@ -140,133 +55,6 @@ pub enum Command {
     Shutdown,
 }
 
-pub enum MixerEvent {
-    Opus {
-        speaker_key: u64,
-        seq: u16,
-        arrival_us: i64,
-        gain: SpeakerGain,
-        packet: Vec<u8>,
-    },
-    Pcm {
-        speaker_key: u64,
-        samples: Vec<f32>,
-    },
-    RestoreSpeakerLevels(Vec<SpeakerLevel>),
-    SpeakerLevels(Sender<Vec<SpeakerLevel>>),
-    RemoveSpeaker(u64),
-    TargetLufs(f64),
-    ResetAll,
-    AttachSink(HeapProd<[f32; 2]>),
-    DetachSink,
-    Shutdown,
-}
-
-/// Runs the dedicated non-RT playback DSP worker thread that owns `SpeakerMixer` exclusively
-/// and feeds the CPAL playback callback through a lock-free SPSC ring buffer.
-pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
-    let mut mixer = SpeakerMixer::new();
-    let mut sink: Option<HeapProd<[f32; 2]>> = None;
-    let mut mix_buf = [[0.0; 2]; PLAYBACK_CHUNK_SAMPLES];
-
-    let apply_event =
-        |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<[f32; 2]>>| -> bool {
-            match ev {
-                MixerEvent::Opus {
-                    speaker_key,
-                    seq,
-                    arrival_us,
-                    gain,
-                    packet,
-                } => {
-                    if sink.is_some() {
-                        mixer.push_opus(speaker_key, seq, arrival_us, gain, &packet, &shared.stats);
-                    }
-                }
-                MixerEvent::Pcm {
-                    speaker_key,
-                    mut samples,
-                } => {
-                    if sink.is_some() {
-                        let auto_leveling =
-                            speaker_key != 0 && shared.auto_leveling.load(Ordering::Relaxed);
-                        mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
-                    }
-                }
-                MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
-                MixerEvent::RestoreSpeakerLevels(levels) => mixer.restore_speaker_levels(levels),
-                MixerEvent::SpeakerLevels(reply) => {
-                    let _ = reply.send(mixer.speaker_levels());
-                }
-                MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
-                MixerEvent::ResetAll => mixer.clear(),
-                MixerEvent::AttachSink(prod) => {
-                    *sink = Some(prod);
-                    shared.playback_active.store(false, Ordering::Relaxed);
-                }
-                MixerEvent::DetachSink => {
-                    *sink = None;
-                    mixer.clear();
-                    shared.playback_active.store(false, Ordering::Relaxed);
-                }
-                MixerEvent::Shutdown => return false,
-            }
-            true
-        };
-
-    loop {
-        while let Ok(ev) = rx.try_recv() {
-            if !apply_event(ev, &mut mixer, &mut sink) {
-                return;
-            }
-        }
-
-        if let Some(prod) = sink.as_mut() {
-            while !mixer.is_idle()
-                && prod.occupied_len() < PLAYBACK_TARGET_RING_SAMPLES
-                && prod.vacant_len() >= PLAYBACK_CHUNK_SAMPLES
-            {
-                let muted = shared.output_muted.load(Ordering::Relaxed);
-                let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
-                let out_vol = shared.output_volume();
-                let produced =
-                    mixer.mix_into(&mut mix_buf, muted, auto_leveling, out_vol, &shared.stats);
-                if produced {
-                    let _ = prod.push_slice(&mix_buf);
-                } else {
-                    break;
-                }
-            }
-            shared
-                .playback_active
-                .store(!mixer.is_idle(), Ordering::Relaxed);
-        }
-
-        let idle = !mixer.has_pending();
-        if idle && shared.stats.enabled() {
-            shared.stats.set_playback_metrics(0, None);
-        }
-        // Once every speaker is silent, mix_into no longer advances the idle timers.
-        let event = if !idle {
-            rx.recv_timeout(Duration::from_millis(2))
-        } else if mixer.has_tracks() {
-            rx.recv_timeout(TRACK_IDLE_TIMEOUT)
-        } else {
-            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
-        };
-        match event {
-            Ok(ev) => {
-                if !apply_event(ev, &mut mixer, &mut sink) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) if idle => mixer.clear_tracks(),
-            Err(RecvTimeoutError::Timeout) => (),
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-    }
-}
-
 /// Runs the single-owner audio device controller thread managing CPAL streams.
 pub fn run_controller(
     cmd_rx: Receiver<Command>,
@@ -288,7 +76,7 @@ pub fn run_controller(
                 let _ = reply.send(Direction::Output.list(&host));
             }
             Command::AudioApps(reply) => {
-                let _ = reply.send(list_audio_apps());
+                let _ = reply.send(audio_apps(0).map_err(Into::into));
             }
             Command::StartPlayback { device_id, reply } => {
                 let rb = HeapRb::new(PLAYBACK_RING_SAMPLES);
@@ -348,16 +136,18 @@ pub fn run_controller(
                 // preserves any active working capture without desynchronizing state.
                 let rb = HeapRb::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let res = AppAudioCapture::start(&app_id, prod).and_then(|new_cap| {
-                    let alive = new_cap.alive_flag();
-                    capture
-                        .lock()
-                        .map_err(|_| AudioError::LockPoisoned)?
-                        .attach_app_audio(cons, Arc::clone(&alive))?;
-                    shared.set_app_audio_alive(Some(alive));
-                    app_capture = Some(new_cap);
-                    Ok(())
-                });
+                let res = AppAudioCapture::start(&app_id, prod)
+                    .map_err(AudioError::from)
+                    .and_then(|new_cap| {
+                        let alive = new_cap.alive_flag();
+                        capture
+                            .lock()
+                            .map_err(|_| AudioError::LockPoisoned)?
+                            .attach_app_audio(cons, Arc::clone(&alive))?;
+                        shared.set_app_audio_alive(Some(alive));
+                        app_capture = Some(new_cap);
+                        Ok(())
+                    });
                 let _ = reply.send(res);
             }
             Command::StopAppAudio(reply) => {

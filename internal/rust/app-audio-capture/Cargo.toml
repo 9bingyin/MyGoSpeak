@@ -1,0 +1,11 @@
+[package]
+name = "app-audio-capture"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+capture-system-or-process-audio = "1.4"
+ringbuf = "0.4"
+thiserror = "2"

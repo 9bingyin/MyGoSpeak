@@ -7,7 +7,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -16,8 +15,10 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+	"github.com/honeybbq/teamspeak-go/stream"
 
 	"teamspeak-client/internal/audioengine"
+	"teamspeak-client/internal/live"
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
@@ -66,12 +67,14 @@ var (
 	dialogSlide = s.Of(controlMotion, s.Enter(s.Y(4)), s.Exit(s.Y(4)))
 )
 
-// Service defines the TeamSpeak session operations consumed by the desktop UI.
-type Service interface {
+// SessionService defines the TeamSpeak session operations consumed by the desktop UI.
+type SessionService interface {
 	DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
 	SendImage(context.Context, uint64, ts.ChannelID, *teamspeak.ImageUpload) error
 	DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error)
-	SetAccount(*myteamspeak.Account, []storage.Bookmark)
+	SetAccount(*teamspeak.AccountProfile, func(bookmarkID, address string) (bool, bool))
+	Streams(uint64, uint64) (*stream.Streams, func(string), error)
+	ForgetConnection(context.Context) error
 	PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error
 	MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error)
 	ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error
@@ -91,8 +94,9 @@ type Service interface {
 	OnChange(fn func(teamspeak.ServerSnapshot)) func()
 }
 
-// AudioSettingsService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
-type AudioSettingsService interface {
+// AudioService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
+type AudioService interface {
+	live.Playback
 	SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain)
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
@@ -150,27 +154,16 @@ type deleteBookmarkState struct {
 	bookmarkName *ui.Signal[string]
 }
 
-type appAudioPopoverState struct {
-	open       *ui.Signal[bool]
-	loading    *ui.Signal[bool]
-	busy       *ui.Signal[bool]
-	loadGen    uint64
-	loadError  *ui.Signal[string]
-	apps       *ui.Signal[[]audioengine.AudioApp]
-	activeID   *ui.Signal[string]
-	activeName *ui.Signal[string]
-	volume     *ui.Signal[float64]
-}
-
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
-	video         videoState
+	audio         audioController
+	live          liveController
 	memberVolumes *ui.Signal[map[string]storage.MemberVolume]
 	memberPrompt  *ui.Signal[*memberPrompt]
-	service       Service
+	service       SessionService
 	store         *storage.ProfileStore
 	profile       *ui.Signal[storage.Profile]
-	account       accountState
+	account       accountController
 	mediaCtx      context.Context
 	cancelMedia   context.CancelFunc
 	bookmarkIcons map[string]ui.ImageSource
@@ -178,8 +171,6 @@ type Window struct {
 	downloadSlots chan struct{}
 	badges        *ui.Signal[map[string]myteamspeak.Badge]
 	loadingBadges bool
-	audioService  AudioSettingsService
-	audioStore    *storage.AudioSettingsStore
 	rawDispatch   func(func())
 
 	ctx     context.Context
@@ -197,14 +188,13 @@ type Window struct {
 	quickAddress      *ui.Signal[string]
 	quickNickname     *ui.Signal[string]
 
-	inputDevice, outputDevice deviceSelector
-	themeMode                 *ui.Signal[int]
-	lightTheme, darkTheme     *ui.Signal[int]
-	themeAccent               *ui.Signal[int]
-	liquidGlass               *ui.Signal[bool]
-	glassEnabled              func() bool
-	preferencesLoaded         bool
-	flushPreferences          func()
+	themeMode             *ui.Signal[int]
+	lightTheme, darkTheme *ui.Signal[int]
+	themeAccent           *ui.Signal[int]
+	liquidGlass           *ui.Signal[bool]
+	glassEnabled          func() bool
+	preferencesLoaded     bool
+	flushPreferences      func()
 
 	treeExpanded    *ui.Set[treeNodeKey]
 	selectedTreeKey *ui.Signal[treeNodeKey]
@@ -228,26 +218,17 @@ type Window struct {
 	afkEditingMsg  *ui.Signal[bool]
 	afkDraftMsg    *ui.Signal[string]
 
-	connectForm          connectFormState
-	passwordPrompt       passwordPromptState
-	deleteConfirm        deleteBookmarkState
-	settings             settingsState
-	sounds               soundEffects
-	appAudio             appAudioPopoverState
-	deviceListGen        uint64
-	audioApplyMu         sync.Mutex
-	audioApplyWG         sync.WaitGroup
-	audioApplyPending    storage.AudioSettings
-	audioApplyPendingGen uint64
-	audioApplyQueued     bool
-	audioApplyRunning    bool
-	audioSettingsGen     uint64
+	connectForm    connectFormState
+	passwordPrompt passwordPromptState
+	deleteConfirm  deleteBookmarkState
+	settings       settingsState
+	sounds         soundEffects
 
 	pendingToasts []ui.Toast
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
-func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func())) *Window {
+func NewWindow(service SessionService, store *storage.ProfileStore, dispatch func(func()), secrets sessionSecrets) *Window {
 	if dispatch == nil {
 		dispatch = func(fn func()) { fn() }
 	}
@@ -256,10 +237,10 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 
 	defaults := storage.DefaultAudioSettings()
 	w := &Window{
-		service:           service,
-		store:             store,
-		profile:           ui.NewSignalFunc(storage.Profile{}, nil),
-		account:           newAccountState(),
+		service: service,
+		store:   store,
+		profile: ui.NewSignalFunc(storage.Profile{}, nil),
+
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
 		downloadSlots:     make(chan struct{}, 3),
 		rawDispatch:       dispatch,
@@ -272,30 +253,29 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		bookmarksExpanded: ui.NewSignal(true),
 		quickAddress:      ui.NewSignal(""),
 		quickNickname:     ui.NewSignal("TeamSpeakUser"),
-		inputDevice:       newDeviceSelector(),
-		outputDevice:      newDeviceSelector(),
-		themeMode:         ui.NewSignal(0),
-		lightTheme:        ui.NewSignal(0),
-		darkTheme:         ui.NewSignal(0),
-		themeAccent:       ui.NewSignal(0),
-		liquidGlass:       ui.NewSignal(false),
-		treeExpanded:      ui.NewSet[treeNodeKey](),
-		selectedTreeKey:   ui.NewSignal(treeNodeKey{}),
-		seenChannels:      make(map[ts.ChannelID]bool),
-		composerText:      ui.NewSignal(""),
-		draftImage:        ui.NewSignal[*draftImage](nil),
-		zoomImage:         ui.NewSignal[*chatImage](nil),
-		imageBusy:         ui.NewSignal(false),
-		memberVolumes:     ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
-		memberPrompt:      ui.NewSignal[*memberPrompt](nil),
-		manualMicMuted:    ui.NewSignal(false),
-		micMuted:          ui.NewSignal(false),
-		speakerMuted:      ui.NewSignal(false),
-		away:              ui.NewSignal(false),
-		awayMessage:       ui.NewSignal(""),
-		afkPopoverOpen:    ui.NewSignal(false),
-		afkEditingMsg:     ui.NewSignal(false),
-		afkDraftMsg:       ui.NewSignal(""),
+
+		themeMode:       ui.NewSignal(0),
+		lightTheme:      ui.NewSignal(0),
+		darkTheme:       ui.NewSignal(0),
+		themeAccent:     ui.NewSignal(0),
+		liquidGlass:     ui.NewSignal(false),
+		treeExpanded:    ui.NewSet[treeNodeKey](),
+		selectedTreeKey: ui.NewSignal(treeNodeKey{}),
+		seenChannels:    make(map[ts.ChannelID]bool),
+		composerText:    ui.NewSignal(""),
+		draftImage:      ui.NewSignal[*draftImage](nil),
+		zoomImage:       ui.NewSignal[*chatImage](nil),
+		imageBusy:       ui.NewSignal(false),
+		memberVolumes:   ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
+		memberPrompt:    ui.NewSignal[*memberPrompt](nil),
+		manualMicMuted:  ui.NewSignal(false),
+		micMuted:        ui.NewSignal(false),
+		speakerMuted:    ui.NewSignal(false),
+		away:            ui.NewSignal(false),
+		awayMessage:     ui.NewSignal(""),
+		afkPopoverOpen:  ui.NewSignal(false),
+		afkEditingMsg:   ui.NewSignal(false),
+		afkDraftMsg:     ui.NewSignal(""),
 		connectForm: connectFormState{
 			identityID:     ui.NewSignal(""),
 			open:           ui.NewSignal(false),
@@ -331,19 +311,11 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 			autoLeveling:     ui.NewSignal(defaults.AutoLeveling),
 			targetLUFS:       ui.NewSignal(defaults.TargetLUFS),
 		},
-		appAudio: appAudioPopoverState{
-			open:       ui.NewSignal(false),
-			loading:    ui.NewSignal(false),
-			busy:       ui.NewSignal(false),
-			loadError:  ui.NewSignal(""),
-			apps:       ui.NewSignalFunc([]audioengine.AudioApp(nil), nil),
-			activeID:   ui.NewSignal(""),
-			activeName: ui.NewSignal(""),
-			volume:     ui.NewSignal(defaults.AppAudioVolume),
-		},
 	}
 
-	w.video = newVideoState()
+	w.account = newAccountController(w, secrets)
+	w.audio = newAudioController(&w.settings, w.dispatch, w.notifyError, w.snapshot.Peek)
+	w.live = newLiveController(w)
 	w.sounds = soundEffects{
 		volume: ui.NewSignal(100.0), disabled: ui.NewSet[string](), spoken: ui.NewSet[string](),
 		play: w.playSound, speak: w.speakSound,
@@ -353,7 +325,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		w.loadPreferences()
 		local, err := store.Load()
 		if err != nil {
-			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadProfileFailed(err.Error()), Type: "error"})
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadProfileFailed(errorText(err)), Type: "error"})
 		} else {
 			w.showProfile(local, true)
 		}
@@ -366,28 +338,6 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 		})
 	})
 	return w
-}
-
-// SetAudioControls wires optional live audio device and DSP controls into the window.
-func (w *Window) SetAudioControls(audio AudioSettingsService, store *storage.AudioSettingsStore) {
-	if w.audioService != nil {
-		w.audioService.SetAppAudioCallback(nil)
-	}
-	w.audioService = audio
-	w.audioStore = store
-	if audio == nil {
-		return
-	}
-	cur := audio.Settings().Normalized()
-	w.syncQuickAudioSignals(cur)
-	w.refreshAppAudioState()
-	audio.SetAppAudioCallback(func(string) {
-		w.dispatch(func() {
-			if !w.appAudio.busy.Peek() {
-				w.refreshAppAudioState()
-			}
-		})
-	})
 }
 
 // Close cancels in-flight UI tasks, drops future updates, and unsubscribes from service updates.
@@ -403,10 +353,8 @@ func (w *Window) Close() {
 	}
 	w.stopLive()
 	w.cancel()
-	w.audioApplyWG.Wait()
-	if w.audioService != nil {
-		w.audioService.SetAppAudioCallback(nil)
-	}
+	w.account.close()
+	w.audio.close()
 	if w.unsubscribe != nil {
 		w.unsubscribe()
 		w.unsubscribe = nil
@@ -430,8 +378,8 @@ func (w *Window) notifyError(prefix string, err error) {
 		return
 	}
 	title := prefix
-	if err.Error() != "" {
-		title = locales.ErrorDetail(title, err.Error())
+	if detail := errorText(err); detail != "" {
+		title = locales.ErrorDetail(title, detail)
 	}
 	w.dispatch(func() {
 		if w.mounted {
@@ -453,7 +401,7 @@ func (w *Window) View() {
 	w.setupGlass(c)
 	if win := mygo.CurrentWindow(); runtime.GOOS == "windows" && win != nil {
 		ui.Watch(func() mygo.ThemeSource {
-			if c.Theme().Dark || w.video.expanded.Get() {
+			if c.Theme().Dark || w.live.expanded.Get() {
 				return mygo.ThemeDark
 			}
 			return mygo.ThemeLight
@@ -476,7 +424,7 @@ func (w *Window) View() {
 	ui.Split(w.sidebarWidth, func() { sidebar = w.renderSidebar() }, func() { workspace = w.renderMainWorkspace() }).
 		Limits(ui.SplitLimits{FirstMin: minSidebarWidth, FirstMax: maxSidebarWidth, SecondMin: minMainWorkspaceWidth}).
 		Reset(defaultSidebarWidth).
-		Collapsed(w.video.fullscreen).
+		Collapsed(w.live.fullscreen).
 		Style(s.Width(s.Fill), s.Height(s.Fill)).
 		OnKey(func(ev ui.KeyEvent) bool {
 			if ev.Mods != 0 || sidebar.FocusWithin() || workspace.FocusWithin() {
@@ -528,7 +476,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	}
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
 		w.stopLive()
-		w.video.picker.Set(nil)
+		w.live.picker.Set(nil)
 		w.clearImage()
 		w.zoomImage.Set(nil)
 	}
@@ -544,8 +492,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.treeExpanded.Clear()
 		w.passwordPrompt.open.Set(false)
 
-		w.appAudio.activeID.Set("")
-		w.appAudio.activeName.Set("")
+		w.audio.appAudio.activeID.Set("")
+		w.audio.appAudio.activeName.Set("")
 	}
 
 	if !newSession && w.mounted {
@@ -582,8 +530,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.quickNickname.Set(nick)
 	}
 	if snap.Status != ts.StatusConnected {
-		w.appAudio.activeID.Set("")
-		w.appAudio.activeName.Set("")
+		w.audio.appAudio.activeID.Set("")
+		w.audio.appAudio.activeName.Set("")
 	}
 
 	if newConnection || snap.View.Revision != previous.View.Revision || snap.View.Status != previous.View.Status || snap.SelfChannelID != previous.SelfChannelID {
@@ -757,7 +705,7 @@ func (w *Window) toggleAFKPopover() {
 		return
 	}
 	w.closeQuickAudioPopovers()
-	w.appAudio.open.Set(false)
+	w.audio.appAudio.open.Set(false)
 	w.afkEditingMsg.Set(false)
 	w.afkDraftMsg.Set(w.awayMessage.Peek())
 	w.afkPopoverOpen.Set(true)
@@ -848,10 +796,10 @@ func (w *Window) deleteBookmark(id string) {
 }
 
 func (w *Window) closeQuickAudioPopovers() {
-	w.inputDevice.popoverOpen.Set(false)
-	w.inputDevice.menuOpen.Set(false)
-	w.outputDevice.popoverOpen.Set(false)
-	w.outputDevice.menuOpen.Set(false)
+	w.audio.inputDevice.popoverOpen.Set(false)
+	w.audio.inputDevice.menuOpen.Set(false)
+	w.audio.outputDevice.popoverOpen.Set(false)
+	w.audio.outputDevice.menuOpen.Set(false)
 }
 
 func (w *Window) openSettings() {
@@ -866,7 +814,7 @@ func (w *Window) openConnectionLogs() {
 
 func (w *Window) showSettings(tab string) {
 	w.closeQuickAudioPopovers()
-	w.appAudio.open.Set(false)
+	w.audio.appAudio.open.Set(false)
 	w.afkPopoverOpen.Set(false)
 	w.afkEditingMsg.Set(false)
 
@@ -878,12 +826,12 @@ func (w *Window) showSettings(tab string) {
 func (w *Window) loadPreferences() {
 	prefs, err := w.store.LoadPreferences()
 	if err != nil {
-		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(err.Error()), Type: "error"})
+		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(errorText(err)), Type: "error"})
 		return
 	}
 	w.preferencesLoaded = true
 	w.settings.shareClientInfo.Set(prefs.ShareClientInfo)
-	w.video.settings.Set(prefs.Video.Normalize())
+	w.live.settings.Set(live.Settings(prefs.Live).Normalized())
 	if prefs.Theme == 1 || prefs.Theme == 2 {
 		w.themeMode.Set(prefs.Theme)
 	}
@@ -902,7 +850,7 @@ func (w *Window) loadPreferences() {
 	// Apply manual mute before the first connection can start capturing audio.
 	if prefs.MicrophoneMuted || prefs.SpeakerMuted {
 		if err := w.service.SetMuteState(w.ctx, prefs.MicrophoneMuted, prefs.SpeakerMuted); err != nil {
-			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.RestoreMuteFailed(err.Error()), Type: "error"})
+			w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.RestoreMuteFailed(errorText(err)), Type: "error"})
 		}
 	}
 }
@@ -913,7 +861,7 @@ func (w *Window) watchPreferences() {
 	ui.WatchFunc(func() storage.Preferences {
 		return storage.Preferences{
 			MemberVolumes:      w.memberVolumes.Get(),
-			Video:              w.video.settings.Get(),
+			Live:               storage.LiveSettings(w.live.settings.Get()),
 			Theme:              w.themeMode.Get(),
 			LightTheme:         lightThemes[w.lightTheme.Get()].name,
 			DarkTheme:          darkThemes[w.darkTheme.Get()].name,
@@ -945,123 +893,6 @@ func (w *Window) watchPreferences() {
 		}
 		save()
 	}, nil)
-}
-
-func (w *Window) syncQuickAudioSignals(cur storage.AudioSettings) {
-	w.inputDevice.selectedID.Set(cur.InputDeviceID)
-	w.outputDevice.selectedID.Set(cur.OutputDeviceID)
-	w.settings.inputDB.Set(gainDB(cur.InputVolume))
-	w.settings.outputDB.Set(gainDB(cur.OutputVolume))
-	w.settings.noiseSuppression.Set(cur.NoiseSuppression)
-	w.settings.micLeveling.Set(cur.MicLeveling)
-	w.settings.echoCancellation.Set(cur.EchoCancellation)
-	w.settings.autoLeveling.Set(cur.AutoLeveling)
-	w.settings.targetLUFS.Set(cur.TargetLUFS)
-	w.appAudio.volume.Set(cur.AppAudioVolume)
-}
-
-func (w *Window) applyAudioSettings() {
-	next := storage.AudioSettings{
-		InputDeviceID:    w.inputDevice.selectedID.Peek(),
-		OutputDeviceID:   w.outputDevice.selectedID.Peek(),
-		InputVolume:      linearGain(w.settings.inputDB.Peek()),
-		OutputVolume:     linearGain(w.settings.outputDB.Peek()),
-		NoiseSuppression: w.settings.noiseSuppression.Peek(),
-		MicLeveling:      w.settings.micLeveling.Peek(),
-		EchoCancellation: w.settings.echoCancellation.Peek(),
-		AutoLeveling:     w.settings.autoLeveling.Peek(),
-		TargetLUFS:       w.settings.targetLUFS.Peek(),
-		AppAudioVolume:   w.appAudio.volume.Peek(),
-	}.Normalized()
-	w.syncQuickAudioSignals(next)
-	w.enqueueAudioSettingsApply(next)
-}
-
-func (w *Window) refreshQuickAudioDevices() {
-	if w.audioService == nil {
-		return
-	}
-	w.deviceListGen++
-	gen := w.deviceListGen
-	svc := w.audioService
-	go func() {
-		inputs, inErr := svc.InputDevices()
-		outputs, outErr := svc.OutputDevices()
-		w.dispatch(func() {
-			if gen != w.deviceListGen {
-				return
-			}
-			if inErr == nil {
-				w.inputDevice.devices.Set(inputs)
-			} else {
-				w.notifyError(locales.ListInputsFailed(), inErr)
-			}
-			if outErr == nil {
-				w.outputDevice.devices.Set(outputs)
-			} else {
-				w.notifyError(locales.ListOutputsFailed(), outErr)
-			}
-		})
-	}()
-}
-
-func (w *Window) enqueueAudioSettingsApply(next storage.AudioSettings) {
-	w.audioSettingsGen++
-	targetGen := w.audioSettingsGen
-
-	if w.audioService == nil {
-		if w.audioStore != nil {
-			if err := w.audioStore.Save(next); err != nil {
-				w.notifyError(locales.SaveAudioFailed(), err)
-			}
-		}
-		return
-	}
-
-	w.audioApplyMu.Lock()
-	w.audioApplyPending = next
-	w.audioApplyPendingGen = targetGen
-	w.audioApplyQueued = true
-	if w.audioApplyRunning {
-		w.audioApplyMu.Unlock()
-		return
-	}
-	w.audioApplyRunning = true
-	w.audioApplyMu.Unlock()
-
-	svc := w.audioService
-	store := w.audioStore
-	w.audioApplyWG.Go(func() {
-		for {
-			w.audioApplyMu.Lock()
-			if !w.audioApplyQueued {
-				w.audioApplyRunning = false
-				w.audioApplyMu.Unlock()
-				return
-			}
-			target := w.audioApplyPending
-			gen := w.audioApplyPendingGen
-			w.audioApplyQueued = false
-			w.audioApplyMu.Unlock()
-
-			if err := svc.ApplySettings(target); err != nil {
-				actual := svc.Settings().Normalized()
-				w.dispatch(func() {
-					if w.audioSettingsGen == gen {
-						w.syncQuickAudioSignals(actual)
-					}
-				})
-				w.notifyError(locales.ApplyAudioFailed(), err)
-				continue
-			}
-
-			if store != nil {
-				if err := store.Save(target); err != nil {
-					w.notifyError(locales.SaveAudioFailed(), err)
-				}
-			}
-		}
-	})
 }
 
 func (w *Window) filteredBookmarks() []storage.Bookmark {
@@ -1124,7 +955,7 @@ func (w *Window) quickConnect(addr, nick string) {
 	w.connectWithParams(teamspeak.ConnectParams{
 		Address:            addr,
 		Nickname:           nick,
-		DisableMyTeamSpeak: storage.MyTeamSpeakDisabled(w.profile.Peek().Bookmarks, addr),
+		DisableMyTeamSpeak: myTeamSpeakDisabled(w.profile.Peek().Bookmarks, addr),
 	}, "")
 }
 
@@ -1149,134 +980,10 @@ func (w *Window) outgoingMuted() bool {
 	return w.micMuted.Get() || w.away.Get()
 }
 
-func (w *Window) refreshAppAudioState() {
-	if w.audioService == nil {
-		return
-	}
-	id, _ := w.audioService.AppAudioState()
-	w.appAudio.activeID.Set(id)
-	w.appAudio.activeName.Set(appDisplayName(w.appAudio.apps.Peek(), id, w.appAudio.activeName.Peek()))
-}
-
-func (w *Window) toggleAppAudioPopover() {
-	if w.appAudio.open.Peek() {
-		w.appAudio.open.Set(false)
-		return
-	}
-	w.appAudio.open.Set(true)
-	if w.audioService != nil && !w.appAudio.busy.Peek() {
-		w.refreshAppAudioState()
-	}
-	w.refreshAppAudioList()
-}
-
-func (w *Window) refreshAppAudioList() {
-	w.appAudio.loadGen++
-	gen := w.appAudio.loadGen
-	if w.audioService == nil {
-		w.appAudio.loading.Set(false)
-		w.appAudio.loadError.Set("")
-		w.appAudio.apps.Set(nil)
-		return
-	}
-	w.appAudio.loading.Set(true)
-	w.appAudio.loadError.Set("")
-	svc := w.audioService
-	go func() {
-		apps, err := svc.AudioApps()
-		w.dispatch(func() {
-			if w.appAudio.loadGen != gen {
-				return
-			}
-			w.appAudio.loading.Set(false)
-			if err != nil {
-				w.appAudio.loadError.Set(err.Error())
-				w.notifyError(locales.ListAppsFailed(), err)
-				return
-			}
-			w.appAudio.loadError.Set("")
-			w.appAudio.apps.Set(apps)
-			w.appAudio.activeName.Set(appDisplayName(apps, w.appAudio.activeID.Peek(), w.appAudio.activeName.Peek()))
-		})
-	}()
-}
-
-func (w *Window) selectAppAudio(app audioengine.AudioApp) {
-	if app.ID == "" || w.appAudio.busy.Peek() {
-		return
-	}
-	if app.ID == w.appAudio.activeID.Peek() {
-		w.stopAppAudio()
-		return
-	}
-	snap := w.snapshot.Peek()
-	if snap.Status != ts.StatusConnected {
-		w.notifyError(locales.ShareAudioFailed(), errors.New(locales.JoinVoiceFirst()))
-		return
-	}
-	if w.audioService == nil {
-		w.notifyError(locales.AudioNotReady(), errors.New("audio engine unavailable"))
-		return
-	}
-
-	w.appAudio.busy.Set(true)
-	svc := w.audioService
-	go func() {
-		err := svc.StartAppAudio(app.ID)
-		w.dispatch(func() {
-			w.appAudio.busy.Set(false)
-			cur := w.snapshot.Peek()
-			if cur.SessionGen != snap.SessionGen || cur.ConnectionID != snap.ConnectionID || cur.Status != ts.StatusConnected {
-				if err == nil {
-					w.stopAppAudio()
-				}
-				return
-			}
-			w.refreshAppAudioState()
-			if err != nil {
-				w.notifyError(locales.ShareAudioFailed(), err)
-			}
-		})
-	}()
-}
-
-func (w *Window) stopAppAudio() {
-	if w.appAudio.busy.Peek() || w.audioService == nil {
-		return
-	}
-	w.appAudio.busy.Set(true)
-	svc := w.audioService
-	go func() {
-		err := svc.StopAppAudio()
-		w.dispatch(func() {
-			w.appAudio.busy.Set(false)
-			w.refreshAppAudioState()
-			if err != nil {
-				w.notifyError(locales.StopShareFailed(), err)
-			}
-		})
-	}()
-}
-
-func appDisplayName(apps []audioengine.AudioApp, id, fallback string) string {
-	if id == "" {
-		return ""
-	}
-	for _, app := range apps {
-		if app.ID == id {
-			return app.Name
-		}
-	}
-	if fallback != "" {
-		return fallback
-	}
-	return id
-}
-
 func (w *Window) saveBookmarks(next []storage.Bookmark) bool {
 	p := w.profile.Peek()
 	p.Bookmarks = next
-	return w.saveProfile(p)
+	return w.account.saveProfile(p)
 }
 
 func (w *Window) currentBookmark() *storage.Bookmark {

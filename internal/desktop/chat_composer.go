@@ -101,7 +101,9 @@ func (w *Window) clearImage() {
 func (w *Window) sendImage(snap teamspeak.ServerSnapshot, draft *draftImage) {
 	text := w.composerText.Peek()
 	image := draft.upload
-	image.Account = w.account.user.Peek()
+	if user := w.account.user.Peek(); user != nil {
+		image.Account = user
+	}
 	image.Caption = strings.TrimSpace(text)
 	if base := w.account.base.Peek(); base != nil {
 		image.ChatUserID = base.ChatUserID

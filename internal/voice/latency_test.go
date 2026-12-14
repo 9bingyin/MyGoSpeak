@@ -225,7 +225,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 
 	measurePCM := func(name string, denoise string, leveling bool) {
 		_ = engine.SetEchoCancellation(false)
-		_ = engine.SetNoiseSuppression(denoise)
+		_ = engine.SetNoiseSuppression(audioengine.NoiseMode(denoise))
 		_ = engine.SetAutoLeveling(leveling)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)

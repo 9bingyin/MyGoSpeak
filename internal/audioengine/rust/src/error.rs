@@ -6,9 +6,7 @@ pub enum AudioError {
     #[error(transparent)]
     Cpal(#[from] cpal::Error),
     #[error(transparent)]
-    Capture(#[from] capture_system_or_process_audio::CapabilityError),
-    #[error("{0}")]
-    CaptureFailure(String),
+    Capture(#[from] app_audio_capture::CaptureError),
     #[error(transparent)]
     Opus(#[from] opus2::Error),
     #[error(transparent)]

@@ -2,14 +2,11 @@ package teamspeak
 
 import (
 	"context"
-	"errors"
 	"strconv"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
-
-	"teamspeak-client/locales"
 )
 
 // A client ID can be reused after a leave or an automatic reconnect.
@@ -38,7 +35,7 @@ func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 	}
 	member, ok := cli.View().Client(target.ID)
 	if !ok || member.UID == nil || *member.UID != target.UID || target.UID == "" {
-		return nil, errors.New(locales.MemberGone())
+		return nil, ErrMemberGone
 	}
 	return cli, nil
 }
@@ -112,7 +109,7 @@ func (s *Session) ActOnMember(ctx context.Context, target MemberTarget, action M
 		return err
 	}
 	if target.ID == cli.ClientID() {
-		return errors.New(locales.CannotTargetSelf())
+		return ErrCannotTargetSelf
 	}
 	switch action {
 	case Poke:

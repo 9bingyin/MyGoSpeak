@@ -58,11 +58,11 @@ func (w *Window) renderVoiceControls() {
 		}, w.renderVoiceConnection)
 
 		shareTip := func() string {
-			id := w.appAudio.activeID.Get()
+			id := w.audio.appAudio.activeID.Get()
 			if id == "" {
 				return locales.ShareAppAudio()
 			}
-			name := w.appAudio.activeName.Get()
+			name := w.audio.appAudio.activeName.Get()
 			if name == "" {
 				name = id
 			}
@@ -74,7 +74,7 @@ func (w *Window) renderVoiceControls() {
 		shareBtn := ui.ButtonBase().Group().
 			Label(locales.ShareAppAudio()).
 			Tooltip(shareTip).
-			OnClick(w.toggleAppAudioPopover).
+			OnClick(w.audio.toggleAppAudioPopover).
 			Style(
 				s.Width(28),
 				s.Height(28),
@@ -83,7 +83,7 @@ func (w *Window) renderVoiceControls() {
 				s.Justify(s.Center),
 				s.NoShrink(true),
 				s.Dynamic(func() s.Attr {
-					if w.appAudio.activeID.Get() == "" {
+					if w.audio.appAudio.activeID.Get() == "" {
 						return s.Of(s.TextColor(s.Palette.TextMuted), s.Hover(s.TextColor(s.Palette.Text), s.Background(colorRowSelectFill)))
 					}
 					if w.outgoingMuted() {
@@ -96,7 +96,7 @@ func (w *Window) renderVoiceControls() {
 			ui.Icon(iconMusic).Style(dockIconMotion(shareBtn, 1.5, -7))
 		})
 
-		ui.Popover(shareBtn, w.appAudio.open, func(panel ui.Element) {
+		ui.Popover(shareBtn, w.audio.appAudio.open, func(panel ui.Element) {
 			panel.MaterialFunc(w.panelGlass).Style(panelMotion)
 			w.renderAppAudioPopover()
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
@@ -274,7 +274,7 @@ func (w *Window) renderUserDockRow() {
 				arrowLabel:    locales.ChooseSpeakers(),
 				arrowTooltip:  locales.OutputOptions(),
 				onToggleMuted: func() { w.setSpeakerMuted(w.speakerMuted.Peek()) },
-				device:        w.outputDevice,
+				device:        w.audio.outputDevice,
 				deviceTitle:   locales.OutputDevice(),
 				volumeTitle:   locales.OutputVolume(),
 				volumeSig:     w.settings.outputDB,
@@ -632,7 +632,7 @@ func (w *Window) microphoneControl() dockAudioControlConfig {
 		arrowLabel:    locales.ChooseMic(),
 		arrowTooltip:  locales.InputOptions(),
 		onToggleMuted: func() { w.setMicrophoneMuted(w.micMuted.Peek()) },
-		device:        w.inputDevice,
+		device:        w.audio.inputDevice,
 		deviceTitle:   locales.InputDevice(),
 		volumeTitle:   locales.InputVolume(),
 		volumeSig:     w.settings.inputDB,
@@ -726,7 +726,7 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 				}
 				w.closeQuickAudioPopovers()
 				cfg.device.popoverOpen.Set(true)
-				w.refreshQuickAudioDevices()
+				w.audio.refreshQuickAudioDevices()
 			}).
 			Style(
 				s.Width(16),
@@ -868,7 +868,7 @@ func (w *Window) renderQuickDeviceSubmenu(panel ui.Element, cfg dockAudioControl
 						Label(label).
 						OnChange(func() {
 							cfg.device.menuOpen.Set(false)
-							w.applyAudioSettings()
+							w.audio.applyAudioSettings()
 						}).
 						Style(
 							s.Width(s.Fill),

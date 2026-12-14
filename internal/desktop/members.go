@@ -60,7 +60,7 @@ func (w *Window) watchMemberGains() {
 	}, maps.Equal)
 	ui.Effect(func() {
 		volumes, conn := w.memberVolumes.Get(), session.Get()
-		if w.audioService == nil {
+		if w.audio.service == nil {
 			return
 		}
 		byID := speakers.Get()
@@ -73,7 +73,7 @@ func (w *Window) watchMemberGains() {
 			}
 			gains[id] = gain
 		}
-		w.audioService.SetMemberGains(conn, gains)
+		w.audio.service.SetMemberGains(conn, gains)
 	})
 }
 
@@ -144,7 +144,7 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 				}
 				if !self {
 					action(iconPoke, teamspeak.Poke)
-					memberItem(menu, iconVolume, locales.ChangeVolume(), func() { page.Set("volume") }, false, true).KeepOpen().Disabled(w.audioService == nil)
+					memberItem(menu, iconVolume, locales.ChangeVolume(), func() { page.Set("volume") }, false, true).KeepOpen().Disabled(w.audio.service == nil)
 				}
 				memberItem(menu, iconActivity, locales.ConnectionInfo(), func() { page.Set("connection") }, false, true).KeepOpen()
 				if !self {
@@ -282,7 +282,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					return
 				}
 				if err != nil {
-					status.Set(err.Error())
+					status.Set(errorText(err))
 					sample.Set(nil)
 					return
 				}

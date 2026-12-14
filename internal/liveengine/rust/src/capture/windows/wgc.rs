@@ -1,0 +1,322 @@
+use std::ffi::c_void;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use windows::Foundation::TypedEventHandler;
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+};
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
+use windows::Win32::Foundation::{HMODULE, HWND};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::System::WinRT::Direct3D11::{
+    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+};
+use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows_core::{IInspectable, Interface, factory};
+
+use super::hdr_lut::{F16SrgbLut, ensure_staging_texture, query_monitor_hdr, read_staging_to_bgra};
+use super::{BgraFrame, LiveError};
+
+struct WgcSharedState {
+    latest: Option<(usize, usize, Vec<u8>, String)>,
+
+    closed: bool,
+    err: Option<String>,
+}
+
+pub(super) struct WgcCapture {
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    state: Arc<(Mutex<WgcSharedState>, Condvar)>,
+    window: bool,
+    handle: usize,
+    color: (bool, f32),
+    color_checked: Instant,
+    pub(super) fps: u32,
+    pub(super) start: Instant,
+
+    pub(super) info: String,
+}
+
+// SAFETY: WgcCapture is accessed exclusively under Mutex; WinRT frame pool uses CreateFreeThreaded.
+unsafe impl Send for WgcCapture {}
+
+impl Drop for WgcCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+impl WgcCapture {
+    fn color_info(is_window: bool, handle_raw: usize) -> (bool, f32) {
+        let monitor = if is_window {
+            // SAFETY: MonitorFromWindow with HWND.
+            unsafe { MonitorFromWindow(HWND(handle_raw as *mut c_void), MONITOR_DEFAULTTONEAREST) }
+        } else {
+            HMONITOR(handle_raw as *mut c_void)
+        };
+        query_monitor_hdr(monitor)
+    }
+    pub(super) fn open(is_window: bool, handle_raw: usize, fps: u32) -> Result<Self, LiveError> {
+        let (is_hdr, sdr_white_nits) = Self::color_info(is_window, handle_raw);
+
+        let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+        let mut device = None;
+        let mut ctx = None;
+        // SAFETY: create D3D11 hardware device with BGRA support.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+        }?;
+        let device = device.ok_or(LiveError::Invalid("WGC D3D11 device is None"))?;
+        let ctx = ctx.ok_or(LiveError::Invalid("WGC D3D11 context is None"))?;
+
+        let dxgi_dev: IDXGIDevice = device.cast()?;
+        // SAFETY: valid DXGI device.
+        let inspectable: IInspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev) }?;
+        let winrt_dev: IDirect3DDevice = inspectable.cast()?;
+
+        let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        // SAFETY: valid HWND or HMONITOR passed to WinRT interop factory.
+        let item: GraphicsCaptureItem = unsafe {
+            if is_window {
+                interop.CreateForWindow(HWND(handle_raw as *mut c_void))
+            } else {
+                interop.CreateForMonitor(HMONITOR(handle_raw as *mut c_void))
+            }
+        }?;
+
+        let init_size = item.Size()?;
+        if init_size.Width <= 0 || init_size.Height <= 0 {
+            return Err(LiveError::Invalid("target window is minimized or hidden"));
+        }
+
+        let pixel_fmt = if is_hdr {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        let pool =
+            Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt_dev, pixel_fmt, 2, init_size)?;
+        let session = pool.CreateCaptureSession(&item)?;
+        let _ = session.SetIsBorderRequired(false);
+        let _ = session.SetIsCursorCaptureEnabled(true);
+
+        let state = Arc::new((
+            Mutex::new(WgcSharedState {
+                latest: None,
+
+                closed: false,
+                err: None,
+            }),
+            Condvar::new(),
+        ));
+
+        struct SendWgcCtx {
+            dev: ID3D11Device,
+            ctx: ID3D11DeviceContext,
+            winrt_dev: IDirect3DDevice,
+            staging: Option<ID3D11Texture2D>,
+            size: SizeInt32,
+        }
+        // SAFETY: accessed exclusively under Mutex inside WGC's free-threaded frame callback.
+        unsafe impl Send for SendWgcCtx {}
+
+        let cb_state = Arc::clone(&state);
+        let cb_lut = Arc::new(F16SrgbLut::new(is_hdr, sdr_white_nits));
+        let cb_wgc = Arc::new(Mutex::new(SendWgcCtx {
+            dev: device,
+            ctx,
+            winrt_dev,
+            staging: None,
+            size: init_size,
+        }));
+
+        pool.FrameArrived(
+            &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
+                move |sender, _| {
+                    let Some(pool_ref) = sender.as_ref() else {
+                        return Ok(());
+                    };
+                    let fail = |err: windows_core::Error| {
+                        if let Ok(mut state) = cb_state.0.lock() {
+                            state.err = Some(err.to_string());
+                            cb_state.1.notify_one();
+                        }
+                        Ok(())
+                    };
+                    let frame = match pool_ref.TryGetNextFrame() {
+                        Ok(frame) => frame,
+                        // A successful call can return a null frame when the pool is empty.
+                        Err(err) if err.code().is_ok() => return Ok(()),
+                        Err(err) => return fail(err),
+                    };
+                    let content_size = match frame.ContentSize() {
+                        Ok(size) => size,
+                        Err(err) => {
+                            let _ = frame.Close();
+                            return fail(err);
+                        }
+                    };
+                    if content_size.Width <= 0 || content_size.Height <= 0 {
+                        let _ = frame.Close();
+                        return Ok(());
+                    }
+                    let texture = frame
+                        .Surface()
+                        .and_then(|surface| surface.cast::<IDirect3DDxgiInterfaceAccess>())
+                        // SAFETY: WinRT Direct3D surface wraps an ID3D11Texture2D.
+                        .and_then(|access| unsafe { access.GetInterface::<ID3D11Texture2D>() });
+                    let tex = match texture {
+                        Ok(tex) => tex,
+                        Err(err) => {
+                            let _ = frame.Close();
+                            return fail(err);
+                        }
+                    };
+
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    // SAFETY: valid texture.
+                    unsafe { tex.GetDesc(&mut desc) };
+
+                    if let Ok(mut wgc) = cb_wgc.lock() {
+                        if wgc.size.Width != content_size.Width
+                            || wgc.size.Height != content_size.Height
+                        {
+                            let _ = frame.Close();
+                            if let Err(e) =
+                                pool_ref.Recreate(&wgc.winrt_dev, pixel_fmt, 2, content_size)
+                            {
+                                if let Ok(mut g) = cb_state.0.lock() {
+                                    g.err = Some(format!("WGC Recreate: {e}"));
+                                    cb_state.1.notify_all();
+                                }
+                            } else {
+                                wgc.size = content_size;
+                            }
+                            return Ok(());
+                        }
+                        let dev = wgc.dev.clone();
+                        let cw = (content_size.Width as usize).min(desc.Width as usize);
+                        let ch = (content_size.Height as usize).min(desc.Height as usize);
+                        let result = ensure_staging_texture(
+                            &dev,
+                            &mut wgc.staging,
+                            desc.Width,
+                            desc.Height,
+                            desc.Format,
+                        )
+                        .and_then(|staging| {
+                            unsafe { wgc.ctx.CopyResource(&staging, &tex) };
+                            read_staging_to_bgra(&wgc.ctx, &staging, cw, ch, desc.Format, &cb_lut)
+                        });
+                        if let Ok(mut g) = cb_state.0.lock() {
+                            match result {
+                                Ok(bgra) => {
+                                    let tag = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                        format!("wgc-16f-hdr({sdr_white_nits:.0}nits)->srgb")
+                                    } else {
+                                        "wgc-bgra".to_string()
+                                    };
+                                    g.latest = Some((cw, ch, bgra, tag));
+                                }
+                                Err(err) => g.err = Some(err.to_string()),
+                            }
+                            cb_state.1.notify_one();
+                        }
+                    }
+                    let _ = frame.Close();
+                    Ok(())
+                },
+            ),
+        )?;
+
+        let close_state = Arc::clone(&state);
+        item.Closed(
+            &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                if let Ok(mut g) = close_state.0.lock() {
+                    g.closed = true;
+                    g.latest = None;
+                    close_state.1.notify_all();
+                }
+                Ok(())
+            }),
+        )?;
+
+        session.StartCapture()?;
+
+        let info = format!(
+            "win-wgc {} hdr={} sdr_white={:.0}nits",
+            if is_window { "window" } else { "monitor" },
+            is_hdr,
+            sdr_white_nits
+        );
+        Ok(Self {
+            _item: item,
+            pool,
+            session,
+            state,
+            window: is_window,
+            handle: handle_raw,
+            color: (is_hdr, sdr_white_nits),
+            color_checked: Instant::now(),
+            fps,
+            start: Instant::now(),
+            info,
+        })
+    }
+
+    pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, LiveError> {
+        if self.color_checked.elapsed() >= Duration::from_secs(1) {
+            self.color_checked = Instant::now();
+            if Self::color_info(self.window, self.handle) != self.color {
+                let start = self.start;
+                *self = Self::open(self.window, self.handle, self.fps)?;
+                self.start = start;
+            }
+        }
+        let (mu, cv) = &*self.state;
+        let g = mu.lock().map_err(|_| LiveError::LockPoisoned("WGC"))?;
+        let (mut g, _) = cv
+            .wait_timeout_while(g, Duration::from_millis(timeout_ms as u64), |g| {
+                g.latest.is_none() && g.err.is_none() && !g.closed
+            })
+            .map_err(|_| LiveError::LockPoisoned("WGC"))?;
+        if g.closed {
+            return Err(LiveError::Closed("shared window"));
+        }
+        if let Some(ref e) = g.err {
+            return Err(LiveError::Backend(e.clone()));
+        }
+        Ok(g.latest.take().map(|(w, h, data, color_info)| BgraFrame {
+            width: w as i64,
+            height: h as i64,
+            stride: (w * 4) as i64,
+            data,
+            pts_us: self.start.elapsed().as_micros() as i64,
+            color_info,
+        }))
+    }
+}

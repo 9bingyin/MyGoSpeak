@@ -51,15 +51,15 @@ func backendName(name string) string {
 func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, error), show func(T)) {
 	data := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (T, error) { return fetch(ctx) })
 	message := func(text string) { ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) }
-	ui.Errored(func(err error, _ func()) { message(err.Error()) }, func() {
+	ui.Errored(func(err error, _ func()) { message(errorText(err)) }, func() {
 		ui.Loading(func() { message(pending) }, func() {
 			ui.Dynamic(func() { show(data.Get()) })
 		})
 	})
 }
 
-func (w *Window) renderVideoSettings() {
-	settings := w.video.settings
+func (w *Window) renderLiveSettings() {
+	settings := w.live.settings
 	hardware := ui.NewSignal(!settings.Peek().SoftwareOnly)
 	openH264 := ui.NewSignal(!settings.Peek().DisableOpenH264)
 	apply := func() {
@@ -76,7 +76,7 @@ func (w *Window) renderVideoSettings() {
 	ui.DynamicOn(func() [2]bool { return [2]bool{hardware.Get(), openH264.Get()} }, func(_ [2]bool) {
 		v := settings.Peek()
 		loadLiveOptions(locales.CheckingCodecs(), func(ctx context.Context) ([3]live.Options, error) {
-			return live.ProbeContext(ctx, v)
+			return w.live.manager.ProbeContext(ctx, v)
 		}, func(opts [3]live.Options) {
 			for i, codec := range live.Codecs {
 				label := codecLabel(codec)

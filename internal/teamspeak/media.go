@@ -8,12 +8,12 @@ import (
 	"strings"
 
 	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/commands"
 	"github.com/honeybbq/teamspeak-go/file/classic"
 	"github.com/honeybbq/teamspeak-go/file/s3"
 
 	"teamspeak-client/internal/myteamspeak"
-	"teamspeak-client/locales"
 )
 
 // Artwork identifies an icon or a particular revision of a member's avatar.
@@ -28,7 +28,10 @@ func (s *Session) DownloadArtwork(ctx context.Context, gen uint64, key Artwork) 
 	if err != nil {
 		return nil, err
 	}
-	var data []byte
+	return downloadArtwork(ctx, cli, key)
+}
+
+func downloadArtwork(ctx context.Context, cli *tsclient.Client, key Artwork) (data []byte, err error) {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
 		files := s3.New(cli, s3.Options{})
 		if key.Icon != 0 {
@@ -46,6 +49,18 @@ func (s *Session) DownloadArtwork(ctx context.Context, gen uint64, key Artwork) 
 	}
 	return data, err
 }
+
+type VoiceProfile struct{ Certificate, Avatar, Badges []byte }
+
+type ProfileProvider interface {
+	HasVoiceIdentity() bool
+	VoiceOption() (tsclient.Option, error)
+	VoiceProfile(context.Context, string) (VoiceProfile, error)
+	UserTag(context.Context, string) (string, error)
+}
+
+// AccountProfile has stable identity even when the underlying provider is not comparable.
+type AccountProfile struct{ ProfileProvider }
 
 func (s *Session) PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error {
 	s.mu.RLock()
@@ -105,8 +120,12 @@ func (s *Session) PublishProfile(ctx context.Context, gen, connection uint64, ba
 	return errors.Join(failures...)
 }
 
+type ImageUploader interface {
+	UploadImage(context.Context, string, string, string, []byte) (myteamspeak.ChatFile, error)
+}
+
 type ImageUpload struct {
-	Account       *myteamspeak.Account
+	Account       ImageUploader
 	ChatUserID    string
 	Name, Caption string
 	Data          []byte
@@ -124,7 +143,7 @@ func (s *Session) SendImage(ctx context.Context, gen uint64, channel ts.ChannelI
 	// Keep the uploaded reference when the subsequent text command fails.
 	if image.uploaded == nil {
 		if len(image.Data) == 0 || len(image.Data) > myteamspeak.MaxImageBytes {
-			return errors.New(locales.BadImageSize())
+			return ErrBadImageSize
 		}
 		if image.Account != nil && image.ChatUserID != "" {
 			s.mu.RLock()
@@ -140,11 +159,7 @@ func (s *Session) SendImage(ctx context.Context, gen uint64, channel ts.ChannelI
 			}
 			image.uploaded = &file
 		} else {
-			if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
-				err = s3.New(cli, s3.Options{}).Upload(ctx, channel, "/"+image.Name, image.Data, s3.UploadOptions{})
-			} else {
-				err = classic.New(cli, classic.Options{}).Upload(ctx, channel, "/"+image.Name, image.Data, classic.UploadOptions{})
-			}
+			err = uploadChannelImage(ctx, cli, channel, image.Name, image.Data)
 			if err != nil {
 				return err
 			}
@@ -183,6 +198,17 @@ func (s *Session) DownloadChannelImage(ctx context.Context, gen uint64, channel 
 	if channel == 0 || cli.ChannelID() != channel {
 		return nil, ErrStaleSession
 	}
+	return downloadChannelImage(ctx, cli, channel, path)
+}
+
+func uploadChannelImage(ctx context.Context, cli *tsclient.Client, channel ts.ChannelID, name string, data []byte) error {
+	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
+		return s3.New(cli, s3.Options{}).Upload(ctx, channel, "/"+name, data, s3.UploadOptions{})
+	}
+	return classic.New(cli, classic.Options{}).Upload(ctx, channel, "/"+name, data, classic.UploadOptions{})
+}
+
+func downloadChannelImage(ctx context.Context, cli *tsclient.Client, channel ts.ChannelID, path string) ([]byte, error) {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
 		return s3.New(cli, s3.Options{}).Download(ctx, channel, path, s3.DownloadOptions{MaxSize: myteamspeak.MaxImageBytes})
 	}

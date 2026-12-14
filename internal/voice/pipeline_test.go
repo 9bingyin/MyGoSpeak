@@ -101,9 +101,9 @@ func (f *fakeAudioEngine) SetInputMuted(muted bool) error {
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAudioEngine) SetNoiseSuppression(mode string) error {
+func (f *fakeAudioEngine) SetNoiseSuppression(mode audioengine.NoiseMode) error {
 	f.mu.Lock()
-	f.noiseSuppression = mode
+	f.noiseSuppression = string(mode)
 	f.mu.Unlock()
 	return nil
 }

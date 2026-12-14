@@ -3,71 +3,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-use opus2::{Channels, SoftClip};
+use crate::app_mix::AppAudio;
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
 use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
 use crate::codec::VoiceEncoder;
 use crate::denoise::{Denoiser, NoiseMode, VoiceEstimate};
-use crate::device::{MixerEvent, SharedState};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
 use crate::leveler::{DEFAULT_TARGET_LUFS, ShortTermProtection};
-use crate::mygo::Stats;
+use crate::state::{MixerEvent, SharedState};
+use crate::stats::Stats;
 
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
 const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
 const ENERGY_VAD_THRESHOLD_DBFS: f64 = -42.0;
 const VAD_HANGOVER_FRAMES: usize = 15; // 15 * 20ms = 300ms tail
-const APP_HANGOVER_FRAMES: usize = 5; // 5 * 20ms = 100ms tail to absorb app-capture jitter
 const MAX_BACKLOG_FRAMES: usize = 2; // 40ms backlog ceiling before dropping stale whole frames
-const APP_MAX_BACKLOG_FRAMES: usize = 4; // 80ms ceiling for smooth music playback
 const APP_MIC_STALL_FALLBACK: Duration = Duration::from_millis(30); // tick app audio solo if mic stalls > 1.5 frames
 const SILENCE_END_TIMEOUT: Duration = Duration::from_millis(60); // emit end-of-speech if both producers stop producing frames
-
-struct AppAudio {
-    consumer: HeapCons<[f32; 2]>,
-    alive: Arc<AtomicBool>,
-    encoder: VoiceEncoder,
-    clip: SoftClip,
-    samples: [[f32; 2]; FRAME_SAMPLES],
-    primed: bool,
-    hangover: usize,
-}
-
-impl AppAudio {
-    fn read(&mut self, has_mic_frame: bool) -> bool {
-        let queued = self.consumer.occupied_len() / FRAME_SAMPLES;
-        if queued == 0 {
-            if has_mic_frame {
-                self.hangover = self.hangover.saturating_sub(1);
-            }
-            self.primed = self.hangover > 0;
-            if has_mic_frame && self.primed {
-                self.samples.fill([0.0; 2]);
-                return true;
-            }
-            return false;
-        }
-        // Keep one frame in reserve when the microphone drives the independent app clock.
-        let wait =
-            has_mic_frame && !self.primed && queued == 1 && self.alive.load(Ordering::Acquire);
-        self.primed = true;
-        if wait {
-            return false;
-        }
-        self.consumer
-            .skip(queued.saturating_sub(APP_MAX_BACKLOG_FRAMES) * FRAME_SAMPLES);
-        self.consumer.pop_slice(&mut self.samples);
-        if self.samples.as_flattened().iter().any(|&v| v != 0.0) {
-            self.hangover = APP_HANGOVER_FRAMES;
-        } else {
-            self.hangover = self.hangover.saturating_sub(1);
-        }
-        self.hangover > 0
-    }
-}
 
 #[derive(Default)]
 struct MicLeveler {
@@ -187,15 +142,7 @@ impl CapturePipeline {
         consumer: HeapCons<[f32; 2]>,
         alive: Arc<AtomicBool>,
     ) -> Result<(), AudioError> {
-        self.app_audio = Some(AppAudio {
-            consumer,
-            alive,
-            encoder: VoiceEncoder::music()?,
-            clip: SoftClip::new(Channels::Stereo),
-            samples: [[0.0; 2]; FRAME_SAMPLES],
-            primed: false,
-            hangover: 0,
-        });
+        self.app_audio = Some(AppAudio::new(consumer, alive)?);
         Ok(())
     }
 
@@ -239,9 +186,7 @@ impl CapturePipeline {
         }
         self.drain_render_ref();
         if let Some(app) = self.app_audio.as_mut() {
-            app.consumer.skip(app.consumer.occupied_len());
-            app.primed = false;
-            app.hangover = 0;
+            app.drain();
         }
     }
 
@@ -414,8 +359,7 @@ impl CapturePipeline {
             self.mic_limiter = BusLimiter::new();
             let _ = self.encoder.reset();
             if let Some(app) = self.app_audio.as_mut() {
-                let _ = app.encoder.reset();
-                app.clip = SoftClip::new(Channels::Stereo);
+                app.reset_encoder();
             }
             return Some(Ok(0));
         }
@@ -428,9 +372,7 @@ impl CapturePipeline {
         out: &mut [u8],
         now: Instant,
     ) -> Option<Result<usize, AudioError>> {
-        if self.app_audio.as_ref().is_some_and(|app| {
-            !app.alive.load(Ordering::Acquire) && app.consumer.occupied_len() < FRAME_SAMPLES
-        }) {
+        if self.app_audio.as_ref().is_some_and(AppAudio::ended) {
             self.detach_app_audio();
         }
 
@@ -494,18 +436,7 @@ impl CapturePipeline {
         self.last_tx_at = Some(now);
         // Keep one encoder history for the entire share, including pauses in the music.
         if let Some(app) = self.app_audio.as_mut() {
-            for (pair, &mic) in app.samples.iter_mut().zip(&self.frame_scratch) {
-                for sample in pair {
-                    *sample = if app_active {
-                        *sample * app_vol + mic
-                    } else {
-                        mic
-                    };
-                }
-            }
-            let stereo = app.samples.as_flattened_mut();
-            app.clip.apply(stereo);
-            Some(app.encoder.encode_frame(stereo, out))
+            Some(app.encode(&self.frame_scratch, app_active, app_vol, out))
         } else {
             Some(self.encoder.encode_frame(&self.frame_scratch, out))
         }
@@ -536,8 +467,10 @@ impl CapturePipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_mix::APP_HANGOVER_FRAMES;
     use crate::mixer::SpeakerMixer;
     use crate::stats::AtomicStats;
+    use opus2::Channels;
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
     use std::f32::consts::TAU;
@@ -585,7 +518,7 @@ mod tests {
                 1,
                 seq,
                 i64::from(seq) * 20_000,
-                crate::mygo::SpeakerGain::UNITY,
+                crate::state::SpeakerGain::UNITY,
                 &out[..n],
                 &stats,
             );

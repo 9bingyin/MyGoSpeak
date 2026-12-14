@@ -132,7 +132,7 @@ type LiveAudio interface {
 type Engine interface {
 	io.Closer
 	ProbeCodecs(softwareOnly bool, disableOpenH264 bool) (CodecInventory, error)
-	ListAudioApps(excludePID uint32) ([]AudioApp, error)
+	AudioApps(excludePID uint32) ([]AudioApp, error)
 	OpenVideoEncoder(cfg VideoEncoderConfig) (VideoEncoder, error)
 	OpenVideoDecoder(cfg VideoDecoderConfig) (VideoDecoder, error)
 	OpenCapture(cfg CaptureConfig) (VideoCapture, error)

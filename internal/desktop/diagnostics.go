@@ -12,7 +12,6 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 
 	"teamspeak-client/internal/audioengine"
-	"teamspeak-client/internal/live"
 	"teamspeak-client/internal/storage"
 	"teamspeak-client/internal/teamspeak"
 	"teamspeak-client/locales"
@@ -150,12 +149,12 @@ func (w *Window) renderConnection() {
 		lastExit time.Time
 	}
 	media := pollDiagnostics(3*time.Second, func() mediaSample {
-		workers, peers, lastExit := live.MediaStats()
+		workers, peers, lastExit := w.live.manager.MediaStats()
 		return mediaSample{workers, peers, lastExit}
 	})
 	settingsCard(locales.Live(), func() {
 		metricRow(locales.StreamStatus(), func() string {
-			session := w.video.current.Get()
+			session := w.live.current.Get()
 			switch {
 			case session == nil:
 				return locales.Idle()
@@ -174,7 +173,7 @@ func (w *Window) renderConnection() {
 		})
 		ui.DynamicOn(func() string {
 			media()
-			if session := w.video.current.Get(); session != nil && session.publishing {
+			if session := w.live.current.Get(); session != nil && session.publishing {
 				return session.display.EncoderStatus()
 			}
 			return ""
@@ -187,7 +186,7 @@ func (w *Window) renderConnection() {
 }
 
 func (w *Window) renderVoiceStats() {
-	audio := w.audioService
+	audio := w.audio.service
 	if audio == nil {
 		ui.Text(locales.AudioUnavailable())
 		return

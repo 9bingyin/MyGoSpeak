@@ -1,8 +1,7 @@
 #ifdef __linux__
 
 #define _GNU_SOURCE
-#include "linux_capture.h"
-#include "ffmpeg_shim.h"
+#include "shim.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -19,8 +18,6 @@
 
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
-#include <libavcodec/defs.h>
-#include <libswscale/swscale.h>
 
 #include <pipewire/pipewire.h>
 #include <spa/utils/result.h>
@@ -85,7 +82,8 @@ struct LeLinuxCapture {
     /* V4L2 state */
     int v4l_fd;
     int v4l_stride;
-    struct SwsContext *v4l_sws;
+    LeCameraConverter converter;
+    void *v4l_converter;
     uint32_t v4l_pixfmt;
     int v4l_w, v4l_h;
     struct V4l2Buf *v4l_bufs;
@@ -375,7 +373,7 @@ static int capture_x11_frame(
     uint8_t *bgra;
     if (img->bits_per_pixel == 32 && img->blue_mask == 0xff && img->green_mask == 0xff00 &&
         img->red_mask == 0xff0000 && img->byte_order == LSBFirst) {
-        // swscale ignores alpha. Transfer the XGetImage allocation to the caller.
+        // The converter ignores alpha. Transfer the XGetImage allocation to the caller.
         bgra = (uint8_t *)img->data;
         stride = img->bytes_per_line;
         img->data = NULL;
@@ -435,13 +433,12 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
     c->v4l_h = (int)fmt.fmt.pix.height;
 
     if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
-        c->v4l_sws = sws_getContext(c->v4l_w, c->v4l_h, AV_PIX_FMT_YUYV422, c->v4l_w, c->v4l_h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
         unsigned int encoding = fmt.fmt.pix.ycbcr_enc;
         if (!encoding) encoding = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt.fmt.pix.colorspace);
-        const int *coeff = sws_getCoefficients(encoding == V4L2_YCBCR_ENC_709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
         unsigned int quant = fmt.fmt.pix.quantization;
         if (!quant) quant = V4L2_MAP_QUANTIZATION_DEFAULT(0, fmt.fmt.pix.colorspace, encoding);
-        if (!c->v4l_sws || sws_setColorspaceDetails(c->v4l_sws, coeff, quant == V4L2_QUANTIZATION_FULL_RANGE, coeff, 1, 0, 1<<16, 1<<16) < 0) {
+        c->v4l_converter = c->converter.open_yuyv(c->v4l_w, c->v4l_h, encoding == V4L2_YCBCR_ENC_709, quant == V4L2_QUANTIZATION_FULL_RANGE);
+        if (!c->v4l_converter) {
             set_cap_err(err_buf, err_cap, "cannot convert V4L2 YUYV");
             return -1;
         }
@@ -517,27 +514,18 @@ static int capture_v4l2_frame(
     int res = -1;
     const uint8_t *raw = (const uint8_t *)c->v4l_bufs[buf.index].start;
     if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
-        if (le_decode_mjpeg_to_bgra(raw, buf.bytesused, out_data, out_w, out_h) == 0) {
+        if (c->converter.mjpeg(raw, buf.bytesused, out_data, out_w, out_h) == 0) {
             *out_stride = (*out_w) * 4;
             *out_pts_us = now_us();
             res = 1;
         }
     } else if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
-        size_t bytes = (size_t)c->v4l_w * (size_t)c->v4l_h * 4;
-        uint8_t *bgra = malloc(bytes + AV_INPUT_BUFFER_PADDING_SIZE);
-        const uint8_t *src[4] = {raw};
-        int strides[4] = {c->v4l_stride};
-        uint8_t *dst[4] = {bgra};
-        int pitches[4] = {c->v4l_w * 4};
-        if (bgra && sws_scale(c->v4l_sws, src, strides, 0, c->v4l_h, dst, pitches) == c->v4l_h) {
-            *out_data = bgra;
+        if (c->converter.yuyv(c->v4l_converter, raw, c->v4l_stride, c->v4l_w, c->v4l_h, out_data) == 0) {
             *out_w = c->v4l_w;
             *out_h = c->v4l_h;
             *out_stride = c->v4l_w * 4;
             *out_pts_us = now_us();
             res = 1;
-        } else {
-            free(bgra);
         }
     }
     if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) {
@@ -559,6 +547,7 @@ LeLinuxCapture *le_linux_capture_open(
     const char *target,
     int fd,
     int fps,
+    LeCameraConverter converter,
     char *err_buf,
     size_t err_cap
 ) {
@@ -568,6 +557,7 @@ LeLinuxCapture *le_linux_capture_open(
         return NULL;
     }
     c->fps = fps > 0 ? fps : 30;
+    c->converter = converter;
     c->v4l_fd = -1;
 
     int rc = -1;
@@ -680,7 +670,7 @@ void le_linux_capture_close(LeLinuxCapture *c) {
     } else if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
         if (c->dpy) XCloseDisplay(c->dpy);
     } else if (c->backend == CAP_V4L2) {
-        sws_freeContext(c->v4l_sws);
+        c->converter.close_yuyv(c->v4l_converter);
         if (c->v4l_fd >= 0) {
             enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             ioctl(c->v4l_fd, VIDIOC_STREAMOFF, &type);
@@ -694,6 +684,10 @@ void le_linux_capture_close(LeLinuxCapture *c) {
         }
     }
     free(c);
+}
+
+void le_capture_free_bytes(uint8_t *ptr) {
+    free(ptr);
 }
 
 #endif

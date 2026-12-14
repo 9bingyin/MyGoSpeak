@@ -5,7 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -16,40 +15,30 @@ import (
 
 	"teamspeak-client/internal/myteamspeak"
 	"teamspeak-client/internal/storage"
+	"teamspeak-client/internal/teamspeak"
 	"teamspeak-client/locales"
 )
-
-type accountState struct {
-	user          *ui.Signal[*myteamspeak.Account]
-	busy, dirty   *ui.Signal[bool]
-	status        *ui.Signal[func() string]
-	base          *ui.Signal[*myteamspeak.Snapshot]
-	stop          context.CancelFunc
-	stopSync      func()
-	signingOut    bool
-	retryUpload   bool
-	selected      *ui.Signal[string]
-	upgrading     *ui.Signal[bool]
-	cancelUpgrade context.CancelFunc
-}
-
-func newAccountState() accountState {
-	return accountState{
-		user:      ui.NewSignal[*myteamspeak.Account](nil),
-		busy:      ui.NewSignal(false),
-		dirty:     ui.NewSignal(false),
-		status:    ui.NewSignalFunc[func() string](nil, nil),
-		base:      ui.NewSignal[*myteamspeak.Snapshot](nil),
-		selected:  ui.NewSignal(""),
-		upgrading: ui.NewSignal(false),
-	}
-}
 
 func (w *Window) defaultNickname() string {
 	if i, ok := w.profile.Peek().Identity(""); ok && i.Nickname != "" {
 		return i.Nickname
 	}
 	return w.displayNicknamePeek()
+}
+
+// Quick connections have no bookmark ID. Respect any opt-out for this address.
+func myTeamSpeakDisabled(bookmarks []storage.Bookmark, address string) bool {
+	address = strings.TrimSuffix(address, ":9987")
+	return slices.ContainsFunc(bookmarks, func(b storage.Bookmark) bool {
+		return b.DisableMyTeamSpeak && strings.EqualFold(strings.TrimSuffix(b.Address, ":9987"), address)
+	})
+}
+
+type accountProfile struct{ *myteamspeak.Account }
+
+func (a accountProfile) VoiceProfile(ctx context.Context, badges string) (teamspeak.VoiceProfile, error) {
+	profile, err := a.Account.VoiceProfile(ctx, badges)
+	return teamspeak.VoiceProfile(profile), err
 }
 
 func (w *Window) showProfile(p storage.Profile, reset bool) {
@@ -60,7 +49,16 @@ func (w *Window) showProfile(p storage.Profile, reset bool) {
 		icons[bm.Address] = w.bookmarkIcons[bm.Address]
 	}
 	w.bookmarkIcons = icons
-	w.service.SetAccount(w.account.user.Peek(), p.Bookmarks)
+	w.service.SetAccount(w.account.voiceProfile, func(id, address string) (bool, bool) {
+		if id != "" {
+			if bm := w.findBookmark(p.Bookmarks, id); bm != nil {
+				return bm.DisableMyTeamSpeak, true
+			}
+			return false, false
+		}
+		disabled := myTeamSpeakDisabled(p.Bookmarks, address)
+		return disabled, disabled
+	})
 	w.profile.Set(p)
 	if _, ok := p.Identity(w.account.selected.Peek()); reset || !ok || w.account.selected.Peek() == "" {
 		w.account.selected.Set(current.ID)
@@ -77,252 +75,6 @@ func (w *Window) showProfile(p storage.Profile, reset bool) {
 	}
 }
 
-func (w *Window) saveProfile(next storage.Profile) bool {
-	if w.account.signingOut {
-		return false
-	}
-	user := w.account.user.Peek()
-	if user == nil {
-		if w.store != nil {
-			if err := w.store.Save(next); err != nil {
-				w.notifyError(locales.SaveProfileFailed(), err)
-				return false
-			}
-		}
-		w.showProfile(next, false)
-		return true
-	}
-	if err := user.Stage(w.store, w.account.base.Peek(), next); err != nil {
-		w.notifyError(locales.SavePendingFailed(), err)
-		return false
-	}
-	w.showProfile(next, false)
-	w.account.dirty.Set(true)
-	w.syncAccount()
-	return true
-}
-
-const accountSecret = "myteamspeak-session"
-
-// RestoreAccount runs after the window is ready to receive background updates.
-func (w *Window) RestoreAccount() {
-	a := &w.account
-	a.busy.Set(true)
-	a.status.Set(nil)
-	go func() {
-		data, err := mygo.Secrets.Get(accountSecret)
-		if errors.Is(err, mygo.ErrSecretNotFound) || errors.Is(err, errors.ErrUnsupported) {
-			w.dispatch(func() { a.busy.Set(false) })
-			return
-		}
-		var user *myteamspeak.Account
-		if err == nil {
-			user, err = myteamspeak.Resume(data)
-		}
-		w.loadAccount(user, err, false)
-	}()
-}
-
-func (w *Window) login(email, password string) {
-	a := &w.account
-	if w.store == nil || a.busy.Peek() || a.upgrading.Peek() || password == "" || strings.TrimSpace(email) == "" {
-		return
-	}
-	if a.stop != nil {
-		a.stop()
-		a.stop = nil
-	}
-	a.busy.Set(true)
-	a.status.Set(nil)
-	go func() {
-		user, err := myteamspeak.Login(w.ctx, email, password)
-		w.loadAccount(user, err, true)
-	}()
-}
-
-func (w *Window) loadAccount(user *myteamspeak.Account, err error, fresh bool) {
-	var base *myteamspeak.Snapshot
-	var profile storage.Profile
-	var dirty bool
-	if err == nil {
-		user.SetSessionSaver(func(data []byte) {
-			w.notifyError(locales.SaveSessionFailed(), mygo.Secrets.Set(accountSecret, data))
-		})
-		base, profile, err = user.Restore(w.store)
-		dirty = base != nil
-	}
-	if err == nil && !dirty {
-		var cacheErr error
-		base, cacheErr = user.Cached(w.store)
-		w.notifyError(locales.ReadCacheFailed(), cacheErr)
-	}
-	refresh := base != nil
-	if err == nil && !refresh {
-		base, err = user.Pull(w.ctx)
-		if err == nil {
-			w.notifyError(locales.UpdateCacheFailed(), user.Cache(w.store, base))
-		}
-	}
-	if err == nil && !dirty {
-		profile = base.Profile
-	}
-	if err != nil {
-		var saveErr, cleanupErr error
-		if user != nil && myteamspeak.IsUnavailable(w.ctx, err) {
-			if fresh {
-				saveErr = mygo.Secrets.Set(accountSecret, user.SessionData())
-			}
-			if saveErr == nil {
-				w.dispatch(func() {
-					a := &w.account
-					a.busy.Set(false)
-					a.status.Set(locales.OfflineRetry)
-					a.stop = ui.Current().After(time.Minute, w.RestoreAccount)
-				})
-				return
-			}
-		}
-		if fresh && user != nil {
-			cleanupErr = user.Logout(w.ctx)
-		}
-		if saveErr != nil || cleanupErr != nil {
-			err = errors.Join(err, saveErr, cleanupErr)
-		}
-		if !fresh && errors.Is(err, myteamspeak.ErrSessionExpired) {
-			w.notifyError(locales.ClearCacheFailed(), user.Cache(w.store, nil))
-			w.notifyError(locales.ClearExpiredFailed(), mygo.Secrets.Delete(accountSecret))
-		}
-		w.dispatch(func() { w.account.busy.Set(false); w.account.status.Set(err.Error) })
-		return
-	}
-	if fresh {
-		w.notifyError(locales.SessionNotSaved(), mygo.Secrets.Set(accountSecret, user.SessionData()))
-	}
-	w.dispatch(func() {
-		a := &w.account
-		a.busy.Set(false)
-		w.closeProfileDialogs()
-		a.base.Set(base)
-		a.user.Set(user)
-		w.showProfile(profile, true)
-		a.retryUpload = false
-		a.dirty.Set(dirty)
-		if refresh {
-			w.syncAccount()
-		}
-		ctx, cancel := context.WithCancel(w.ctx)
-		a.stop = cancel
-		go w.pollAccount(ctx)
-	})
-}
-
-func (w *Window) pollAccount(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			w.dispatch(func() {
-				if ctx.Err() == nil && (!w.account.dirty.Peek() || w.account.retryUpload) && !w.connectForm.open.Peek() && !w.account.upgrading.Peek() {
-					w.syncAccount()
-				}
-			})
-		}
-	}
-}
-
-func (w *Window) syncAccount() {
-	a := &w.account
-	user, base := a.user.Peek(), a.base.Peek()
-	if user == nil || a.busy.Peek() {
-		return
-	}
-	next := w.profile.Peek()
-	save := a.dirty.Peek()
-	a.retryUpload = false
-	a.busy.Set(true)
-	ctx, cancel := context.WithCancel(w.ctx)
-	done := make(chan struct{})
-	a.stopSync = func() { cancel(); <-done }
-	go func() {
-		defer close(done)
-		defer cancel()
-		var updated *myteamspeak.Snapshot
-		var err, cacheErr error
-		if save {
-			updated, err = user.Save(ctx, base, next)
-		} else {
-			updated, err = user.Refresh(ctx, base)
-		}
-		if ctx.Err() != nil || w.handleSessionExpiry(user, err) {
-			return
-		}
-		if err == nil && updated != base {
-			cacheErr = user.Cache(w.store, updated)
-		}
-		w.dispatch(func() {
-			if a.signingOut || a.user.Peek() != user {
-				return
-			}
-			a.stopSync = nil
-			a.busy.Set(false)
-			if err != nil {
-				if myteamspeak.IsUnavailable(w.ctx, err) {
-					a.retryUpload = a.dirty.Peek()
-					if a.retryUpload {
-						a.status.Set(locales.PendingOffline)
-					} else {
-						a.status.Set(locales.OfflineSync)
-					}
-					return
-				}
-				inAccount := w.settings.open.Peek() && w.settings.activeTab.Peek() == settingsTabAccount
-				if a.dirty.Peek() && !inAccount {
-					a.status.Set(nil)
-					w.notifyError(locales.PendingFailed(), err)
-				} else {
-					a.status.Set(err.Error)
-				}
-				return
-			}
-			current := w.profile.Peek()
-			w.notifyError(locales.UpdateCacheFailed(), cacheErr)
-			if save {
-				a.base.Set(updated)
-				if !next.Equal(current) {
-					if err := user.Stage(w.store, updated, current); err != nil {
-						a.status.Set(err.Error)
-						return
-					}
-				} else if cacheErr != nil {
-					// The pending file is the only durable copy of the new profile.
-					a.retryUpload = true
-					return
-				} else {
-					if err := user.ClearPending(w.store); err != nil {
-						a.status.Set(err.Error)
-						return
-					}
-					a.dirty.Set(false)
-				}
-				w.syncAccount()
-				return
-			}
-			if a.dirty.Peek() {
-				w.syncAccount()
-				return
-			}
-			a.base.Set(updated)
-			a.status.Set(nil)
-			if !updated.Profile.Equal(current) {
-				w.showProfile(updated.Profile, false)
-			}
-		})
-	}()
-}
-
 func (w *Window) closeProfileDialogs() {
 	clear(w.bookmarkIcons)
 	w.connectForm.open.Set(false)
@@ -332,84 +84,13 @@ func (w *Window) closeProfileDialogs() {
 	w.sidebarSearch.Set("")
 }
 
-func (w *Window) logout() {
-	a := &w.account
-	if a.user.Peek() == nil || a.busy.Peek() || a.upgrading.Peek() {
-		return
-	}
-	w.endAccount(nil)
-}
-
-func (w *Window) handleSessionExpiry(user *myteamspeak.Account, err error) bool {
-	if !errors.Is(err, myteamspeak.ErrSessionExpired) {
-		return false
-	}
-	w.dispatch(func() {
-		if user != nil && w.account.user.Peek() == user && !w.account.signingOut {
-			w.endAccount(err)
-		}
-	})
-	return true
-}
-
-func (w *Window) endAccount(reason error) {
-	a := &w.account
-	user := a.user.Peek()
-	if a.cancelUpgrade != nil {
-		a.cancelUpgrade()
-	}
-	a.stop()
-	stopSync := a.stopSync
-	a.stopSync = nil
-	a.busy.Set(true)
-	a.signingOut = true
-	w.service.SetAccount(nil, nil)
-	go func() {
-		if stopSync != nil {
-			stopSync()
-		}
-		user.SetSessionSaver(nil)
-		w.notifyError(locales.ClearCacheFailed(), user.Cache(w.store, nil))
-		if err := mygo.Secrets.Delete(accountSecret); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, mygo.ErrSecretNotFound) {
-			w.notifyError(locales.ClearLoginFailed(), err)
-		}
-		if session, ok := w.service.(interface{ ForgetConnection(context.Context) error }); ok {
-			if err := session.ForgetConnection(w.ctx); err != nil {
-				w.notifyError(locales.DisconnectFailed(), err)
-			}
-		}
-		local, err := w.store.Load()
-		w.notifyError(locales.OpenProfileFailed(), err)
-		w.dispatch(func() {
-			a.user.Set(nil)
-			a.base.Set(nil)
-			if reason != nil {
-				a.status.Set(reason.Error)
-			} else {
-				a.status.Set(nil)
-			}
-			a.dirty.Set(false)
-			a.busy.Set(false)
-			a.signingOut = false
-			w.closeProfileDialogs()
-			w.showProfile(local, true)
-		})
-		if reason != nil {
-			return
-		}
-		if err := user.Logout(w.ctx); err != nil {
-			w.notifyError(locales.LogoutFailed(), err)
-		}
-	}()
-}
-
 func (w *Window) renderAccountTab() {
 	a := &w.account
 	settingsCard("myTeamSpeak", func() {
 		ui.DynamicOn(a.user.Get, func(user *myteamspeak.Account) {
 			if user == nil {
 				email, password := ui.NewSignal(""), ui.NewSignal("")
-				login := func() { w.login(email.Peek(), password.Peek()); password.Set("") }
+				login := func() { w.account.login(email.Peek(), password.Peek()); password.Set("") }
 				ui.TextInput(email).Placeholder(locales.Email()).Label(locales.Email()).Style(s.Width(s.Fill))
 				ui.TextInput(password).Password(true).Placeholder(locales.Password()).OnSubmit(login).Label(locales.AccountPassword()).Style(s.Width(s.Fill))
 				ui.PrimaryButton(locales.SignIn()).Disabled(func() bool {
@@ -425,7 +106,7 @@ func (w *Window) renderAccountTab() {
 							ui.Text(locales.VoiceAuth()).Style(s.FontSize(12), s.TextColor(s.Palette.Warning))
 						}
 					})
-					ui.Button(locales.SignOut()).Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.logout)
+					ui.Button(locales.SignOut()).Disabled(func() bool { return a.busy.Get() || a.upgrading.Get() }).OnClick(w.account.logout)
 				})
 			}
 		})
@@ -453,7 +134,7 @@ func (w *Window) renderAccountTab() {
 			ui.Text(locales.ProfileScope()).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}, func() {
 			ui.Row().Style(s.Gap(8)).Children(func() {
-				ui.PrimaryButton(locales.SyncNow()).Disabled(a.busy.Get).OnClick(w.syncAccount)
+				ui.PrimaryButton(locales.SyncNow()).Disabled(a.busy.Get).OnClick(w.account.syncAccount)
 				ui.Show(a.dirty.Get, func() {
 					ui.Button(locales.DiscardChanges()).Disabled(a.busy.Get).OnClick(func() {
 						if err := a.user.Peek().ClearPending(w.store); err != nil {
@@ -462,7 +143,7 @@ func (w *Window) renderAccountTab() {
 						}
 						w.showProfile(a.base.Peek().Profile, true)
 						a.dirty.Set(false)
-						w.syncAccount()
+						w.account.syncAccount()
 					})
 				})
 			})
@@ -497,7 +178,7 @@ func (w *Window) watchVoiceProfile() {
 		ui.OnCleanup(cancel)
 		go func() {
 			err := w.service.PublishProfile(ctx, p.gen, p.connection, p.badges, p.matrix)
-			if ctx.Err() == nil && !w.handleSessionExpiry(user, err) {
+			if ctx.Err() == nil && !w.account.handleSessionExpiry(user, err) {
 				w.notifyError(locales.SyncProfileFailed(), err)
 			}
 		}()
@@ -532,7 +213,7 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 		value := strings.Join(ids, ",")
 		if value != next.DisplayedBadges {
 			next.DisplayedBadges = value
-			w.saveProfile(next)
+			w.account.saveProfile(next)
 		}
 	}
 	target := func(el ui.Element, slot int) ui.Element {
@@ -598,7 +279,7 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	catalog := w.badgeCatalog()
 	ids := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) ([]string, error) {
 		owned, err := user.BadgeIDs(ctx)
-		if w.handleSessionExpiry(user, err) {
+		if w.account.handleSessionExpiry(user, err) {
 			return nil, nil
 		}
 		return owned, err
@@ -628,7 +309,7 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 			busy.Set(true)
 			go func() {
 				err := user.RedeemBadge(ctx, value)
-				if w.handleSessionExpiry(user, err) {
+				if w.account.handleSessionExpiry(user, err) {
 					return
 				}
 				w.dispatch(func() {
@@ -711,7 +392,7 @@ func (w *Window) addIdentity(item storage.Identity, err error) {
 	}
 	item.Default = len(p.Identities) == 0
 	p.Identities = append(p.Identities, item)
-	if w.saveProfile(p) {
+	if w.account.saveProfile(p) {
 		w.account.selected.Set(item.ID)
 	}
 }
@@ -730,7 +411,7 @@ func (w *Window) editIdentity(id string, edit func(*storage.Identity), makeDefau
 			edit(i)
 		}
 	}
-	w.saveProfile(p)
+	w.account.saveProfile(p)
 }
 
 func (w *Window) upgradeIdentity(item storage.Identity, target int) {
@@ -749,10 +430,11 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 	go func() {
 		next, err := key.UpgradeToLevel(ctx, target)
 		w.dispatch(func() {
-			defer cancel()
-			a.upgrading.Set(false)
-			a.cancelUpgrade = nil
-			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.stopUpgrade()
+			if errors.Is(err, context.Canceled) {
 				return
 			}
 			if err != nil {
@@ -785,7 +467,7 @@ func (w *Window) renderIdentityTab() {
 					return
 				}
 				if len(files) > 0 {
-					w.addIdentity(storage.ImportIdentity(files[0]))
+					w.addIdentity(storage.ImportIdentity(files[0], locales.ImportedIdentity()))
 				}
 			})
 			ui.Show(func() bool { return a.selected.Get() != "" }, func() {
@@ -841,11 +523,7 @@ func (w *Window) renderIdentityTab() {
 				ui.Text(locales.SecurityLevel(level)).Style(s.Grow(1))
 				ui.Show(a.upgrading.Get, func() {
 					ui.Spinner()
-					ui.Button(locales.CancelUpgrade()).OnClick(func() {
-						if a.cancelUpgrade != nil {
-							a.cancelUpgrade()
-						}
-					})
+					ui.Button(locales.CancelUpgrade()).OnClick(a.stopUpgrade)
 				}, func() {
 					ui.NumberInput(target, float64(level), identity.MaxSecurityLevel, 1).Label(locales.TargetLevel()).Style(s.Width(108))
 					ui.PrimaryButton(locales.Upgrade()).Disabled(func() bool { return int(target.Get()) <= level }).OnClick(func() { w.upgradeIdentity(item, int(target.Peek())) })

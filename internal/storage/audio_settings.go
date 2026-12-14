@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"teamspeak-client/internal/audioengine"
+	"time"
 )
 
 const (
@@ -70,6 +70,12 @@ func (s AudioSettings) Normalized() AudioSettings {
 	return s
 }
 
+type SpeakerLevel struct {
+	LevelKey  uint64    `json:"key"`
+	GainDB    float64   `json:"gain_db"`
+	LearnedAt time.Time `json:"learned_at"`
+}
+
 // AudioSettingsStore persists AudioSettings in the user data directory.
 type AudioSettingsStore struct {
 	path       string
@@ -118,7 +124,7 @@ func (s *AudioSettingsStore) Save(settings AudioSettings) error {
 	return writeFileAtomic(s.path, append(data, '\n'))
 }
 
-func (s *AudioSettingsStore) LoadSpeakerLevels() ([]audioengine.SpeakerLevel, error) {
+func (s *AudioSettingsStore) LoadSpeakerLevels() ([]SpeakerLevel, error) {
 	data, err := os.ReadFile(s.levelsPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -126,14 +132,14 @@ func (s *AudioSettingsStore) LoadSpeakerLevels() ([]audioengine.SpeakerLevel, er
 	if err != nil {
 		return nil, err
 	}
-	var levels []audioengine.SpeakerLevel
+	var levels []SpeakerLevel
 	if err := json.Unmarshal(data, &levels); err != nil {
 		return nil, err
 	}
 	return levels, nil
 }
 
-func (s *AudioSettingsStore) SaveSpeakerLevels(levels []audioengine.SpeakerLevel) error {
+func (s *AudioSettingsStore) SaveSpeakerLevels(levels []SpeakerLevel) error {
 	data, err := json.Marshal(levels)
 	if err != nil {
 		return err

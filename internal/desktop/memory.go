@@ -13,7 +13,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"teamspeak-client/internal/live"
 	"teamspeak-client/locales"
 )
 
@@ -102,7 +101,7 @@ func workerName(name string) string {
 }
 
 func (w *Window) renderMemory() {
-	audio := w.audioService
+	audio := w.audio.service
 	pid := os.Getpid()
 	// Leave time for MyGo's two-second idle trim between samples.
 	reading := pollDiagnostics(3*time.Second, func() memorySample {
@@ -116,7 +115,7 @@ func (w *Window) renderMemory() {
 		for _, entry := range w.service.ConnectionLogs() {
 			m.logs += len(entry.Line)
 		}
-		for id, name := range live.WorkerProcesses() {
+		for id, name := range w.live.manager.WorkerProcesses() {
 			m.workers = append(m.workers, workerMemory{id, name, processMemory(id).resident})
 		}
 		slices.SortFunc(m.workers, func(a, b workerMemory) int { return a.pid - b.pid })
@@ -139,7 +138,7 @@ func (w *Window) renderMemory() {
 				m.artwork += width * height * 4
 			}
 		}
-		if session := w.video.current.Peek(); session != nil {
+		if session := w.live.current.Peek(); session != nil {
 			m.frames = session.display.FrameBytes()
 		}
 		return &m

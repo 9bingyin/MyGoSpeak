@@ -1,6 +1,27 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::mygo::Stats;
+#[derive(Default)]
+pub struct Stats {
+    pub rust_heap_bytes: u64,
+    pub playback_stream_errors: u64,
+    pub capture_stream_errors: u64,
+    pub playback_underruns: u64,
+    pub capture_drops: u64,
+    pub packets_received: u64,
+    pub packets_invalid: u64,
+    pub packets_late: u64,
+    pub packets_duplicate: u64,
+    pub packets_reordered: u64,
+    pub frames_fec: u64,
+    pub frames_plc: u64,
+    pub jitter_buffer_ms: u64,
+    pub mic_level_dbfs: Option<f64>,
+    pub speech_probability: Option<f64>,
+    pub local_snr_db: Option<f64>,
+    pub echo_reduction_db: Option<f64>,
+    pub echo_delay_ms: Option<i64>,
+    pub mean_gain_db: Option<f64>,
+}
 
 /// Lock-free atomic counters separating OS stream errors, ring underruns/drops,
 /// and network jitter/recovery outcomes.

@@ -22,7 +22,7 @@ const (
 	settingsTabIdentity   = "identity"
 	settingsTabPrivacy    = "privacy"
 	settingsTabVoice      = "voice"
-	settingsTabVideo      = "video"
+	settingsTabLive       = "video"
 	settingsTabSounds     = "sounds"
 	settingsTabAppearance = "appearance"
 	settingsTabDebug      = "debug"
@@ -71,7 +71,7 @@ func settingsNavItems() []settingsNavItem {
 			icon:     iconMic,
 			keywords: locales.VoiceSearch(),
 		},
-		{id: settingsTabVideo, group: locales.Experience(), label: locales.Video(), icon: iconCamera, keywords: locales.VideoSearch()},
+		{id: settingsTabLive, group: locales.Experience(), label: locales.Video(), icon: iconCamera, keywords: locales.VideoSearch()},
 		{id: settingsTabSounds, group: locales.Experience(), label: locales.Sounds(), icon: iconMusic, keywords: locales.SoundsSearch()},
 		{
 			id:       settingsTabAppearance,
@@ -258,8 +258,8 @@ func (w *Window) renderSettingsContent() {
 							renderSettingsSwitchRow(locales.ShareVersion(),
 								locales.ShareVersionHint(),
 								w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
-						case settingsTabVideo:
-							w.renderVideoSettings()
+						case settingsTabLive:
+							w.renderLiveSettings()
 						case settingsTabSounds:
 							w.sounds.renderSettings()
 						case settingsTabAppearance:
@@ -277,7 +277,7 @@ func (w *Window) renderSettingsContent() {
 }
 
 func (w *Window) renderSettingsVoiceTab() {
-	w.refreshQuickAudioDevices()
+	w.audio.refreshQuickAudioDevices()
 	ui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
 		ui.Text(locales.Voice()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
 
@@ -286,8 +286,8 @@ func (w *Window) renderSettingsVoiceTab() {
 			s.Columns(s.Repeat(2, s.Fr(1))),
 			s.Gap(18),
 		).Children(func() {
-			w.renderAudioDevice(locales.Microphone(), w.inputDevice, w.settings.inputDB)
-			w.renderAudioDevice(locales.Speakers(), w.outputDevice, w.settings.outputDB)
+			w.renderAudioDevice(locales.Microphone(), w.audio.inputDevice, w.settings.inputDB)
+			w.renderAudioDevice(locales.Speakers(), w.audio.outputDevice, w.settings.outputDB)
 		})
 		ui.Dynamic(w.renderMicMonitor)
 	})
@@ -298,21 +298,21 @@ func (w *Window) renderSettingsVoiceTab() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Text(locales.NoiseSuppression()).Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Medium))
 			ui.SelectNamed(w.settings.noiseSuppression, []string{storage.NoiseRNNoise, storage.NoiseDeepFilterNet3, storage.NoiseWebRTC, storage.NoiseOff}, noiseLabel).
-				Label(locales.Denoiser()).OnChange(w.applyAudioSettings).Style(s.Width(184))
+				Label(locales.Denoiser()).OnChange(w.audio.applyAudioSettings).Style(s.Width(184))
 		})
 
-		renderSettingsSwitchRow(locales.EchoCancellation(), "", w.settings.echoCancellation, locales.EnableEcho(), w.applyAudioSettings)
-		renderSettingsSwitchRow(locales.AutomaticGain(), locales.AutomaticGainHint(), w.settings.micLeveling, locales.EnableGain(), w.applyAudioSettings)
-		renderSettingsSwitchRow(locales.Balance(), locales.BalanceHint(), w.settings.autoLeveling, locales.EnableBalance(), w.applyAudioSettings)
+		renderSettingsSwitchRow(locales.EchoCancellation(), "", w.settings.echoCancellation, locales.EnableEcho(), w.audio.applyAudioSettings)
+		renderSettingsSwitchRow(locales.AutomaticGain(), locales.AutomaticGainHint(), w.settings.micLeveling, locales.EnableGain(), w.audio.applyAudioSettings)
+		renderSettingsSwitchRow(locales.Balance(), locales.BalanceHint(), w.settings.autoLeveling, locales.EnableBalance(), w.audio.applyAudioSettings)
 		ui.Show(func() bool { return w.settings.autoLeveling.Get() || w.settings.micLeveling.Get() }, func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 				ui.Text(locales.TargetLoudness()).Style(s.FontSize(13))
 				ui.StepSlider(w.settings.targetLUFS, storage.MinTargetLUFS, storage.MaxTargetLUFS, 1).
-					Label(locales.TargetLoudness()).OnChange(w.applyAudioSettings).Style(s.Grow(1), s.MinWidth(0))
+					Label(locales.TargetLoudness()).OnChange(w.audio.applyAudioSettings).Style(s.Grow(1), s.MinWidth(0))
 				ui.Textf("%.0f LUFS", w.settings.targetLUFS).Style(s.FontFeatures("tnum"), s.FontSize(13))
 				ui.Button(locales.RestoreDefaults()).Label(locales.ResetLoudness()).OnClick(func() {
 					w.settings.targetLUFS.Set(storage.DefaultTargetLUFS)
-					w.applyAudioSettings()
+					w.audio.applyAudioSettings()
 				})
 			})
 		})
@@ -327,7 +327,7 @@ func noiseLabel(mode string) string {
 }
 
 func (w *Window) micTestDisabledReason() string {
-	if w.audioService == nil {
+	if w.audio.service == nil {
 		return locales.AudioUnavailable()
 	}
 	var states []string
@@ -369,7 +369,7 @@ func (w *Window) renderMicMonitor() {
 		}
 		ctx, cancel := context.WithCancel(w.ctx)
 		ui.OnCleanup(cancel)
-		svc := w.audioService
+		svc := w.audio.service
 		go func() {
 			err := svc.MonitorMicrophone(ctx, func(db float64) {
 				w.dispatch(func() {
@@ -520,7 +520,7 @@ func (w *Window) renderVolumeSlider(label string, volume *ui.Signal[float64]) {
 			ui.Spacer()
 			ui.Text(func() string { return gainLabel(volume.Get()) }).Style(s.FontSize(11.5), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 		})
-		ui.StepSlider(volume, muteDB, storage.MaxGainDB, 1).Label(label).OnChange(w.applyAudioSettings).Style(s.Width(s.Fill))
+		ui.StepSlider(volume, muteDB, storage.MaxGainDB, 1).Label(label).OnChange(w.audio.applyAudioSettings).Style(s.Width(s.Fill))
 	})
 }
 
@@ -528,7 +528,7 @@ func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
 	sel := ui.SelectBase(device.selectedID)
 	sel.Trigger.
 		Label(label).
-		OnChange(w.applyAudioSettings).
+		OnChange(w.audio.applyAudioSettings).
 		Style(
 			s.Width(s.Fill),
 			s.Height(36),

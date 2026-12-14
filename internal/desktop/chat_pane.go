@@ -50,7 +50,7 @@ func (w *Window) renderMainWorkspace() ui.Element {
 		s.Height(s.Fill),
 		s.Align(s.Stretch),
 	).Children(func() {
-		ui.Show(func() bool { return !w.video.expanded.Get() }, w.renderUnifiedToolbar)
+		ui.Show(func() bool { return !w.live.expanded.Get() }, w.renderUnifiedToolbar)
 
 		ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0), s.Background(colorContentBg)).Children(func() {
 			ui.DynamicOn(w.workspaceMode, func(m workspaceMode) {
@@ -112,15 +112,15 @@ func (w *Window) renderAppAudioPopover() {
 			ui.Text(locales.ShareAppAudio()).Style(s.FontSize(13), s.FontWeight(s.Semibold))
 			ui.Spacer()
 			ui.Button(locales.Refresh()).
-				Disabled(w.appAudio.loading).
-				OnClick(w.refreshAppAudioList).
+				Disabled(w.audio.appAudio.loading).
+				OnClick(w.audio.refreshAppAudioList).
 				Style(s.FontSize(12), s.Padding(4, 8))
 		})
 
 		ui.Dynamic(func() {
-			loading := w.appAudio.loading.Get()
-			loadErr := w.appAudio.loadError.Get()
-			apps := w.appAudio.apps.Get()
+			loading := w.audio.appAudio.loading.Get()
+			loadErr := w.audio.appAudio.loadError.Get()
+			apps := w.audio.appAudio.apps.Get()
 
 			if loading && len(apps) == 0 {
 				ui.Text(locales.FindingApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
@@ -137,10 +137,10 @@ func (w *Window) renderAppAudioPopover() {
 
 			ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(200)).Children(func() {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(3), s.Align(s.Stretch)).Children(func() {
-					ui.For(w.appAudio.apps, func(app audioengine.AudioApp) string { return app.ID }, func(app audioengine.AudioApp) {
-						selected := func() bool { return w.appAudio.activeID.Get() == app.ID }
+					ui.For(w.audio.appAudio.apps, func(app audioengine.AudioApp) string { return app.ID }, func(app audioengine.AudioApp) {
+						selected := func() bool { return w.audio.appAudio.activeID.Get() == app.ID }
 						disabled := func() bool {
-							if w.appAudio.busy.Get() {
+							if w.audio.appAudio.busy.Get() {
 								return true
 							}
 							return w.snapshot.Get().Status != ts.StatusConnected && !selected()
@@ -149,7 +149,7 @@ func (w *Window) renderAppAudioPopover() {
 						ui.Button("").
 							Label(app.Name).
 							Disabled(disabled).
-							OnClick(func() { w.selectAppAudio(app) }).
+							OnClick(func() { w.audio.selectAppAudio(app) }).
 							Style(
 								s.Width(s.Fill),
 								s.Padding(6, 8),
@@ -189,27 +189,27 @@ func (w *Window) renderAppAudioPopover() {
 				ui.Text(locales.AppVolume()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				ui.Spacer()
 				ui.Text(func() string {
-					return fmt.Sprintf("%d%%", int(math.Round(w.appAudio.volume.Get()*100)))
+					return fmt.Sprintf("%d%%", int(math.Round(w.audio.appAudio.volume.Get()*100)))
 				}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 			})
-			ui.Slider(w.appAudio.volume, 0, 1).
+			ui.Slider(w.audio.appAudio.volume, 0, 1).
 				Label(locales.AppVolume()).
-				OnChange(w.applyAudioSettings).
+				OnChange(w.audio.applyAudioSettings).
 				Style(s.Width(s.Fill))
 		})
 
 		ui.Show(func() bool { return w.snapshot.Get().Status != ts.StatusConnected }, func() {
 			ui.Text(locales.ConnectToShare()).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
 		}, func() {
-			ui.Show(func() bool { return w.outgoingMuted() && w.appAudio.activeID.Get() != "" }, func() {
+			ui.Show(func() bool { return w.outgoingMuted() && w.audio.appAudio.activeID.Get() != "" }, func() {
 				ui.Text(locales.ShareMuteHint()).Style(s.FontSize(11), s.TextColor(s.Palette.Warning))
 			})
 		})
 
-		ui.Show(func() bool { return w.appAudio.activeID.Get() != "" }, func() {
+		ui.Show(func() bool { return w.audio.appAudio.activeID.Get() != "" }, func() {
 			ui.Button(locales.StopSharing()).
-				Disabled(w.appAudio.busy).
-				OnClick(w.stopAppAudio).
+				Disabled(w.audio.appAudio.busy).
+				OnClick(w.audio.stopAppAudio).
 				Style(s.Width(s.Fill))
 		})
 	})

@@ -15,8 +15,6 @@ import (
 	"github.com/pion/logging"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
-
-	"teamspeak-client/locales"
 )
 
 func videoCodec(codec string) webrtc.RTPCodecCapability {
@@ -119,11 +117,9 @@ func (log DebugLog) candidate(direction string, c stream.IceCandidate) {
 	log.printf("%s ICE %s", direction, raw)
 }
 
-var activePeers atomic.Int64
-
-func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer *stream.Peer, local <-chan stream.IceCandidate) error {
-	activePeers.Add(1)
-	defer activePeers.Add(-1)
+func (m *Manager) signal(log DebugLog, ctx context.Context, pc *webrtc.PeerConnection, peer *stream.Peer, local <-chan stream.IceCandidate) error {
+	m.activePeers.Add(1)
+	defer m.activePeers.Add(-1)
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	deadline := time.NewTimer(30 * time.Second)
@@ -139,7 +135,7 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 				}
 			}
 		case webrtc.PeerConnectionStateFailed:
-			cancel(errors.New(locales.P2pFailed()))
+			cancel(ErrP2pFailed)
 		}
 	}
 	pc.OnConnectionStateChange(observe)
@@ -192,9 +188,9 @@ func (log DebugLog) signal(ctx context.Context, pc *webrtc.PeerConnection, peer 
 			if pc.ConnectionState() != webrtc.PeerConnectionStateConnected {
 				log.printf("timeout after 30s: signaling=%s gathering=%s ice=%s peer=%s", pc.SignalingState(), pc.ICEGatheringState(), pc.ICEConnectionState(), pc.ConnectionState())
 				if pc.RemoteDescription() == nil {
-					return errors.New(locales.SdpTimeout())
+					return ErrSdpTimeout
 				}
-				return errors.New(locales.P2pTimeout())
+				return ErrP2pTimeout
 			}
 		case c := <-local:
 			log.candidate("send", c)
@@ -268,7 +264,7 @@ func (log DebugLog) offer(pc *webrtc.PeerConnection, video *peerVideo, audio *we
 	return pc.CreateOffer(nil)
 }
 
-func (log DebugLog) serve(ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP) error {
+func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pc, err := log.connection(video.codecs)
@@ -291,7 +287,7 @@ func (log DebugLog) serve(ctx context.Context, req *stream.JoinRequest, video *p
 	}
 	log.printf("offer accepted by server")
 	defer log.closePeer(peer.Peer)
-	return log.signal(ctx, pc, peer.Peer, local)
+	return m.signal(log, ctx, pc, peer.Peer, local)
 }
 
 type Playback interface {
@@ -299,13 +295,13 @@ type Playback interface {
 	EndStream(id uint64)
 }
 
-func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info, settings Settings, audio Playback) (result error) {
+func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info, settings Settings, audio Playback) (result error) {
 	log := d.Debug.peer(info.ID, info.ClientID)
 	defer func() {
 		d.pending.Store(nil)
 		log.failure("watch", result)
 	}()
-	opts, err := ProbeContext(ctx, settings)
+	opts, err := d.manager.ProbeContext(ctx, settings)
 	if err != nil {
 		return err
 	}
@@ -318,7 +314,7 @@ func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 		}
 	}
 	if len(codecs) == 0 {
-		return errors.New(locales.NoDecoder())
+		return ErrNoDecoder
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -381,7 +377,7 @@ func (d *Display) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 			cancel(err)
 		}
 	})
-	return log.signal(ctx, pc, view.Peer, local)
+	return d.manager.signal(log, ctx, pc, view.Peer, local)
 }
 
 func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
@@ -409,7 +405,7 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 		}
 	}
 	if !hasVideo {
-		return "", errors.New(locales.NoCompatibleVideo())
+		return "", ErrNoCompatibleVideo
 	}
 	if err := pc.SetLocalDescription(desc); err != nil {
 		return "", err
@@ -422,13 +418,13 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 	return string(wire), err
 }
 
-func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
+func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
 	defer d.pending.Store(nil)
 	if len(decoders) == 0 {
-		return errors.New(locales.NoVideoDecoder(codec))
+		return &CodecError{Codec: codec, Decoder: true}
 	}
 
-	wp, err := spawnWorker(nil, "watch-"+codec)
+	wp, err := d.manager.spawnWorker(nil, "watch-"+codec)
 	if err != nil {
 		return err
 	}
@@ -498,7 +494,7 @@ func (d *Display) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 			case msgLog:
 				d.Debug.printf("%s", string(payload))
 			case msgError:
-				workerErr <- errors.New(string(payload))
+				workerErr <- workerError(string(payload))
 				return
 			}
 		}

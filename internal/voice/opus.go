@@ -1,0 +1,182 @@
+package voice
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"time"
+
+	"github.com/egoist/mygo/native"
+	ts "github.com/honeybbq/teamspeak-go"
+	tsclient "github.com/honeybbq/teamspeak-go/client"
+
+	"teamspeak-client/internal/audioengine"
+)
+
+func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
+	key := uint64(id) << 1
+	if whisper {
+		key |= 1
+	}
+	return key
+}
+
+func (p *Pipeline) SetMemberGains(session uint64, gains map[ts.ClientID]audioengine.SpeakerGain) {
+	p.mu.Lock()
+	p.gainSession, p.memberGains = session, gains
+	p.mu.Unlock()
+}
+
+func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
+	rx, err := transport.OpenVoiceReceiver(tsclient.VoiceReceiverOptions{})
+	if err != nil {
+		p.emitError(err)
+		return
+	}
+	defer func() { _ = rx.Close() }()
+
+	rxStart := time.Now()
+	var lastSession uint64
+	var hasSession bool
+	var pkt tsclient.VoicePacket
+	var writeFailed bool
+
+	for {
+		if err := rx.Read(ctx, &pkt); err != nil {
+			if ctx.Err() == nil {
+				p.emitError(err)
+			}
+			return
+		}
+
+		if hasSession && pkt.Session != lastSession {
+			p.emitError(p.engine.ResetSpeakers())
+			p.mu.Lock()
+			clear(p.speakingLastAt)
+			p.selfID = transport.ClientID()
+			cb, active := p.nextSpeakingSnapshotLocked()
+			p.mu.Unlock()
+			p.deliverSpeaking(cb, active)
+		}
+		lastSession = pkt.Session
+		hasSession = true
+
+		arrivalUs := time.Since(rxStart).Microseconds()
+		if !pkt.ReceivedAt.IsZero() {
+			arrivalUs = pkt.ReceivedAt.Sub(rxStart).Microseconds()
+		}
+		trackKey := speakerTrackKey(pkt.ClientID, pkt.Whisper)
+
+		if len(pkt.Data) != 0 && pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
+			continue
+		}
+		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
+			p.mu.Lock()
+			gain, ok := p.memberGains[pkt.ClientID]
+			if !ok || p.gainSession != pkt.Session {
+				gain = audioengine.SpeakerGain{Volume: 1}
+			}
+			p.mu.Unlock()
+			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, pkt.Data)
+			if err != nil && !writeFailed {
+				p.emitError(err)
+			}
+			writeFailed = err != nil
+		}
+		if len(pkt.Data) == 0 {
+			p.markRemoteStopped(pkt.ClientID)
+		} else {
+			p.markRemoteSpeaking(pkt.ClientID)
+		}
+	}
+}
+
+func readCapture(ctx context.Context, poll func(*native.Buffer) (int, error), buf *native.Buffer) (int, error) {
+	for ctx.Err() == nil {
+		n, err := poll(buf)
+		if n >= 0 || err != nil {
+			return n, err
+		}
+	}
+	return 0, ctx.Err()
+}
+
+func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
+	// RNNoise caches FFT plans per thread. Keep synchronous native reads on one thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	sharedBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
+	var speaking, sendFailed bool
+	codec := ts.CodecOpusVoice
+
+	stopSpeech := func() {
+		if !speaking {
+			return
+		}
+		speaking = false
+		err := transport.SendVoiceEncrypted(nil, codec)
+		p.setSelfSpeaking(false)
+		if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
+			p.emitError(err)
+		}
+	}
+	defer stopSpeech()
+
+	for {
+		nBytes, err := readCapture(ctx, p.engine.PollCaptureOpus, sharedBuf)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			p.emitError(err)
+			return
+		}
+
+		if nBytes <= 0 {
+			stopSpeech()
+			continue
+		}
+		if nBytes > audioengine.MaxOpusFrameBytes {
+			p.emitError(fmt.Errorf("encoded opus frame exceeds payload limit: %d > %d", nBytes, audioengine.MaxOpusFrameBytes))
+			continue
+		}
+
+		p.refreshSelfID(transport.ClientID())
+		frame := sharedBuf.Bytes()[:nBytes]
+		// The Opus TOC stereo bit describes this exact frame, including share transitions.
+		codec = ts.CodecOpusVoice
+		if frame[0]&0x04 != 0 {
+			codec = ts.CodecOpusMusic
+		}
+		p.sendMu.Lock()
+		if p.micMuted || ctx.Err() != nil {
+			p.sendMu.Unlock()
+			stopSpeech()
+			continue
+		}
+		err = transport.SendVoiceEncrypted(frame, codec)
+		p.sendMu.Unlock()
+		if err != nil {
+			if !sendFailed && !errors.Is(err, ts.ErrNotConnected) {
+				p.emitError(err)
+			}
+			sendFailed = true
+			stopSpeech()
+			continue
+		}
+		sendFailed = false
+		if !speaking {
+			speaking = true
+			p.setSelfSpeaking(true)
+		}
+	}
+}
+
+// Stream tracks use keys above the TeamSpeak client ID range. Playback shares
+// the output mixer and echo reference, never the microphone encoder.
+func (p *Pipeline) PlayStream(id uint64, seq uint16, arrival int64, gain float64, data []byte) error {
+	return p.engine.WriteSpeakerOpus(id, seq, arrival, audioengine.SpeakerGain{Volume: gain}, data)
+}
+
+func (p *Pipeline) EndStream(id uint64) { _ = p.engine.RemoveSpeaker(id) }

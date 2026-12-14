@@ -4,23 +4,29 @@ use std::time::{Duration, SystemTime};
 use opus2::{Channels, packet};
 
 use crate::codec::{VoiceDecoder, has_fec};
+use crate::dsp::PLAYBACK_TARGET_RING_SAMPLES;
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::jitter::{AdaptiveJitterBuffer, MAX_RECV_OPUS_BYTES, PopAction, PushOutcome};
 use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, MAX_GAIN_DB, MIN_GAIN_DB, SpeakerLeveler};
-use crate::mygo::{SpeakerGain, SpeakerLevel};
+use crate::state::{MixerEvent, SharedState, SpeakerGain, SpeakerLevel};
+use ringbuf::{
+    HeapProd,
+    traits::{Observer, Producer},
+};
+use std::sync::{
+    Arc,
+    atomic::Ordering,
+    mpsc::{Receiver, RecvTimeoutError},
+};
+
+const PLAYBACK_CHUNK_SAMPLES: usize = 480; // 10ms chunk at 48kHz
+
 use crate::stats::AtomicStats;
 
 const MAX_PCM_QUEUE_SAMPLES: usize = FRAME_SAMPLES * 12;
 pub const TRACK_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const IDLE_PRUNE_SAMPLES: usize =
     TARGET_SAMPLE_RATE as usize * TRACK_IDLE_TIMEOUT.as_secs() as usize;
-
-impl SpeakerGain {
-    pub const UNITY: Self = Self {
-        volume: 1.0,
-        level_key: 0,
-    };
-}
 
 struct SpeakerTrack {
     pcm_queue: VecDeque<[f32; 2]>,
@@ -420,6 +426,111 @@ impl SpeakerMixer {
     }
 }
 
+/// Runs the dedicated non-RT playback DSP worker thread that owns `SpeakerMixer` exclusively
+/// and feeds the CPAL playback callback through a lock-free SPSC ring buffer.
+pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
+    let mut mixer = SpeakerMixer::new();
+    let mut sink: Option<HeapProd<[f32; 2]>> = None;
+    let mut mix_buf = [[0.0; 2]; PLAYBACK_CHUNK_SAMPLES];
+
+    let apply_event =
+        |ev: MixerEvent, mixer: &mut SpeakerMixer, sink: &mut Option<HeapProd<[f32; 2]>>| -> bool {
+            match ev {
+                MixerEvent::Opus {
+                    speaker_key,
+                    seq,
+                    arrival_us,
+                    gain,
+                    packet,
+                } => {
+                    if sink.is_some() {
+                        mixer.push_opus(speaker_key, seq, arrival_us, gain, &packet, &shared.stats);
+                    }
+                }
+                MixerEvent::Pcm {
+                    speaker_key,
+                    mut samples,
+                } => {
+                    if sink.is_some() {
+                        let auto_leveling =
+                            speaker_key != 0 && shared.auto_leveling.load(Ordering::Relaxed);
+                        mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
+                    }
+                }
+                MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
+                MixerEvent::RestoreSpeakerLevels(levels) => mixer.restore_speaker_levels(levels),
+                MixerEvent::SpeakerLevels(reply) => {
+                    let _ = reply.send(mixer.speaker_levels());
+                }
+                MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
+                MixerEvent::ResetAll => mixer.clear(),
+                MixerEvent::AttachSink(prod) => {
+                    *sink = Some(prod);
+                    shared.playback_active.store(false, Ordering::Relaxed);
+                }
+                MixerEvent::DetachSink => {
+                    *sink = None;
+                    mixer.clear();
+                    shared.playback_active.store(false, Ordering::Relaxed);
+                }
+                MixerEvent::Shutdown => return false,
+            }
+            true
+        };
+
+    loop {
+        while let Ok(ev) = rx.try_recv() {
+            if !apply_event(ev, &mut mixer, &mut sink) {
+                return;
+            }
+        }
+
+        if let Some(prod) = sink.as_mut() {
+            while !mixer.is_idle()
+                && prod.occupied_len() < PLAYBACK_TARGET_RING_SAMPLES
+                && prod.vacant_len() >= PLAYBACK_CHUNK_SAMPLES
+            {
+                let muted = shared.output_muted.load(Ordering::Relaxed);
+                let auto_leveling = shared.auto_leveling.load(Ordering::Relaxed);
+                let out_vol = shared.output_volume();
+                let produced =
+                    mixer.mix_into(&mut mix_buf, muted, auto_leveling, out_vol, &shared.stats);
+                if produced {
+                    let _ = prod.push_slice(&mix_buf);
+                } else {
+                    break;
+                }
+            }
+            shared
+                .playback_active
+                .store(!mixer.is_idle(), Ordering::Relaxed);
+        }
+
+        let idle = !mixer.has_pending();
+        if idle && shared.stats.enabled() {
+            shared.stats.set_playback_metrics(0, None);
+        }
+        // Once every speaker is silent, mix_into no longer advances the idle timers.
+        let event = if !idle {
+            rx.recv_timeout(Duration::from_millis(2))
+        } else if mixer.has_tracks() {
+            rx.recv_timeout(TRACK_IDLE_TIMEOUT)
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match event {
+            Ok(ev) => {
+                if !apply_event(ev, &mut mixer, &mut sink) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) if idle => mixer.clear_tracks(),
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,14 +653,7 @@ mod tests {
             };
             let mut out = [[0.0; 2]; FRAME_SAMPLES];
             for (idx, packet) in packets[..frames].iter().enumerate() {
-                mixer.push_opus(
-                    track,
-                    idx as u16,
-                    idx as i64 * 20_000,
-                    gain.clone(),
-                    packet,
-                    &stats,
-                );
+                mixer.push_opus(track, idx as u16, idx as i64 * 20_000, gain, packet, &stats);
                 mixer.mix_into(&mut out, false, true, 1.0, &stats);
             }
             assert!(out.as_flattened().iter().any(|&s| s != 0.0));

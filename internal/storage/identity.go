@@ -14,8 +14,6 @@ import (
 	"strings"
 
 	"github.com/honeybbq/teamspeak-go/identity"
-
-	"teamspeak-client/locales"
 )
 
 type Identity struct {
@@ -119,12 +117,12 @@ func (i Identity) TeamSpeakKey() (string, error) {
 	return offset + "V" + base64.StdEncoding.EncodeToString(raw), nil
 }
 
-func ImportIdentity(path string) (Identity, error) {
+func ImportIdentity(path, defaultName string) (Identity, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Identity{}, err
 	}
-	result := Identity{ID: NewID(), Name: locales.ImportedIdentity()}
+	result := Identity{ID: NewID(), Name: defaultName}
 	value := strings.TrimSpace(string(data))
 	for line := range strings.Lines(value) {
 		key, v, ok := strings.Cut(strings.TrimSpace(line), "=")

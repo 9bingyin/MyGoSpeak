@@ -15,6 +15,28 @@ import (
 	"github.com/honeybbq/teamspeak-go/identity"
 )
 
+func TestSessionAccountPolicyCanReadSession(t *testing.T) {
+	type provider struct {
+		ProfileProvider
+		data []byte
+	}
+	s := NewSession(nil)
+	s.lastParams = ConnectParams{BookmarkID: "saved", Address: "server.local"}
+	account := &AccountProfile{ProfileProvider: provider{data: []byte{1}}}
+	s.account, s.shareAccount = account, true
+	s.SetAccount(account, func(id, address string) (bool, bool) {
+		_ = s.Snapshot()
+		return id != "saved" || address != "server.local", true
+	})
+	if !s.shareAccount {
+		t.Fatal("unchanged provider was revoked")
+	}
+	s.SetAccount(&AccountProfile{ProfileProvider: provider{data: []byte{2}}}, nil)
+	if s.shareAccount {
+		t.Fatal("changing providers must revoke sharing until the next handshake")
+	}
+}
+
 func TestSessionValidationAndErrorsAreEnglishOrRawSDK(t *testing.T) {
 	sess := NewSession(nil)
 	ctx := context.Background()
@@ -535,7 +557,7 @@ func TestSessionRepeatedConnectionLoss(t *testing.T) {
 	s := NewSession(vc)
 	s.speaking = map[ts.ClientID]bool{5: true}
 	s.handleDisconnected(nil, s.generation, tsclient.DisconnectedEvent{WillReconnect: true, Err: errors.New("network lost")})
-	s.appendConnectLog(s.generation, "retry 1")
+	s.logs.append(s.generation, "retry 1")
 	s.handleDisconnected(nil, s.generation, tsclient.DisconnectedEvent{WillReconnect: true, Err: context.DeadlineExceeded})
 	snap := s.Snapshot()
 	if !snap.Reconnecting || len(snap.Speaking) != 0 || !slices.Contains(vc.events, "detach") {

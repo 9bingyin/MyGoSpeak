@@ -56,7 +56,7 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 			return locales.SelectSource()
 		}).Style(s.FontWeight(s.Semibold), s.FontSize(18))
 		ui.Spacer()
-		ui.ButtonBase().Label(locales.CloseStreamSettings()).OnClick(func() { w.video.picker.Set(nil) }).Children(func() { ui.Icon(iconClose).Style(s.FontSize(18)) })
+		ui.ButtonBase().Label(locales.CloseStreamSettings()).OnClick(func() { w.live.picker.Set(nil) }).Children(func() { ui.Icon(iconClose).Style(s.FontSize(18)) })
 	})
 	ui.Box().Style(s.AlignSelf(s.Center), s.Width(288), s.Height(162), s.Radius(10), s.Overflow(s.Clip), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 		ui.DynamicOn(p.selected.Get, func(src *live.Source) {
@@ -64,7 +64,7 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 				ui.Text(locales.PreviewHint()).Style(s.FontSize(13), s.TextColor(s.Hex("#b8baca")))
 				return
 			}
-			var display live.Display
+			display := liveDisplay{Session: w.live.manager.NewSession()}
 			active := ui.Current().WindowActive()
 			hidden := ui.Current().WindowHidden()
 			ui.Watch(func() bool { return active.Get() && !hidden.Get() && !p.starting.Get() }, func(on, _ bool) {
@@ -84,7 +84,7 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 					if ctx.Err() != nil {
 						return
 					}
-					var preview live.Previewer
+					preview := w.live.manager.NewPreviewer()
 					defer preview.Close()
 					err := preview.Show(ctx, *src, false, display.SetPreview)
 					if err != nil && ctx.Err() == nil {
@@ -107,7 +107,7 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 			})
 		})
 		ui.Row().Style(s.Align(s.Center), s.Width(s.Fill)).Children(func() {
-			ui.Button(locales.Cancel()).OnClick(func() { w.video.picker.Set(nil) })
+			ui.Button(locales.Cancel()).OnClick(func() { w.live.picker.Set(nil) })
 			ui.Spacer()
 			ui.PrimaryButton(locales.Next()).Disabled(func() bool { return p.selected.Get() == nil }).OnClick(func() { p.configure.Set(true) })
 		})
@@ -125,7 +125,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 			ui.Text(locales.NoSources()).Style(s.TextColor(s.Palette.TextMuted))
 			return
 		}
-		var thumbnails live.Previewer
+		thumbnails := w.live.manager.NewPreviewer()
 		ui.OnCleanup(func() { go thumbnails.Close() })
 		ui.Box().Style(s.Columns(s.Repeat(2, s.Fr(1))), s.Width(s.Fill), s.Gap(10)).Children(func() {
 			for i := range list {
@@ -172,7 +172,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 					ui.Text(src.Name).Style(s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(7), s.Padding(5, 8), s.Radius(6), s.SingleLine(true), s.Background(s.RGBA(0, 0, 0, 0.75)), s.TextColor(s.Hex("#ffffff")), s.FontSize(12))
 				})
 				if kind != stream.SourceCamera && !src.Minimized && src.Pick == nil {
-					w.loadThumbnail(ctx, &thumbnails, card, src, preview)
+					w.loadThumbnail(ctx, thumbnails, card, src, preview)
 				}
 			}
 		})
@@ -193,7 +193,8 @@ func (w *Window) loadThumbnail(ctx context.Context, thumbnails *live.Previewer, 
 		ctx, cancel := context.WithCancel(ctx)
 		ui.OnCleanup(cancel)
 		go func() {
-			thumbnails.Show(ctx, *src, true, func(yuv *ui.YUVImage) {
+			thumbnails.Show(ctx, *src, true, func(frame *live.Frame) {
+				yuv := yuvImage(frame)
 				w.dispatch(func() {
 					if ctx.Err() == nil {
 						bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
@@ -363,7 +364,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					<-done
 				}
 				w.dispatch(func() {
-					if w.video.picker.Peek() != p {
+					if w.live.picker.Peek() != p {
 						return
 					}
 					release := p.release
@@ -371,8 +372,8 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 						release = func() {}
 					}
 					p.release = nil
-					w.video.settings.Set(settings)
-					w.video.picker.Set(nil)
+					w.live.settings.Set(settings)
+					w.live.picker.Set(nil)
 					w.beginLive(&config, stream.Info{}, release)
 				})
 			}()
@@ -413,7 +414,7 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
 			liveRow(locales.MasterGain(), func() { liveGain(locales.StreamMaster(), master) })
 		})
-		loadLiveOptions(locales.FindingApps(), live.AudioApps, func(list []live.AudioApp) {
+		loadLiveOptions(locales.FindingApps(), w.live.manager.AudioApps, func(list []live.AudioApp) {
 			apps = make([]audioSource, 0, len(list))
 			ui.OnCleanup(func() { apps = nil })
 			for _, app := range list {

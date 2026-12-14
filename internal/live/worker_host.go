@@ -1,338 +1,20 @@
 package live
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/egoist/mygo/i18n"
-	"github.com/egoist/mygo/ui"
-
 	"teamspeak-client/internal/liveengine"
-	"teamspeak-client/locales"
 )
 
 const MediaWorkerArg = "--media-worker"
 const PreviewFPS = 30
-
-type workerProc struct {
-	previewFD uintptr
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	in        *ipcWriter
-	out       *ipcReader
-	done      chan struct{}
-	once      sync.Once
-	stderrMu  sync.Mutex
-	stderrBuf []byte
-}
-
-func spawnWorker(extraFD *os.File, label string) (*workerProc, error) {
-	return startWorker(extraFD, label, nil, nil)
-}
-
-func startWorker(extraFD *os.File, label string, preview *os.File, log DebugLog) (*workerProc, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-	cmd := exec.Command(exe, MediaWorkerArg)
-	cmd.Env = append(os.Environ(), "MYGO_LOCALE="+i18n.Locale())
-	configureWorkerCmd(cmd, extraFD)
-	var previewFD uintptr
-	if preview != nil {
-		previewFD, err = inheritPreview(cmd, preview)
-		if err != nil {
-			return nil, err
-		}
-	}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	stdout, writer, err := os.Pipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, err
-	}
-	defer writer.Close()
-	wp := &workerProc{previewFD: previewFD, cmd: cmd, stdin: stdin, stdout: stdout, in: newIPCWriter(stdin), out: newIPCReader(stdout), done: make(chan struct{})}
-	// The parent owns stdout so Wait cannot discard a short-lived child's final response.
-	cmd.Stdout = writer
-	cmd.Stderr = wp
-	if log != nil {
-		cmd.Stderr = io.MultiWriter(wp, log)
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, err
-	}
-	if err := attachWorkerProcess(cmd); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = stdout.Close()
-		_ = stdin.Close()
-		return nil, err
-	}
-	trackWorker(cmd.Process.Pid, label)
-	go func() {
-		if err := cmd.Wait(); err != nil {
-			fmt.Fprintf(wp, "\n%v", err)
-		}
-		trackWorker(cmd.Process.Pid, "")
-		close(wp.done)
-	}()
-	return wp, nil
-}
-
-func (w *workerProc) Write(p []byte) (int, error) {
-	w.stderrMu.Lock()
-	defer w.stderrMu.Unlock()
-	w.stderrBuf = append(w.stderrBuf, p...)
-	if len(w.stderrBuf) > 4096 {
-		w.stderrBuf = w.stderrBuf[len(w.stderrBuf)-4096:]
-	}
-	return len(p), nil
-}
-
-func (w *workerProc) stderrTail() string {
-	w.stderrMu.Lock()
-	defer w.stderrMu.Unlock()
-	return strings.TrimSpace(string(w.stderrBuf))
-}
-
-func (w *workerProc) exitError(err error) error {
-	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return err
-	}
-	// Wait briefly for stderr pipe to flush if the worker just crashed.
-	select {
-	case <-w.done:
-	case <-time.After(150 * time.Millisecond):
-	}
-	if detail := w.stderrTail(); detail != "" {
-		return errors.New(detail)
-	}
-	return err
-}
-
-func (w *workerProc) close() {
-	w.once.Do(func() {
-		kill := time.AfterFunc(1200*time.Millisecond, func() { _ = w.cmd.Process.Kill() })
-		defer kill.Stop()
-		_ = w.stdin.Close()
-		<-w.done
-		_ = w.stdout.Close()
-	})
-}
-
-// Probe caches results per (SoftwareOnly, DisableOpenH264) in the parent process
-// while executing the actual FFmpeg probe inside an isolated media worker subprocess.
-var probeCache struct {
-	sync.Mutex
-	items map[probeReq][3]Options
-}
-
-func Probe(s Settings) ([3]Options, error) {
-	return ProbeContext(context.Background(), s)
-}
-
-func ProbeContext(ctx context.Context, s Settings) ([3]Options, error) {
-	key := probeReq{SoftwareOnly: s.SoftwareOnly, DisableOpenH264: s.DisableOpenH264}
-	probeCache.Lock()
-	if opts, ok := probeCache.items[key]; ok {
-		probeCache.Unlock()
-		return opts, nil
-	}
-	probeCache.Unlock()
-
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	wp, err := spawnWorker(nil, "probe")
-	if err != nil {
-		return [3]Options{}, err
-	}
-	defer wp.close()
-
-	stopWatch := context.AfterFunc(ctx, wp.close)
-	defer stopWatch()
-
-	if err := wp.in.sendJSON(msgProbeReq, key); err != nil {
-		return [3]Options{}, err
-	}
-	if kind, payload, err := wp.out.recv(); err != nil {
-		if ctx.Err() != nil {
-			return [3]Options{}, ctx.Err()
-		}
-		return [3]Options{}, wp.exitError(err)
-	} else {
-		if kind != msgProbeResp {
-			return [3]Options{}, fmt.Errorf("unexpected probe response kind %d", kind)
-		}
-		var resp probeResp
-		if err := json.Unmarshal(payload, &resp); err != nil {
-			return [3]Options{}, err
-		}
-		if resp.Err != "" {
-			return [3]Options{}, errors.New(resp.Err)
-		}
-		probeCache.Lock()
-		if probeCache.items == nil {
-			probeCache.items = make(map[probeReq][3]Options)
-		}
-		probeCache.items[key] = resp.Options
-		probeCache.Unlock()
-		return resp.Options, nil
-	}
-}
-
-// AudioApps enumerates capturable applications inside a short-lived worker subprocess
-// so the main UI process never loads Liveengine/WASAPI/PulseAudio.
-func AudioApps(ctx context.Context) ([]AudioApp, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	wp, err := spawnWorker(nil, "audio-apps")
-	if err != nil {
-		return nil, err
-	}
-	defer wp.close()
-
-	stopWatch := context.AfterFunc(ctx, wp.close)
-	defer stopWatch()
-
-	if err := wp.in.sendJSON(msgAudioAppsReq, audioAppsReq{ExcludePID: uint32(os.Getpid())}); err != nil {
-		return nil, err
-	}
-	kind, payload, err := wp.out.recv()
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		return nil, wp.exitError(err)
-	}
-	if kind != msgAudioAppsResp {
-		return nil, fmt.Errorf("unexpected audio apps response kind %d", kind)
-	}
-	var resp audioAppsResp
-	if err := json.Unmarshal(payload, &resp); err != nil {
-		return nil, err
-	}
-	if resp.Err != "" {
-		return nil, errors.New(resp.Err)
-	}
-	return resp.Apps, nil
-}
-
-// A picker serializes thumbnails through one process. Cancellation retires that
-// process, so a late stop or frame cannot affect the next source.
-type Previewer struct {
-	mu     sync.Mutex
-	worker *workerProc
-}
-
-func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*ui.YUVImage)) (err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var fd *os.File
-	target := src.Target
-	if src.openFD != nil {
-		fd, target, err = src.openFD(ctx)
-		if err != nil {
-			return err
-		}
-		defer fd.Close()
-		p.resetWorkerLocked()
-		defer p.resetWorkerLocked()
-	}
-	if p.worker == nil {
-		p.worker, err = spawnWorker(fd, "preview")
-		if err != nil {
-			return err
-		}
-	}
-	wp := p.worker
-	ctx, stop := context.WithCancelCause(ctx)
-	defer stop(nil)
-	cancel := context.AfterFunc(ctx, wp.close)
-	timeout := time.AfterFunc(6*time.Second, func() { stop(context.DeadlineExceeded) })
-	defer func() {
-		if timeout != nil {
-			timeout.Stop()
-		}
-		if cause := context.Cause(ctx); cause != nil {
-			err = cause
-		}
-		if !cancel() || err != nil {
-			p.resetWorkerLocked()
-		}
-	}()
-	req := previewOpenReq{CapKind: src.CapKind, Target: target, HasExtraFD: fd != nil, One: one, MaxHeight: 480, FPS: 15}
-	if one {
-		req.MaxHeight = 270
-	}
-	if err = wp.in.sendJSON(msgPreviewOpen, req); err != nil {
-		return err
-	}
-	for {
-		var kind byte
-		var payload []byte
-		kind, payload, err = wp.out.recv()
-		if err != nil {
-			return wp.exitError(err)
-		}
-		switch kind {
-		case msgYUVFrame:
-			if timeout != nil {
-				if !timeout.Stop() {
-					return context.DeadlineExceeded
-				}
-				if isCamera(src.CapKind) && !one {
-					timeout.Reset(6 * time.Second)
-				} else {
-					timeout = nil
-				}
-			}
-			yuv, _, decodeErr := decodeYUVPayload(payload)
-			if decodeErr != nil {
-				return decodeErr
-			}
-			if ctx.Err() == nil {
-				show(yuv)
-			}
-		case msgDone:
-			return nil
-		case msgError:
-			return errors.New(string(payload))
-		}
-	}
-}
-
-func (p *Previewer) resetWorkerLocked() {
-	if p.worker != nil {
-		p.worker.close()
-		p.worker = nil
-	}
-}
-
-func (p *Previewer) Close() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.resetWorkerLocked()
-}
 
 // RunMediaWorker is the entry point for the isolated `--media-worker` child process.
 func RunMediaWorker() {
@@ -364,7 +46,7 @@ func runWorkerProbe(payload []byte, out *ipcWriter) {
 		_ = out.sendJSON(msgProbeResp, probeResp{Err: err.Error()})
 		return
 	}
-	opts, err := ProbeDirect(Settings{SoftwareOnly: req.SoftwareOnly, DisableOpenH264: req.DisableOpenH264})
+	opts, err := probeDirect(Settings{SoftwareOnly: req.SoftwareOnly, DisableOpenH264: req.DisableOpenH264})
 	resp := probeResp{Options: opts}
 	if err != nil {
 		resp.Err = err.Error()
@@ -378,12 +60,12 @@ func runWorkerAudioApps(payload []byte, out *ipcWriter) {
 		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
 		return
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
 		return
 	}
-	raw, err := eng.ListAudioApps(req.ExcludePID)
+	raw, err := eng.AudioApps(req.ExcludePID)
 	if err != nil {
 		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
 		return
@@ -396,7 +78,7 @@ func runWorkerAudioApps(payload []byte, out *ipcWriter) {
 }
 
 func runWorkerPreviewLoop(payload []byte, in *ipcReader, out *ipcWriter) {
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		out.sendError(err)
 		return
@@ -456,7 +138,7 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 			}
 			deadline = time.Time{}
 		} else if !deadline.IsZero() && time.Now().After(deadline) {
-			return errors.New(locales.NoPreview())
+			return ErrNoPreview
 		}
 		select {
 		case <-stop:
@@ -561,10 +243,10 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 			count++
 		} else if now.Sub(lastCapture) > 5*time.Second {
 			if current == nil {
-				return errors.New(locales.NoCapture())
+				return ErrNoCapture
 			}
 			if isCamera(req.CapKind) {
-				return errors.New(locales.CameraTimeout())
+				return ErrCameraTimeout
 			}
 		}
 		// A still desktop still needs a frame when a viewer requests an IDR.
@@ -593,7 +275,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		out.sendError(err)
 		return
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		out.sendError(err)
 		return
@@ -803,7 +485,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		out.sendError(err)
 		return
 	}
-	eng, err := getLocalEngine()
+	eng, err := liveengine.NewEngine()
 	if err != nil {
 		out.sendError(err)
 		return
@@ -840,7 +522,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		if cause != nil {
 			return cause
 		}
-		return errors.New(locales.NoVideoDecoder(req.Codec))
+		return &CodecError{Codec: req.Codec, Decoder: true}
 	}
 
 	defer func() {
@@ -895,7 +577,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 			sendLog("decoder=%s stalled, switching fallback", req.Decoders[decIdx-1])
 			if err == nil {
-				err = errors.New(locales.DecoderStalled())
+				err = ErrDecoderStalled
 			}
 			if err := openNext(err); err != nil {
 				out.sendError(err)
@@ -904,4 +586,17 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			_ = out.send(msgWatchNeedPLI, nil)
 		}
 	}
+}
+
+func probeDirect(s Settings) ([3]Options, error) {
+	eng, err := liveengine.NewEngine()
+	if err != nil {
+		return [3]Options{}, err
+	}
+	defer eng.Close()
+	inv, err := eng.ProbeCodecs(s.SoftwareOnly, s.DisableOpenH264)
+	if err != nil {
+		return [3]Options{}, err
+	}
+	return optionsFromInventory(inv), nil
 }

@@ -1,4 +1,4 @@
-#include "ffmpeg_shim.h"
+#include "shim.h"
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
@@ -978,6 +978,31 @@ int le_decode_mjpeg_to_bgra(
     return ok;
 }
 
-void le_free_bytes(uint8_t *ptr) {
-    free(ptr);
+#if defined(LIVEENGINE_OS_LINUX)
+void *le_yuyv_open(int w, int h, int bt709, int full_range) {
+    struct SwsContext *ctx = sws_getContext(w, h, AV_PIX_FMT_YUYV422, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+    const int *coeff = sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
+    if (ctx && sws_setColorspaceDetails(ctx, coeff, full_range, coeff, 1, 0, 1<<16, 1<<16) >= 0) return ctx;
+    sws_freeContext(ctx);
+    return NULL;
 }
+
+int le_yuyv_convert(void *ctx, const uint8_t *src, int stride, int w, int h, uint8_t **out) {
+    size_t size = (size_t)w * (size_t)h * 4;
+    uint8_t *bgra = malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    const uint8_t *planes[4] = {src};
+    int strides[4] = {stride};
+    uint8_t *dst[4] = {bgra};
+    int pitches[4] = {w * 4};
+    if (bgra && sws_scale(ctx, planes, strides, 0, h, dst, pitches) == h) {
+        *out = bgra;
+        return 0;
+    }
+    free(bgra);
+    return -1;
+}
+
+void le_yuyv_close(void *ctx) {
+    sws_freeContext(ctx);
+}
+#endif

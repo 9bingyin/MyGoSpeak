@@ -4,7 +4,7 @@ use tts::{Backends, Tts};
 
 use crate::mygo::{Error, Speech};
 
-struct SystemSpeech(Tts);
+struct Synthesizer(Tts);
 
 pub fn make_speech() -> Result<Arc<dyn Speech>, Error> {
     #[cfg(windows)]
@@ -13,12 +13,12 @@ pub fn make_speech() -> Result<Arc<dyn Speech>, Error> {
     let backend = Backends::AvFoundation;
     #[cfg(target_os = "linux")]
     let backend = Backends::SpeechDispatcher;
-    Ok(Arc::new(SystemSpeech(
+    Ok(Arc::new(Synthesizer(
         Tts::new(backend).map_err(Error::other)?,
     )))
 }
 
-impl Speech for SystemSpeech {
+impl Speech for Synthesizer {
     fn set_language(&self, language: String) -> Result<(), Error> {
         let voices = self.0.voices().map_err(Error::other)?;
         let voice = voices
