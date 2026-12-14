@@ -6,7 +6,6 @@ import (
 	"os"
 	"runtime"
 	"runtime/debug"
-	"runtime/metrics"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -118,21 +117,13 @@ func (w *Window) pollMetrics() *ui.Signal[debugSample] {
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		var gc debug.GCStats
-		memory := []metrics.Sample{
-			{Name: "/memory/classes/total:bytes"},
-			{Name: "/memory/classes/heap/objects:bytes"},
-			{Name: "/memory/classes/heap/released:bytes"},
-		}
 		for ctx.Err() == nil {
 			var next debugSample
 			next.resident, next.processDetail = processMemory(os.Getpid())
 			next.pipelines, next.peers, next.lastCleanup = live.MediaStats()
 			next.mediaEngine = live.EngineStatus()
 			next.goroutines = runtime.NumGoroutine()
-			metrics.Read(memory)
-			next.heapAlloc = memory[1].Value.Uint64()
-			next.heapReleased = memory[2].Value.Uint64()
-			next.goMemory = memory[0].Value.Uint64() - next.heapReleased
+			next.goMemory, next.heapAlloc, next.heapReleased = goMemoryUsage()
 			debug.ReadGCStats(&gc)
 			next.gcCount = gc.NumGC
 			if gc.NumGC > 0 {

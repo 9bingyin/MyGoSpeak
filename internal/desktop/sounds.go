@@ -20,33 +20,39 @@ import (
 //go:embed sounds/*.mp3
 var soundFiles embed.FS
 
-var soundList = []struct{ id, label string }{
-	{"deafen", "耳机静音"},
-	{"undeafen", "取消耳机静音"},
-	{"mute", "麦克风静音"},
-	{"unmute", "取消麦克风静音"},
-	{"reconnect", "语音连接成功"},
-	{"disconnect", "语音连接断开"},
-	{"user_join", "成员加入当前频道"},
-	{"user_leave", "成员离开当前频道"},
-	{"user_moved", "切换频道"},
-	{"message1", "收到消息"},
-	{"mention1", "收到戳一戳"},
-	{"camera_on", "摄像头开启"},
-	{"camera_off", "摄像头关闭"},
-	{"stream_started", "开始直播"},
-	{"stream_ended", "结束直播"},
-	{"stream_user_joined", "观众加入直播"},
-	{"stream_user_left", "观众离开直播"},
+// Integrated LUFS of the decoded MP3s (EBU R128, padded to at least 400 ms).
+var soundList = []struct {
+	id, label string
+	lufs      float64
+}{
+	{"deafen", "耳机静音", -17.8},
+	{"undeafen", "取消耳机静音", -16.6},
+	{"mute", "麦克风静音", -15.4},
+	{"unmute", "取消麦克风静音", -14.3},
+	{"reconnect", "语音连接成功", -15.8},
+	{"disconnect", "语音连接断开", -18.7},
+	{"user_join", "成员加入当前频道", -17.2},
+	{"user_leave", "成员离开当前频道", -17.8},
+	{"user_moved", "切换频道", -15.7},
+	{"message1", "收到消息", -18.1},
+	{"mention1", "收到戳一戳", -16.7},
+	{"camera_on", "摄像头开启", -14.5},
+	{"camera_off", "摄像头关闭", -18.2},
+	{"stream_started", "开始直播", -16.0},
+	{"stream_ended", "结束直播", -17.0},
+	{"stream_user_joined", "观众加入直播", -17.3},
+	{"stream_user_left", "观众离开直播", -18.4},
 }
 
 type soundEffects struct {
+	volume   *ui.Signal[float64]
 	disabled *ui.Set[string]
 	play     func(string)
 	lastID   string
 	lastTime time.Time
 	request  uint64
 	player   *audio.Player
+	gain     float64
 }
 
 func (fx *soundEffects) notify(id string) {
@@ -65,9 +71,19 @@ func decodeSound(id string) (*audio.Sound, error) {
 	return audio.DecodeSound(data)
 }
 
+func (fx *soundEffects) updateVolume() {
+	if fx.player != nil {
+		fx.player.SetVolume(fx.gain * fx.volume.Peek() / 100)
+	}
+}
+
 func (w *Window) playSound(id string) {
-	w.sounds.request++
-	request := w.sounds.request
+	fx := &w.sounds
+	fx.request++
+	if fx.volume.Peek() == 0 {
+		return
+	}
+	request := fx.request
 	go func() {
 		sound, err := decodeSound(id)
 		if err != nil {
@@ -75,18 +91,26 @@ func (w *Window) playSound(id string) {
 			return
 		}
 		w.dispatch(func() {
-			if request != w.sounds.request {
+			if request != fx.request || fx.volume.Peek() == 0 {
 				return
 			}
-			if w.sounds.player != nil {
-				w.sounds.player.Stop()
+			if fx.player != nil {
+				fx.player.Stop()
 			}
-			player := sound.NewPlayer().SetVolume(min(1, linearGain(w.settings.outputDB.Peek())))
-			w.sounds.player = player
+			fx.gain = 1
+			for _, effect := range soundList {
+				if effect.id == id {
+					fx.gain = linearGain(-23 - effect.lufs)
+					break
+				}
+			}
+			player := sound.NewPlayer()
+			fx.player = player
+			fx.updateVolume()
 			player.OnEnd(func() {
 				w.dispatch(func() {
-					if w.sounds.player == player {
-						w.sounds.player = nil
+					if fx.player == player {
+						fx.player = nil
 					}
 				})
 			})
@@ -137,6 +161,11 @@ func (fx *soundEffects) renderSettings() {
 		})
 	}
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
+			ui.Text("总音量").Style(s.FontSize(14), s.FontWeight(s.Medium))
+			ui.StepSlider(fx.volume, 0, 150, 1).Label("提示音音量").OnChange(fx.updateVolume).Style(s.Grow(1))
+			ui.Text(func() string { return fmt.Sprintf("%.0f%%", fx.volume.Get()) }).Style(s.Width(42), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
+		})
 		const common = 4
 		for _, sound := range soundList[:common] {
 			row(sound.id, sound.label)

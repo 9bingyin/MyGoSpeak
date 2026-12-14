@@ -27,11 +27,12 @@ type Preferences struct {
 	MicrophoneMuted    bool                    `json:"microphone_muted"`
 	SpeakerMuted       bool                    `json:"speaker_muted"`
 	ShareClientInfo    bool                    `json:"share_client_info,omitempty"`
+	SoundVolume        float64                 `json:"sound_volume"`
 	DisabledSounds     []string                `json:"disabled_sounds,omitempty"`
 }
 
 func (s *ProfileStore) LoadPreferences() (Preferences, error) {
-	var prefs Preferences
+	prefs := Preferences{SoundVolume: 100}
 	data, err := os.ReadFile(filepath.Join(filepath.Dir(s.path), "preferences.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return prefs, nil

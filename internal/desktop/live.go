@@ -280,7 +280,6 @@ func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] 
 	hidden, active := c.WindowHidden(), c.WindowActive()
 	paused := func() bool { return hidden.Get() || local && !active.Get() }
 	height := ui.NewSignal(0)
-	bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
 	interval := time.Second / 60
 	if local {
 		interval = time.Second / live.PreviewFPS
@@ -293,8 +292,12 @@ func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] 
 		d.Paused.Store(p)
 		if p {
 			d.ClearFrames()
-			return
+			height.Set(0)
 		}
+	})
+	// The bitmap borrows the YUV planes until the next frame. Drop it on pause too.
+	ui.Show(func() bool { return !paused() }, func() {
+		bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
 		var cancel func()
 		var tick func()
 		tick = func() {
@@ -306,10 +309,10 @@ func showLivePicture(d *live.Display, local bool, empty string) *ui.Signal[int] 
 		}
 		cancel = c.After(0, tick)
 		ui.OnCleanup(func() { cancel() })
+		ui.Show(func() bool { return height.Get() > 0 }, func() {
+			ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+		}, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	})
-	ui.Show(func() bool { return height.Get() > 0 }, func() {
-		ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
-	}, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	return height
 }
 
@@ -441,7 +444,7 @@ var liveControlGroup = s.Of(
 func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAudioControlConfig, dragging *ui.Signal[bool]) {
 	ui.Row().Style(
 		s.Position(s.Absolute), s.Bottom(8), s.When(w.video.expanded, s.Bottom(18)),
-		s.Width(s.Fill), s.Justify(s.Center), s.Gap(10), dialogMotion,
+		s.Width(s.Fill), s.Justify(s.Center), s.Gap(10), liveControlsMotion,
 	).Children(func() {
 		if large {
 			ui.Row().Style(liveControlGroup).Children(func() { w.renderDockAudioControl(mic) })

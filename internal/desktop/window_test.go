@@ -817,6 +817,24 @@ func TestNotificationSounds(t *testing.T) {
 	w.sounds.play = func(id string) { played = append(played, id) }
 	w.showSettings(settingsTabSounds)
 	flush()
+	if !tester.HasExactText("100%") {
+		t.Fatal("expected default sound volume of 100%")
+	}
+	if err := tester.Focus("提示音音量"); err != nil {
+		t.Fatal(err)
+	}
+	tester.Key(0, ui.KeyHome)
+	tester.Advance(300 * time.Millisecond)
+	restored, tt, render := newTestHarness(t, newFakeService(snap), store)
+	restored.showSettings(settingsTabSounds)
+	render()
+	if !tt.HasExactText("0%") {
+		t.Fatal("muted sound volume was not restored")
+	}
+	tester.Key(0, ui.KeyEnd)
+	if !tester.HasExactText("150%") {
+		t.Fatal("expected maximum sound volume of 150%")
+	}
 	for _, label := range []string{"启用麦克风静音提示音", "预览麦克风静音", "更多音效"} {
 		if err := tester.Click(label); err != nil {
 			t.Fatal(err)
@@ -1273,7 +1291,7 @@ func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
 	audio.mu.Lock()
 	audio.stats.RustHeapBytes = 7 << 20
 	audio.mu.Unlock()
-	tt.Advance(time.Second)
+	tt.Advance(3 * time.Second)
 	waitForUI(t, flush, "updated audio heap", func() bool { return tt.HasText("7.0 MiB") })
 	tt.SetWindowHidden(true)
 	tt.Advance(2 * time.Second)
@@ -2021,7 +2039,18 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	if err := tt.Click("全屏"); err != nil {
 		t.Fatal(err)
 	}
+	session.display.SetPreview(&ui.YUVImage{
+		Format: ui.NV12, Width: 16, Height: 16, Strides: [3]int{16, 16},
+		Planes: [3][]byte{make([]byte, 256), make([]byte, 128)},
+	})
+	tt.Advance(100 * time.Millisecond)
+	if !tt.HasExactText("16p") {
+		t.Fatal("missing preview frame")
+	}
 	tt.SetWindowActive(false)
+	if tt.HasExactText("16p") || session.display.FrameBytes() != 0 {
+		t.Fatal("paused preview kept the previous frame")
+	}
 	if _, ok := tt.Find("已暂停本地预览"); !ok || !session.display.Paused.Load() || ctx.Err() != nil {
 		t.Fatal("losing focus should pause only the preview")
 	}

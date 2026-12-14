@@ -15,7 +15,7 @@ import (
 )
 
 type memorySample struct {
-	resident, detail, heap, audio          uint64
+	resident, detail, managed, heap, audio uint64
 	publish, watch, preview, probe         uint64
 	logs, messages, draft, artwork, frames int
 	thumbs, files                          int
@@ -32,14 +32,23 @@ func bufferSize[T int | uint64](n T) string {
 	}
 }
 
+func goMemoryUsage() (managed, heap, released uint64) {
+	samples := []metrics.Sample{
+		{Name: "/memory/classes/total:bytes"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/memory/classes/heap/released:bytes"},
+	}
+	metrics.Read(samples)
+	released = samples[2].Value.Uint64()
+	return samples[0].Value.Uint64() - released, samples[1].Value.Uint64(), released
+}
+
 func (w *Window) renderMemory() {
 	audio := w.audioService
 	reading := ui.NewAsync(nil, func(context.Context, struct{}) (*memorySample, error) {
 		m := &memorySample{}
 		m.resident, m.detail = processMemory(os.Getpid())
-		heap := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-		metrics.Read(heap)
-		m.heap = heap[0].Value.Uint64()
+		m.managed, m.heap, _ = goMemoryUsage()
 		if audio != nil {
 			if stats, err := audio.Stats(); err == nil {
 				m.audio = stats.RustHeapBytes
@@ -64,7 +73,8 @@ func (w *Window) renderMemory() {
 		return m, nil
 	})
 	ui.Watch(reading.Get, func(_, _ *memorySample) {
-		ui.OnCleanup(ui.Current().After(time.Second, func() { ui.Refresh(reading) }))
+		// Leave MyGo's two-second idle trim time to release unused render buffers.
+		ui.OnCleanup(ui.Current().After(3*time.Second, func() { ui.Refresh(reading) }))
 	})
 	sample := ui.NewMemo(func() memorySample {
 		m := *reading.Get()
@@ -91,6 +101,7 @@ func (w *Window) renderMemory() {
 		metricPanel("主进程", func() {
 			metricRow("进程常驻", func() string { return processSize(sample.Get().resident) })
 			metricRow(processDetailLabel, func() string { return processSize(sample.Get().detail) })
+			metricRow("Go 管理内存", func() string { return processSize(sample.Get().managed) })
 			metricRow("Go 堆已用", func() string { return processSize(sample.Get().heap) })
 			metricRow("语音引擎 Rust 堆", func() string { return processSize(sample.Get().audio) })
 		})
@@ -112,5 +123,5 @@ func (w *Window) renderMemory() {
 			metricRow("直播画面 YUV", func() string { return bufferSize(sample.Get().frames) })
 		})
 	})
-	ui.Text("Go 堆包含图片和缓冲区。位图按 4 字节/像素估算，不含 GPU 纹理。语音引擎只计 Rust 分配。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+	ui.Text("主进程各项有重叠，不能相加。Go 管理内存包含堆、栈和运行时开销。图片按每像素 4 字节估算，不含 GPU 纹理。").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 }

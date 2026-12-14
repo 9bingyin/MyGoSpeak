@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
@@ -54,11 +56,13 @@ var (
 	chevronMotion = ui.Animate(&ui.Transition{Animation: quickMotion, Pose: true})
 	controlMotion = ui.Animate(&ui.Transition{Animation: quickMotion, Colors: true, Pose: true})
 
-	// Popover roots lose their children on close, so only dialogs fade out.
-	overlayTransition = ui.Animate(&ui.Transition{Animation: quickMotion, Opacity: true, Pose: true, Flip: true})
-	panelMotion       = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(4)))
-	submenuMotion     = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.X(-4)))
-	dialogMotion      = s.Of(panelMotion, s.Exit(s.Opacity(0), s.Y(4)))
+	overlayTransition  = ui.Animate(&ui.Transition{Animation: quickMotion, Opacity: true, Pose: true, Flip: true})
+	panelMotion        = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(4)))
+	submenuMotion      = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.X(-4)))
+	liveControlsMotion = s.Of(panelMotion, s.Exit(s.Opacity(0), s.Y(4)))
+
+	// Animating the dialog panel itself makes MyGo fade a window-sized layer.
+	dialogSlide = s.Of(controlMotion, s.Enter(s.Y(4)), s.Exit(s.Y(4)))
 )
 
 // Service defines the TeamSpeak session operations consumed by the desktop UI.
@@ -336,7 +340,7 @@ func NewWindow(service Service, store *storage.ProfileStore, dispatch func(func(
 	}
 
 	w.video = newVideoState()
-	w.sounds = soundEffects{disabled: ui.NewSet[string](), play: w.playSound}
+	w.sounds = soundEffects{volume: ui.NewSignal(100.0), disabled: ui.NewSet[string](), play: w.playSound}
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
 	if store != nil {
 		w.loadPreferences()
@@ -438,6 +442,14 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	ui.Effect(w.applyTheme)
+	if win := mygo.CurrentWindow(); runtime.GOOS == "windows" && win != nil {
+		ui.Watch(func() mygo.ThemeSource {
+			if c.Theme().Dark || w.video.expanded.Get() {
+				return mygo.ThemeDark
+			}
+			return mygo.ThemeLight
+		}, func(theme, _ mygo.ThemeSource) { win.SetWindowButtonsTheme(theme) })
+	}
 	w.watchVoiceProfile()
 	if w.preferencesLoaded {
 		w.watchPreferences()
@@ -456,9 +468,7 @@ func (w *Window) View() {
 		Limits(ui.SplitLimits{FirstMin: minSidebarWidth, FirstMax: maxSidebarWidth, SecondMin: minMainWorkspaceWidth}).
 		Reset(defaultSidebarWidth).
 		Collapsed(w.video.fullscreen).
-		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg),
-			s.When(func() bool { return w.zoomImage.Get() != nil }, s.Blur(2)),
-		).
+		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg)).
 		OnKey(func(ev ui.KeyEvent) bool {
 			if ev.Mods != 0 || sidebar.FocusWithin() || workspace.FocusWithin() {
 				return false
@@ -870,6 +880,7 @@ func (w *Window) loadPreferences() {
 		w.sidebarWidth.Set(max(minSidebarWidth, min(maxSidebarWidth, prefs.SidebarWidth)))
 	}
 	w.memberVolumes.Set(prefs.MemberVolumes)
+	w.sounds.volume.Set(max(0, min(150, prefs.SoundVolume)))
 	w.sounds.disabled.Replace(prefs.DisabledSounds...)
 	w.bookmarksExpanded.Set(!prefs.BookmarksCollapsed)
 	// Apply manual mute before the first connection can start capturing audio.
@@ -896,6 +907,7 @@ func (w *Window) watchPreferences() {
 			MicrophoneMuted:    w.manualMicMuted.Get(),
 			SpeakerMuted:       w.speakerMuted.Get(),
 			ShareClientInfo:    w.settings.shareClientInfo.Get(),
+			SoundVolume:        w.sounds.volume.Get(),
 			DisabledSounds:     w.sounds.disabled.Keys(),
 		}
 	}, func(next, prev storage.Preferences) {
@@ -907,7 +919,7 @@ func (w *Window) watchPreferences() {
 			w.flushPreferences = nil
 			w.notifyError("保存偏好设置失败", w.store.SavePreferences(next))
 		}
-		if next.SidebarWidth != prev.SidebarWidth || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
+		if next.SidebarWidth != prev.SidebarWidth || next.SoundVolume != prev.SoundVolume || !maps.Equal(next.MemberVolumes, prev.MemberVolumes) {
 			cancel := c.After(200*time.Millisecond, save)
 			ui.OnCleanup(cancel)
 			w.flushPreferences = save

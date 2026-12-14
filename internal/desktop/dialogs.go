@@ -12,7 +12,7 @@ import (
 
 func (w *Window) renderConnectModal() {
 	ui.Dialog(w.connectForm.open, func(panel ui.Element) {
-		panel.Label("连接服务器").Style(dialogMotion)
+		panel.Label("连接服务器")
 		canSubmit := func() bool {
 			return strings.TrimSpace(w.connectForm.address.Get()) != ""
 		}
@@ -22,7 +22,7 @@ func (w *Window) renderConnectModal() {
 			}
 		}
 
-		ui.Column().Style(s.Width(420), s.Padding(22), s.Gap(16)).Children(func() {
+		ui.Column().Style(dialogSlide, s.Width(420), s.Padding(22), s.Gap(16)).Children(func() {
 			ui.Text(func() string {
 				if w.connectForm.editingID.Get() != "" {
 					return "编辑书签"
@@ -153,8 +153,8 @@ func (w *Window) submitConnectForm() {
 
 func (w *Window) renderChannelPasswordModal() {
 	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
-		panel.Label("加入受密码保护的频道").Style(dialogMotion)
-		ui.Column().Style(s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
+		panel.Label("加入受密码保护的频道")
+		ui.Column().Style(dialogSlide, s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
 			ui.Text(func() string {
 				return "加入频道“" + w.passwordPrompt.channelName.Get() + "”"
 			}).Style(s.FontSize(17), s.FontWeight(s.Bold))

@@ -69,7 +69,7 @@ var settingsNavItems = []settingsNavItem{
 		keywords: "语音 音频 麦克风 扬声器 输入 输出 音量 调试 监听 增益 dB RNNoise DeepFilterNet 3 DFN3 WebRTC 降噪 噪音 抑制 回声 消除 抵消 平衡 响度 voice audio mic speaker LUFS",
 	},
 	{id: settingsTabVideo, group: "音频与体验", label: "视频", icon: iconCamera, keywords: "直播 屏幕共享 硬件加速 编码 解码 H264 HEVC AV1"},
-	{id: settingsTabSounds, group: "音频与体验", label: "提示音", icon: iconMusic, keywords: "音效 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"},
+	{id: settingsTabSounds, group: "音频与体验", label: "提示音", icon: iconMusic, keywords: "音效 音量 声音 通知 静音 闭麦 消息 频道 戳一戳 直播 摄像头 sound"},
 	{
 		id:       settingsTabAppearance,
 		group:    "音频与体验",
@@ -99,11 +99,11 @@ func settingsTabTitle(tab string) string {
 func (w *Window) renderSettingsDialog() {
 	ui.DialogBase(w.settings.open, func(backdrop, panel ui.Element) {
 		backdrop.Style(
-			s.Padding(44, 48),
+			s.Padding(44, 48), controlMotion,
+			s.Enter(s.Background(s.Transparent)), s.Exit(s.Background(s.Transparent)),
 			s.Background(s.RGBA(0, 0, 0, 0.55)),
 		)
 		panel.Label("设置").Style(
-			dialogMotion,
 			s.Padding(0),
 			s.Width(s.Fill),
 			s.Height(s.Fill),
@@ -116,7 +116,7 @@ func (w *Window) renderSettingsDialog() {
 			s.Overflow(s.Clip),
 		)
 
-		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), dialogSlide).Children(func() {
 			w.renderSettingsSidebar()
 			w.renderSettingsContent()
 		})
