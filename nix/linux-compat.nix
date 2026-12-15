@@ -1,4 +1,5 @@
 {
+  lib,
   stdenv,
   overrideCC,
   wrapCCWith,
@@ -48,13 +49,29 @@ in
     configureFlags = prev.configureFlags ++ [ "--disable-cli" ];
   });
   # Liveengine feeds the encoder 8-bit I420 or NV12 frames.
-  x265 = build (
-    x265.override {
-      multibitdepthSupport = false;
-      numaSupport = false;
-      cliSupport = false;
-    }
-  );
+  x265 =
+    (build (
+      x265.override {
+        multibitdepthSupport = false;
+        numaSupport = false;
+        cliSupport = false;
+      }
+    )).overrideAttrs
+      (
+        prev:
+        lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
+          # Zig's cc driver rejects GCC-style -march=armv8*/armv9* flags on aarch64.
+          postPatch = (prev.postPatch or "") + ''
+            substituteInPlace CMakeLists.txt \
+              --replace-fail '"-march=armv8-a"' '"-mcpu=generic"' \
+              --replace-fail '"-march=armv8.2-a+dotprod"' '"-mcpu=generic+dotprod"' \
+              --replace-fail '"-march=armv8.2-a+dotprod+i8mm"' '"-mcpu=generic+dotprod+i8mm"' \
+              --replace-fail '"-march=armv8.2-a+dotprod+i8mm+sve"' '"-mcpu=generic+dotprod+i8mm+sve"' \
+              --replace-fail '"-march=armv9-a+i8mm+sve2"' '"-mcpu=generic+v9a+i8mm+sve2"' \
+              --replace-fail '"-march=armv9-a+i8mm+sve2-bitperm"' '"-mcpu=generic+v9a+i8mm+sve2+sve2_bitperm"'
+          '';
+        }
+      );
   svt-av1 = (build svt-av1).overrideAttrs {
     cmakeFlags = [
       "-DSVT_AV1_LTO=OFF"

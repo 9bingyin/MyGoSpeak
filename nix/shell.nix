@@ -1,6 +1,7 @@
 {
   lib,
   stdenv,
+  apple-sdk_15 ? null,
   mkShell,
   pkg-config,
   bun,
@@ -33,21 +34,22 @@
   pipewire,
   vulkan-loader,
 }:
+let
+  inherit (stdenv.hostPlatform) isLinux isDarwin;
+in
 mkShell {
   env.CGO_ENABLED = "0";
 
-  nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [
-    pkg-config
-  ];
-
-  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [
-    alsa-lib
-    ffmpeg.dev
-    libopus
-    libva
-    libx11
-    pipewire.dev
-  ];
+  buildInputs =
+    lib.optionals isLinux [
+      alsa-lib
+      ffmpeg.dev
+      libopus
+      libva
+      libx11
+      pipewire.dev
+    ]
+    ++ lib.optional isDarwin apple-sdk_15;
 
   packages = [
     bun
@@ -61,9 +63,10 @@ mkShell {
     rustc
     rustfmt
   ]
-  ++ lib.optional stdenv.hostPlatform.isDarwin cmake;
+  ++ lib.optional isLinux pkg-config
+  ++ lib.optional isDarwin cmake;
 
-  shellHook = lib.optionalString stdenv.hostPlatform.isLinux ''
+  shellHook = lib.optionalString isLinux ''
     export LD_LIBRARY_PATH="${
       lib.makeLibraryPath [
         alsa-lib

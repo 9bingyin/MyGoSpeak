@@ -24,7 +24,7 @@
 }:
 let
   inherit (targetPkgs.stdenv) hostPlatform cc;
-  inherit (hostPlatform) isLinux isWindows;
+  inherit (hostPlatform) isLinux isWindows isDarwin;
   inherit (hostPlatform.go) GOOS GOARCH;
   inherit (lib.importJSON ../mygo.json) slug version;
   target = "${GOOS}-${GOARCH}";
@@ -36,7 +36,16 @@ let
       arm64 = "/lib/ld-linux-aarch64.so.1";
     }
     .${GOARCH};
-  threads = "-L${targetPkgs.windows.mcfgthreads}/lib";
+  winCargoTarget = hostPlatform.rust.cargoEnvVarTarget;
+  winEnvTarget = lib.toLower winCargoTarget;
+  winCC = "${cc.targetPrefix}${if cc.isClang then "clang" else "gcc"}";
+  winCXX = "${cc.targetPrefix}${if cc.isClang then "clang++" else "g++"}";
+  winAR = "${cc.bintools.targetPrefix}ar";
+  winRustFlags =
+    lib.optionalString (
+      !cc.isClang
+    ) "-L native=${targetPkgs.windows.pthreads}/lib -L native=${targetPkgs.windows.mcfgthreads}/lib "
+    + "-C link-arg=-static";
 in
 writeShellApplication {
   name = "build-${target}";
@@ -84,14 +93,23 @@ writeShellApplication {
       ]
       + ":${xorgproto}/share/pkgconfig";
   }
-  // lib.optionalAttrs isWindows {
-    CC_x86_64_pc_windows_gnu = "${cc.targetPrefix}gcc";
-    CXX_x86_64_pc_windows_gnu = "${cc.targetPrefix}g++";
-    AR_x86_64_pc_windows_gnu = "${cc.targetPrefix}ar";
-    CFLAGS_x86_64_pc_windows_gnu = threads;
-    CXXFLAGS_x86_64_pc_windows_gnu = threads;
-    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${cc.targetPrefix}gcc";
-    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=${targetPkgs.windows.pthreads}/lib -L native=${targetPkgs.windows.mcfgthreads}/lib -C link-arg=-static";
+  // lib.optionalAttrs isWindows (
+    {
+      "CC_${winEnvTarget}" = winCC;
+      "CXX_${winEnvTarget}" = winCXX;
+      "AR_${winEnvTarget}" = winAR;
+      "CARGO_TARGET_${winCargoTarget}_LINKER" = winCC;
+      "CARGO_TARGET_${winCargoTarget}_RUSTFLAGS" = winRustFlags;
+    }
+    // lib.optionalAttrs (!cc.isClang) {
+      "CFLAGS_${winEnvTarget}" = "-L${targetPkgs.windows.mcfgthreads}/lib";
+      "CXXFLAGS_${winEnvTarget}" = "-L${targetPkgs.windows.mcfgthreads}/lib";
+    }
+  )
+  // lib.optionalAttrs isDarwin {
+    # capture-system-or-process-audio requires CATapDescription APIs from macOS 14.5+.
+    DEVELOPER_DIR = "${targetPkgs.apple-sdk_15}";
+    SDKROOT = targetPkgs.apple-sdk_15.sdkroot;
   };
   text =
     lib.optionalString isLinux ''

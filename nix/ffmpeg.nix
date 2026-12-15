@@ -6,6 +6,7 @@
   symlinkJoin,
   callPackage,
   patchelf,
+  windows ? null,
 }:
 let
   inherit (stdenv.hostPlatform) isLinux isWindows isDarwin;
@@ -72,6 +73,9 @@ let
             "--enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_mf,hevc_mf,libopenh264"
             "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,h264_dxva2,hevc_dxva2"
           ]
+          ++ lib.optionals (isWindows && stdenv.cc.isClang) [
+            "--windres=${stdenv.cc.bintools}/bin/${stdenv.cc.targetPrefix}windres -I${windows.mingw_w64_headers}/include"
+          ]
           ++ lib.optionals isDarwin [
             "--install-name-dir=@loader_path"
             "--disable-autodetect"
@@ -80,9 +84,9 @@ let
             "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox"
           ];
         env =
-          prev.env
+          (prev.env or { })
           // lib.optionalAttrs isWindows {
-            NIX_CFLAGS_COMPILE = prev.env.NIX_CFLAGS_COMPILE + " -I${buildPackages.amf-headers}/include";
+            NIX_CFLAGS_COMPILE = "${prev.env.NIX_CFLAGS_COMPILE or ""} -I${buildPackages.amf-headers}/include";
           };
         # Zig's glibc stubs expose the obsolete sysctl symbol without the header.
         postPatch =

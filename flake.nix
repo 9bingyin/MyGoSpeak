@@ -27,6 +27,17 @@
         { pkgs, lib, ... }:
         let
           build = targetPkgs: lib.getExe (pkgs.callPackage ./nix/build.nix { inherit targetPkgs; });
+          winArmPkgs = pkgs.pkgsCross.mingw-ucrt-aarch64.extend (
+            _: prev: {
+              windows = prev.windows // {
+                pthreads = prev.windows.pthreads.overrideAttrs (old: {
+                  makeFlags = (old.makeFlags or [ ]) ++ [
+                    "RCFLAGS=-I${prev.windows.mingw_w64_headers}/include"
+                  ];
+                });
+              };
+            }
+          );
         in
         {
           apps = {
@@ -39,6 +50,10 @@
             windows = {
               meta.description = "Build the Windows x64 installer and portable ZIP";
               program = build pkgs.pkgsCross.mingw-msvcrt-x86_64;
+            };
+            windows-arm64 = {
+              meta.description = "Build the Windows ARM64 installer and portable ZIP";
+              program = build winArmPkgs;
             };
           };
 
