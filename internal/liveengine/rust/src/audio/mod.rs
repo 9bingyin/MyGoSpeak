@@ -8,7 +8,7 @@ use crate::{
     mygo::{LiveAudioConfig, OpusPacketInfo},
 };
 use app::{Source, start_app_source};
-use app_audio_capture::{FRAME_SAMPLES, SAMPLE_RATE, targets};
+use app_audio_capture::{FRAME_SAMPLES, SAMPLE_RATE};
 use discovery::Discovery;
 use opus2::{Application, Bitrate, Channels, Encoder};
 use ringbuf::{
@@ -152,13 +152,22 @@ impl Session {
             if cfg.apps.is_empty() {
                 return Err(LiveError::Invalid("no application audio source selected"));
             }
-            let mut targets = targets(0)?;
+            #[cfg(not(target_os = "windows"))]
+            let mut available = app_audio_capture::targets(0)?;
             for (id, gain) in cfg.apps.iter().zip(cfg.gains) {
-                let i = targets
-                    .iter()
-                    .position(|t| t.logical_id() == id)
-                    .ok_or_else(|| app_audio_capture::CaptureError::AppNotFound(id.to_owned()))?;
-                sources.push(start_app_source(targets.swap_remove(i), gain as f32)?);
+                #[cfg(target_os = "windows")]
+                let target = app_audio_capture::windows_app_target(id)?;
+                #[cfg(not(target_os = "windows"))]
+                let target = {
+                    let i = available
+                        .iter()
+                        .position(|t| t.logical_id() == id)
+                        .ok_or_else(|| {
+                            app_audio_capture::CaptureError::AppNotFound(id.to_owned())
+                        })?;
+                    available.swap_remove(i)
+                };
+                sources.push(start_app_source(target, gain as f32)?);
             }
         }
 

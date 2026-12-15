@@ -15,6 +15,8 @@ import (
 
 	"maps"
 	"runtime/debug"
+
+	"github.com/honeybbq/teamspeak-go/stream"
 )
 
 type Manager struct {
@@ -229,7 +231,7 @@ func (m *Manager) ProbeContext(ctx context.Context, s Settings) ([3]Options, err
 
 // AudioApps enumerates capturable applications inside a short-lived worker subprocess
 // so the main UI process never loads Liveengine/WASAPI/PulseAudio.
-func (m *Manager) AudioApps(ctx context.Context) ([]AudioApp, error) {
+func (m *Manager) AudioApps(ctx context.Context, src Source) ([]AudioApp, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	wp, err := m.spawnWorker(nil, "audio-apps")
@@ -260,6 +262,9 @@ func (m *Manager) AudioApps(ctx context.Context) ([]AudioApp, error) {
 	}
 	if resp.Err != "" {
 		return nil, errors.New(resp.Err)
+	}
+	if src.Kind == stream.SourceWindow {
+		return recommendWindowAudio(src, resp.Apps), nil
 	}
 	return resp.Apps, nil
 }

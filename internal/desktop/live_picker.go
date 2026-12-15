@@ -298,7 +298,9 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					})
 				}
 			})
-			getAudio = w.renderLiveAudio(src)
+			getAudio = renderLiveAudio(src.Kind, func(ctx context.Context) ([]live.AudioApp, error) {
+				return w.live.manager.AudioApps(ctx, src)
+			})
 			liveRow(locales.Access(), func() {
 				liveChoice(privacy, locales.Access(), [2]string{locales.Public(), locales.Approval()}, [2]*ui.SVG{iconGlobe, iconLock})
 			})
@@ -392,10 +394,10 @@ func liveGain(label string, db *ui.Signal[float64]) {
 	ui.StepSlider(db, muteDB, 12, 1).Label(label).Style(s.Width(130))
 }
 
-func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) {
+func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.AudioApp, error)) func() (live.AudioMix, error) {
 	enabled := ui.NewSignal(true)
 	initialMode := 0
-	if src.Kind == stream.SourceScreen {
+	if kind == stream.SourceScreen {
 		initialMode = 1
 	}
 	mode := ui.NewSignal(initialMode)
@@ -414,32 +416,58 @@ func (w *Window) renderLiveAudio(src live.Source) func() (live.AudioMix, error) 
 		ui.Box().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
 			liveRow(locales.MasterGain(), func() { liveGain(locales.StreamMaster(), master) })
 		})
-		loadLiveOptions(locales.FindingApps(), w.live.manager.AudioApps, func(list []live.AudioApp) {
-			apps = make([]audioSource, 0, len(list))
-			ui.OnCleanup(func() { apps = nil })
+		var refresh func()
+		var previous map[string]audioSource
+		var revision uint64
+		edited := false
+		refresh = loadLiveOptions(locales.FindingApps(), fetch, func(list []live.AudioApp) {
+			revision++
+			current := revision
+			ui.OnCleanup(func() {
+				if revision == current {
+					apps = nil
+				}
+			})
+			rows := make([]audioSource, 0, len(list))
+			byID := make(map[string]audioSource, len(list))
 			for _, app := range list {
-				match := src.Kind == stream.SourceWindow && src.PID != 0 && src.PID == app.PID
-				apps = append(apps, audioSource{app, ui.NewSignal(match), ui.NewSignal(0.0)})
+				row, found := previous[app.ID]
+				row.app = app
+				if !found {
+					row.db = ui.NewSignal(0.0)
+				}
+				if !found || !edited {
+					row.selected = ui.NewSignal(app.Recommended && !edited)
+				}
+				byID[app.ID] = row
+				rows = append(rows, row)
 			}
-			ui.Show(func() bool { return mode.Get() == 0 || runtime.GOOS != "windows" }, func() {
-				ui.Show(func() bool {
-					return mode.Get() == 0 && !slices.ContainsFunc(apps, func(a audioSource) bool { return a.selected.Get() })
-				}, func() {
-					ui.Text(locales.ChooseApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			apps, previous = rows, byID
+			ui.Show(func() bool { return mode.Get() == 0 }, func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Show(func() bool {
+						return !slices.ContainsFunc(rows, func(a audioSource) bool { return a.selected.Get() })
+					}, func() {
+						ui.Text(locales.ChooseApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
+					ui.Spacer()
+					ui.Button(locales.Refresh()).OnClick(refresh)
 				})
-				if len(apps) == 0 {
+			})
+			ui.Show(func() bool { return mode.Get() == 0 || runtime.GOOS != "windows" }, func() {
+				if len(rows) == 0 {
 					return
 				}
 				ui.Divider()
 				ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(128)).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
-						for _, row := range apps {
+						for _, row := range rows {
 							ui.Row().Style(
 								s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.Height(32), s.Radius(6),
 								s.Hover(s.Background(colorRowSelectFill)),
 							).Children(func() {
 								ui.Show(func() bool { return mode.Get() == 0 }, func() {
-									ui.Checkbox(row.selected, row.app.Name).Style(s.FontSize(13), s.Width(0), s.Grow(1), s.Overflow(s.Clip))
+									ui.Checkbox(row.selected, row.app.Name).OnChange(func() { edited = true }).Style(s.FontSize(13), s.Width(0), s.Grow(1), s.Overflow(s.Clip))
 								}, func() {
 									ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
 								})

@@ -48,7 +48,7 @@ func backendName(name string) string {
 	return locales.Ffmpeg(name)
 }
 
-func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, error), show func(T)) {
+func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, error), show func(T)) func() {
 	data := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (T, error) { return fetch(ctx) })
 	message := func(text string) { ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) }
 	ui.Errored(func(err error, _ func()) { message(errorText(err)) }, func() {
@@ -56,6 +56,7 @@ func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, erro
 			ui.Dynamic(func() { show(data.Get()) })
 		})
 	})
+	return func() { ui.Refresh(data) }
 }
 
 func (w *Window) renderLiveSettings() {

@@ -3,6 +3,7 @@ package live
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"sync"
 	"unsafe"
 
@@ -77,4 +78,50 @@ func Sources(kind stream.Source) ([]Source, error) {
 		_, _, _ = user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0)
 	}
 	return windowsFound, nil
+}
+
+func recommendWindowAudio(src Source, apps []AudioApp) []AudioApp {
+	self := uint32(os.Getpid())
+	hwnd, err := strconv.ParseUint(src.Target, 10, strconv.IntSize)
+	if err != nil || src.PID == 0 || src.PID == self {
+		return apps
+	}
+	parents := make(map[uint32]uint32)
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err == nil {
+		defer func() { _ = windows.CloseHandle(snapshot) }()
+		var entry windows.ProcessEntry32
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		for err := windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+			if entry.ParentProcessID != self {
+				parents[entry.ProcessID] = entry.ParentProcessID
+			}
+		}
+	}
+
+	var pid uint32
+	_, _ = windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid)
+	if pid != src.PID {
+		return apps
+	}
+	return windowAudioApps(src, apps, parents, processInfo)
+}
+
+func processInfo(pid uint32) (string, uint64) {
+	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
+	if err != nil {
+		return "", 0
+	}
+	defer func() { _ = windows.CloseHandle(proc) }()
+	var created, exited, kernel, user windows.Filetime
+	if windows.GetProcessTimes(proc, &created, &exited, &kernel, &user) != nil {
+		return "", 0
+	}
+	started := uint64(created.HighDateTime)<<32 | uint64(created.LowDateTime)
+	var path [32768]uint16
+	n := uint32(len(path))
+	if windows.QueryFullProcessImageName(proc, 0, &path[0], &n) != nil {
+		return "", started
+	}
+	return windows.UTF16ToString(path[:n]), started
 }

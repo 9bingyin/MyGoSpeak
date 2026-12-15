@@ -5,6 +5,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use capture_system_or_process_audio::core::schema::Reason;
+#[cfg(any(windows, test))]
+use capture_system_or_process_audio::core::schema::{OnRootExit, ProcessIdentity, ProcessScope};
 use capture_system_or_process_audio::{
     ByteOrder, CaptureManager, Channel, DiscoveryQuery, DitherMode, Failure, Format, Layout,
     OutputConverterConfig, PartialReason, ReadError, SampleType, Stop, discover_query, request,
@@ -34,6 +36,28 @@ pub enum CaptureError {
     WorkerPanicked,
     #[error("audio application not found: {0}")]
     AppNotFound(String),
+}
+
+// WASAPI validates the process creation time at activation. A render session
+// may have disappeared since selection, so do not look up the audio catalog again.
+#[cfg(any(windows, test))]
+pub fn windows_app_target(id: &str) -> Result<CaptureTarget, CaptureError> {
+    let invalid = || capture_system_or_process_audio::CapabilityError::InvalidTarget;
+    let (pid, generation) = id
+        .strip_prefix("application:")
+        .and_then(|s| s.split_once(':'))
+        .ok_or_else(invalid)?;
+    let identity = ProcessIdentity {
+        pid: pid.parse().map_err(|_| invalid())?,
+        generation: generation.parse().map_err(|_| invalid())?,
+    };
+    if identity.generation == 0 {
+        return Err(invalid().into());
+    }
+    Ok(
+        CaptureTarget::process(identity, ProcessScope::Tree, OnRootExit::Stop)
+            .map_err(capture_system_or_process_audio::CapabilityError::from)?,
+    )
 }
 
 pub struct AudioApp {
@@ -275,6 +299,36 @@ mod tests {
         HeapRb,
         traits::{Consumer, Split},
     };
+
+    #[test]
+    fn windows_app_identity_survives_session_changes() -> Result<(), CaptureError> {
+        let identity = ProcessIdentity {
+            pid: 200,
+            generation: 134408381239876543,
+        };
+        let app = CaptureTarget::application(
+            identity,
+            None,
+            None,
+            None,
+            ProcessScope::Tree,
+            OnRootExit::Stop,
+        )
+        .map_err(capture_system_or_process_audio::CapabilityError::from)?;
+        assert_eq!(app.logical_id(), "application:200:134408381239876543");
+        let target = windows_app_target(app.logical_id())?;
+        assert_eq!(target.process_identity(), Some(identity));
+        assert_eq!(target.scope(), ProcessScope::Tree);
+        for id in [
+            "application:200",
+            "application:0:1",
+            "application:200:0",
+            "device:200:1",
+        ] {
+            assert!(windows_app_target(id).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn app_audio_wakes_without_a_microphone_only_after_a_full_frame() {

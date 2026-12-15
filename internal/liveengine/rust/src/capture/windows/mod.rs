@@ -76,21 +76,19 @@ pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, Li
     let fps = cfg.fps.max(1) as u32;
     let backend = match cfg.kind.as_str() {
         "screen" => {
-            let hmon: usize = cfg.target.parse().unwrap_or(0);
-            match DxgiScreenCapture::open(hmon, fps) {
-                Ok(dxgi) => WinBackend::Dxgi(dxgi),
-                Err(dxgi_err) => {
-                    let hmon = if hmon == 0 {
-                        // SAFETY: the point is passed by value; the flag requests a valid fallback monitor.
-                        unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }.0
-                            as usize
-                    } else {
-                        hmon
-                    };
-                    WinBackend::Wgc(WgcCapture::open(false, hmon, fps).map_err(|err| {
+            let mut monitor: usize = cfg.target.parse().unwrap_or(0);
+            if monitor == 0 {
+                // SAFETY: the point is passed by value; the flag requests the primary monitor.
+                monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }.0
+                    as usize;
+            }
+            match WgcCapture::open(false, monitor, fps) {
+                Ok(wgc) => WinBackend::Wgc(wgc),
+                Err(wgc) => {
+                    WinBackend::Dxgi(DxgiScreenCapture::open(monitor, fps).map_err(|dxgi| {
                         LiveError::WindowsFallback {
-                            dxgi: Box::new(dxgi_err),
-                            wgc: Box::new(err),
+                            dxgi: Box::new(dxgi),
+                            wgc: Box::new(wgc),
                         }
                     })?)
                 }

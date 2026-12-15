@@ -95,10 +95,11 @@ type Source struct {
 
 // AudioApp describes a running application whose audio can be shared in live streams.
 type AudioApp struct {
-	PID    uint32
-	ID     string
-	Name   string
-	Active bool
+	PID         uint32
+	ID          string
+	Name        string
+	Active      bool
+	Recommended bool `json:"-"`
 }
 
 // AudioMix configures the independent live broadcast audio source.
