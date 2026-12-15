@@ -2,7 +2,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::Mutex;
 
-use super::{BgraFrame, RawCapture};
+use super::{BgraFrame, RawCapture, RawFrame};
 use crate::{error::LiveError, mygo::CaptureConfig};
 
 #[repr(C)]
@@ -105,7 +105,7 @@ impl RawCapture for LinuxCapture {
         Ok(())
     }
 
-    fn next_frame(&self, timeout_ms: i64) -> Result<Option<BgraFrame>, LiveError> {
+    fn next_frame(&self, timeout_ms: i64) -> Result<Option<RawFrame>, LiveError> {
         let g = self
             .inner
             .lock()
@@ -154,14 +154,14 @@ impl RawCapture for LinuxCapture {
         let mut data = data.ok_or(LiveError::Invalid("missing BGRA capture buffer"))?;
         data.len =
             bgra_len(w, h, stride).ok_or(LiveError::Invalid("invalid BGRA capture dimensions"))?;
-        Ok(Some(BgraFrame {
+        Ok(Some(RawFrame::Bgra(BgraFrame {
             width: w.into(),
             height: h.into(),
             stride: stride.into(),
             pts_us,
             data,
             color_info: self.info.clone(),
-        }))
+        })))
     }
 
     fn backend_info(&self) -> Result<String, LiveError> {

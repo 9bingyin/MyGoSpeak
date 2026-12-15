@@ -12,19 +12,18 @@ use other as platform;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::{
     error::LiveError,
     ffmpeg,
-    mygo::{Buffer, CaptureConfig, CapturedFrameInfo, Error, VideoCapture, YUVFrameInfo},
+    gpu::GpuFrameStore,
+    mygo::{Buffer, CaptureConfig, CapturedFrameInfo, Error, VideoCapture},
 };
 
-#[cfg(target_os = "windows")]
-type BgraData = Vec<u8>;
 #[cfg(target_os = "linux")]
 type BgraData = linux::BgraData;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 type BgraData = Vec<u8>;
 
 struct BgraFrame {
@@ -36,9 +35,20 @@ struct BgraFrame {
     color_info: String,
 }
 
+enum RawFrame {
+    Bgra(BgraFrame),
+    #[cfg(target_os = "windows")]
+    Gpu {
+        frame: crate::gpu::GpuFrame,
+        source_width: i64,
+        source_height: i64,
+        color_info: String,
+    },
+}
+
 trait RawCapture: Send + Sync {
     fn close(&self) -> Result<(), LiveError>;
-    fn next_frame(&self, timeout_ms: i64) -> Result<Option<BgraFrame>, LiveError>;
+    fn next_frame(&self, timeout_ms: i64) -> Result<Option<RawFrame>, LiveError>;
     fn backend_info(&self) -> Result<String, LiveError>;
     fn recycle(&self, _data: BgraData) {}
 }
@@ -48,10 +58,17 @@ pub struct Capture {
     scaler: ffmpeg::Scaler,
     pending: Mutex<Option<BgraFrame>>,
     max_height: i64,
+    #[cfg(target_os = "windows")]
+    gpu_store: Arc<GpuFrameStore>,
 }
 
 impl Capture {
-    pub fn open(cfg: CaptureConfig) -> Result<Self, LiveError> {
+    pub fn open(
+        cfg: CaptureConfig,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_store: Arc<
+            GpuFrameStore,
+        >,
+    ) -> Result<Self, LiveError> {
         let max_height = cfg.max_height;
         let scaler = ffmpeg::Scaler::new()?;
         #[cfg(target_os = "linux")]
@@ -63,6 +80,8 @@ impl Capture {
             scaler,
             pending: Mutex::new(None),
             max_height,
+            #[cfg(target_os = "windows")]
+            gpu_store,
         })
     }
 }
@@ -89,45 +108,64 @@ impl VideoCapture for Capture {
             .pending
             .lock()
             .map_err(|_| LiveError::LockPoisoned("capture"))?;
-        let frame = match pending.take() {
-            Some(f) => f,
+        let raw_frame = match pending.take() {
+            Some(f) => RawFrame::Bgra(f),
             None => match self.raw.next_frame(timeout_ms)? {
                 Some(f) => f,
-                None => {
-                    return Ok(CapturedFrameInfo {
-                        image: YUVFrameInfo::default(),
-                        source_width: 0,
-                        source_height: 0,
-                        color_info: String::new(),
-                    });
-                }
+                None => return Ok(CapturedFrameInfo::default()),
             },
         };
-        let mut image = self.scaler.convert_bgra_to_i420_into(
-            frame.width,
-            frame.height,
-            frame.stride,
-            frame.data.as_ref(),
-            self.max_height,
-            dst.bytes_mut(),
-        )?;
-        image.pts_us = frame.pts_us;
-        let source_width = frame.width;
-        let source_height = frame.height;
-        let color_info = if !image.has_frame && image.required_bytes > 0 {
-            let color_info = frame.color_info.clone();
-            *pending = Some(frame);
-            color_info
-        } else {
-            self.raw.recycle(frame.data);
-            frame.color_info
-        };
-        Ok(CapturedFrameInfo {
-            image,
-            source_width,
-            source_height,
-            color_info,
-        })
+        match raw_frame {
+            #[cfg(target_os = "windows")]
+            RawFrame::Gpu {
+                frame,
+                source_width,
+                source_height,
+                color_info,
+            } => {
+                let image = frame.info();
+                let gpu_device_id = frame.device_id;
+                let Some(gpu_frame_id) = self.gpu_store.register(frame)? else {
+                    return Ok(CapturedFrameInfo::default());
+                };
+                Ok(CapturedFrameInfo {
+                    image,
+                    source_width,
+                    source_height,
+                    color_info,
+                    gpu_frame_id,
+                    gpu_device_id,
+                })
+            }
+            RawFrame::Bgra(frame) => {
+                let mut image = self.scaler.convert_bgra_to_i420_into(
+                    frame.width,
+                    frame.height,
+                    frame.stride,
+                    frame.data.as_ref(),
+                    self.max_height,
+                    dst.bytes_mut(),
+                )?;
+                image.pts_us = frame.pts_us;
+                let source_width = frame.width;
+                let source_height = frame.height;
+                let color_info = if !image.has_frame && image.required_bytes > 0 {
+                    let color_info = frame.color_info.clone();
+                    *pending = Some(frame);
+                    color_info
+                } else {
+                    self.raw.recycle(frame.data);
+                    frame.color_info
+                };
+                Ok(CapturedFrameInfo {
+                    image,
+                    source_width,
+                    source_height,
+                    color_info,
+                    ..Default::default()
+                })
+            }
+        }
     }
 }
 

@@ -4,6 +4,7 @@
 
 #include <libavcodec/avcodec.h>
 #include <libavcodec/bsf.h>
+#include <libavutil/common.h>
 #include <libavutil/error.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
@@ -11,6 +12,11 @@
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
+
+#ifdef LIVEENGINE_OS_WINDOWS
+#define COBJMACROS
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -148,13 +154,14 @@ int le_scaler_bgra_to_i420_into(
         set_err(err_buf, err_cap, "invalid BGRA input");
         return -1;
     }
-    int dst_w = src_w, dst_h = src_h;
-    if (target_height > 0 && src_h > target_height) {
-        dst_h = target_height;
-        dst_w = (int)((int64_t)src_w * dst_h / src_h);
-    }
-    dst_w = make_even(dst_w);
-    dst_h = make_even(dst_h);
+    /* HEVC and other 4:2:0 encoders need even dimensions in this pipeline.
+     * At native resolution, pad an odd window on the right/bottom instead of
+     * stretching the whole desktop by one pixel and blurring text. */
+    int downscale = target_height > 0 && src_h > target_height;
+    int dst_h = make_even(downscale ? target_height : src_h);
+    int dst_w = make_even(downscale ? (int)((int64_t)src_w * target_height / src_h) : src_w);
+    int w = downscale ? dst_w : src_w;
+    int h = downscale ? dst_h : src_h;
     int cw = dst_w / 2, ch = dst_h / 2;
 
     size_t y_len = (size_t)dst_w * (size_t)dst_h;
@@ -181,15 +188,21 @@ int le_scaler_bgra_to_i420_into(
     }
 
     if (!scaler->sws || scaler->src_w != src_w || scaler->src_h != src_h ||
-        scaler->dst_w != dst_w || scaler->dst_h != dst_h) {
+        scaler->dst_w != w || scaler->dst_h != h) {
         if (scaler->sws) {
             sws_freeContext(scaler->sws);
             scaler->sws = NULL;
         }
+        /* Blend from Catmull-Rom (B=0, C=0.5) at mild downscale to sharper
+         * bicubic (B=-1, C=0.5) at 2:1+ so thin strokes stay separated
+         * without heavy ringing or bitrate spikes during scrolling. */
+        const double detail = av_clipd(1.5 * src_h / h - 2.0, 0.0, 1.0);
+        const double cubic[] = {-detail, 0.5};
         scaler->sws = sws_getContext(
             src_w, src_h, AV_PIX_FMT_BGRA,
-            dst_w, dst_h, AV_PIX_FMT_YUV420P,
-            SWS_BILINEAR, NULL, NULL, NULL
+            w, h, AV_PIX_FMT_YUV420P,
+            downscale ? (SWS_BICUBIC | SWS_FULL_CHR_H_INP | SWS_ACCURATE_RND) : SWS_BILINEAR,
+            NULL, NULL, downscale ? cubic : NULL
         );
         if (!scaler->sws) {
             set_err(err_buf, err_cap, "sws_getContext failed");
@@ -199,8 +212,8 @@ int le_scaler_bgra_to_i420_into(
         sws_setColorspaceDetails(scaler->sws, coeff, 1, coeff, 0, 0, 1 << 16, 1 << 16);
         scaler->src_w = src_w;
         scaler->src_h = src_h;
-        scaler->dst_w = dst_w;
-        scaler->dst_h = dst_h;
+        scaler->dst_w = w;
+        scaler->dst_h = h;
     }
 
     const uint8_t *src_slices[4] = { src_data, NULL, NULL, NULL };
@@ -208,10 +221,20 @@ int le_scaler_bgra_to_i420_into(
     uint8_t *dst_planes[4] = { dst, dst + y_len, dst + y_len + u_len, NULL };
     int dst_strides[4] = { dst_w, cw, cw, 0 };
     int rows = scale_i420(scaler->sws, &scaler->scratch, src_slices, src_strides, src_h,
-                          dst_planes, dst_strides, dst_w, dst_h);
-    if (rows != dst_h) {
+                          dst_planes, dst_strides, w, h);
+    if (rows != h) {
         set_err(err_buf, err_cap, "BGRA to I420 conversion failed");
         return -1;
+    }
+    /* swscale already rounds chroma plane sizes up. Only luma needs padding. */
+    if (w < dst_w) {
+        for (int y = 0; y < h; y++) {
+            uint8_t *row = dst + (size_t)y * dst_w;
+            row[w] = row[w - 1];
+        }
+    }
+    if (h < dst_h) {
+        memcpy(dst + (size_t)h * dst_w, dst + (size_t)(h - 1) * dst_w, dst_w);
     }
     out->has_frame = 1;
     out->required_bytes = 0;
@@ -229,6 +252,9 @@ struct LeEncoder {
     int fps;
     int kbps;
     int use_vaapi;
+    int use_d3d11;
+    int compat;
+    void *d3d11_dev;
     enum AVPixelFormat sw_fmt;
 
     AVCodecContext *ctx;
@@ -278,6 +304,9 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     if (enc->ctx) avcodec_free_context(&enc->ctx);
     if (enc->hw_device_ctx) av_buffer_unref(&enc->hw_device_ctx);
     av_bsf_free(&enc->filter);
+    enc->use_vaapi = 0;
+    enc->use_d3d11 = 0;
+    enc->d3d11_dev = NULL;
     enc->sws_src_w = 0;
     enc->sws_src_h = 0;
     enc->sws_src_fmt = AV_PIX_FMT_NONE;
@@ -285,7 +314,10 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     enc->pending_len = 0;
 }
 
-static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *err_buf, size_t err_cap) {
+static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d3d11_dev, char *err_buf, size_t err_cap) {
+    /* Reuse a supported preset on resize, not across devices or input paths.
+     * A failed D3D11 open can mean the capture adapter is the wrong GPU. */
+    if (!enc->ctx || enc->d3d11_dev != d3d11_dev) enc->compat = 0;
     encoder_destroy_ctx(enc);
 
     w = make_even(w);
@@ -305,14 +337,16 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
         return -1;
     }
 
+    enc->frame_index = 0;
     enc->ctx->width = w;
     enc->ctx->height = h;
     enc->ctx->time_base = (AVRational){1, 1000000};
     enc->ctx->framerate = (AVRational){enc->fps > 0 ? enc->fps : 30, 1};
     enc->ctx->bit_rate = (int64_t)enc->kbps * 1000;
-    enc->ctx->rc_max_rate = (int64_t)enc->kbps * 1200;
-    enc->ctx->rc_buffer_size = (int64_t)enc->kbps * 1000;
-    enc->ctx->gop_size = enc->fps > 0 ? enc->fps * 2 : 60;
+    enc->ctx->rc_max_rate = (int64_t)enc->kbps * 1250;
+    enc->ctx->rc_buffer_size = (int64_t)enc->kbps * 1500;
+    /* Keep a bounded recovery interval even when a viewer's PLI is lost. */
+    enc->ctx->gop_size = enc->ctx->framerate.num * 6;
     enc->ctx->max_b_frames = 0;
     enc->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
     enc->ctx->color_primaries = AVCOL_PRI_BT709;
@@ -320,9 +354,62 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
     enc->ctx->colorspace = AVCOL_SPC_BT709;
     enc->ctx->color_range = AVCOL_RANGE_MPEG;
 
-    enc->use_vaapi = strstr(enc->backend, "_vaapi") != NULL ? 1 : 0;
+    enc->use_vaapi = strstr(enc->backend, "_vaapi") != NULL;
     enc->sw_fmt = AV_PIX_FMT_YUV420P;
 
+#ifdef LIVEENGINE_OS_WINDOWS
+    if (d3d11_dev && (strstr(enc->backend, "_nvenc") || strstr(enc->backend, "_amf"))) {
+        enc->use_d3d11 = 1;
+        enc->d3d11_dev = d3d11_dev;
+        enc->sw_fmt = AV_PIX_FMT_NV12;
+        enc->ctx->pix_fmt = AV_PIX_FMT_D3D11;
+
+        AVBufferRef *dev_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+        if (!dev_ref) {
+            set_err(err_buf, err_cap, "failed to alloc d3d11va hwdevice ctx");
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
+        AVHWDeviceContext *hwdev = (AVHWDeviceContext *)dev_ref->data;
+        AVD3D11VADeviceContext *d3d_hwctx = (AVD3D11VADeviceContext *)hwdev->hwctx;
+        ID3D11Device *dev = (ID3D11Device *)d3d11_dev;
+        ID3D11Device_AddRef(dev);
+        d3d_hwctx->device = dev;
+        int ret = av_hwdevice_ctx_init(dev_ref);
+        if (ret < 0) {
+            av_buffer_unref(&dev_ref);
+            set_av_err(err_buf, err_cap, "d3d11va hwdevice init failed", ret);
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
+        enc->hw_device_ctx = dev_ref;
+
+        AVBufferRef *hw_frames_ref = av_hwframe_ctx_alloc(enc->hw_device_ctx);
+        if (!hw_frames_ref) {
+            set_err(err_buf, err_cap, "failed to alloc d3d11va hwframe ctx");
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
+        AVHWFramesContext *frames_ctx = (AVHWFramesContext *)hw_frames_ref->data;
+        frames_ctx->format = AV_PIX_FMT_D3D11;
+        frames_ctx->sw_format = AV_PIX_FMT_NV12;
+        frames_ctx->width = w;
+        frames_ctx->height = h;
+        frames_ctx->initial_pool_size = 0;
+        AVD3D11VAFramesContext *d3d_frames = (AVD3D11VAFramesContext *)frames_ctx->hwctx;
+        d3d_frames->BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        ret = av_hwframe_ctx_init(hw_frames_ref);
+        if (ret < 0) {
+            av_buffer_unref(&hw_frames_ref);
+            set_av_err(err_buf, err_cap, "d3d11va hwframe init failed", ret);
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
+        enc->ctx->hw_frames_ctx = hw_frames_ref;
+    } else
+#else
+    (void)d3d11_dev;
+#endif
     if (enc->use_vaapi) {
         enc->sw_fmt = AV_PIX_FMT_NV12;
         enc->ctx->pix_fmt = AV_PIX_FMT_VAAPI;
@@ -366,18 +453,43 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
     }
 
     if (strstr(enc->backend, "_nvenc")) {
-        av_opt_set(enc->ctx->priv_data, "preset", "p1", 0);
-        av_opt_set(enc->ctx->priv_data, "tune", "ull", 0);
+        const char *preset = (!enc->compat && enc->fps <= 30) ? "p5" : "p4";
+        const char *multipass = enc->compat ? "qres" : "fullres";
+        av_opt_set(enc->ctx->priv_data, "preset", preset, 0);
+        av_opt_set(enc->ctx->priv_data, "tune", "ll", 0);
+        av_opt_set(enc->ctx->priv_data, "multipass", multipass, 0);
         av_opt_set(enc->ctx->priv_data, "zerolatency", "1", 0);
-        av_opt_set(enc->ctx->priv_data, "rc", "cbr", 0);
+        av_opt_set_int(enc->ctx->priv_data, "delay", 0, 0);
+        av_opt_set(enc->ctx->priv_data, "rc", "vbr", 0);
+        av_opt_set_int(enc->ctx->priv_data, "spatial-aq", 1, 0);
+        av_opt_set_int(enc->ctx->priv_data, "aq-strength", 8, 0);
         av_opt_set_int(enc->ctx->priv_data, "forced-idr", 1, 0);
+        if (!enc->compat && strcmp(enc->codec, "AV1") != 0) {
+            av_opt_set_int(enc->ctx->priv_data, "weighted_pred", 1, 0);
+        }
         if (strcmp(enc->codec, "H264") == 0) {
             av_opt_set(enc->ctx->priv_data, "profile", "high", 0);
         }
     } else if (strstr(enc->backend, "_amf")) {
-        av_opt_set(enc->ctx->priv_data, "usage", "ultralowlatency", 0);
-        av_opt_set(enc->ctx->priv_data, "quality", "speed", 0);
-        av_opt_set(enc->ctx->priv_data, "rc", "cbr", 0);
+        if (enc->compat || av_opt_set(enc->ctx->priv_data, "usage", "lowlatency_high_quality", 0) < 0) {
+            enc->compat = 1;
+            av_opt_set(enc->ctx->priv_data, "usage", "lowlatency", 0);
+        }
+        av_opt_set(enc->ctx->priv_data, "quality", enc->compat ? "balanced" : "quality", 0);
+        av_opt_set(enc->ctx->priv_data, "rc", "vbr_latency", 0);
+        /* AMF has its own B-frame pattern and preanalysis queue. */
+        av_opt_set_int(enc->ctx->priv_data, "preanalysis", 0, 0);
+        av_opt_set_int(enc->ctx->priv_data, "pa_lookahead_buffer_depth", 0, 0);
+        if (strcmp(enc->codec, "H265") != 0) {
+            av_opt_set_int(enc->ctx->priv_data, "bf", 0, 0);
+            av_opt_set_int(enc->ctx->priv_data, "pa_adaptive_mini_gop", 0, 0);
+        }
+        av_opt_set_int(enc->ctx->priv_data, "async_depth", enc->compat ? 2 : 1, 0);
+        av_opt_set_int(enc->ctx->priv_data, "filler_data", 0, 0);
+        if (!enc->compat) {
+            av_opt_set_int(enc->ctx->priv_data, "high_motion_quality_boost_enable", 1, 0);
+        }
+        av_opt_set_int(enc->ctx->priv_data, strcmp(enc->codec, "AV1") == 0 ? "aq_mode" : "vbaq", 1, 0);
         int ret = av_opt_set_int(enc->ctx->priv_data, "forced_idr", 1, 0);
         if (ret < 0) {
             set_av_err(err_buf, err_cap, "AMF forced_idr", ret);
@@ -395,7 +507,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
         av_opt_set(enc->ctx->priv_data, "rate_control", "cbr", 0);
         av_opt_set(enc->ctx->priv_data, "scenario", "live_streaming", 0);
     } else if (strstr(enc->backend, "_qsv")) {
-        av_opt_set(enc->ctx->priv_data, "preset", "veryfast", 0);
+        av_opt_set(enc->ctx->priv_data, "preset", "medium", 0);
         av_opt_set_int(enc->ctx->priv_data, "async_depth", 1, 0);
     } else if (strstr(enc->backend, "_videotoolbox")) {
         av_opt_set_int(enc->ctx->priv_data, "realtime", 1, 0);
@@ -405,11 +517,12 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
     } else if (strcmp(enc->backend, "libopenh264") == 0) {
         av_opt_set_int(enc->ctx->priv_data, "allow_skip_frames", 0, 0);
     } else if (!strcmp(enc->backend, "libx264") || !strcmp(enc->backend, "libx265")) {
-        av_opt_set(enc->ctx->priv_data, "preset", "ultrafast", 0);
+        int x264 = !strcmp(enc->backend, "libx264");
+        av_opt_set(enc->ctx->priv_data, "preset", x264 ? "veryfast" : "ultrafast", 0);
         av_opt_set(enc->ctx->priv_data, "tune", "zerolatency", 0);
         av_opt_set_int(enc->ctx->priv_data, "forced-idr", 1, 0);
-        const char *params = !strcmp(enc->backend, "libx264") ? "x264-params" : "x265-params";
-        av_opt_set(enc->ctx->priv_data, params, "repeat-headers=1", 0);
+        const char *params = x264 ? "x264-params" : "x265-params";
+        av_opt_set(enc->ctx->priv_data, params, x264 ? "repeat-headers=1:aq-mode=2" : "repeat-headers=1", 0);
     } else if (!strcmp(enc->backend, "libsvtav1")) {
         enc->ctx->rc_max_rate = enc->ctx->bit_rate;
         av_opt_set_int(enc->ctx->priv_data, "preset", 9, 0);
@@ -422,33 +535,45 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
 
     int ret = avcodec_open2(enc->ctx, codec, NULL);
     if (ret < 0) {
+        if (!enc->compat && ret != AVERROR(ENOMEM) &&
+            (strstr(enc->backend, "_nvenc") || strstr(enc->backend, "_amf"))) {
+            enc->compat = 1;
+            return encoder_try_init_ctx(enc, w, h, mf_hw, d3d11_dev, err_buf, err_cap);
+        }
         set_av_err(err_buf, err_cap, "avcodec_open2 encoder failed", ret);
         encoder_destroy_ctx(enc);
         return -1;
     }
 
-    enc->sw_frame = av_frame_alloc();
     enc->pkt = av_packet_alloc();
-    if (!enc->sw_frame || !enc->pkt) {
-        set_err(err_buf, err_cap, "failed to allocate frame/packet");
+    if (!enc->pkt) {
+        set_err(err_buf, err_cap, "failed to allocate packet");
         encoder_destroy_ctx(enc);
         return -1;
     }
-    enc->sw_frame->format = enc->sw_fmt;
-    enc->sw_frame->width = w;
-    enc->sw_frame->height = h;
-    enc->sw_frame->color_primaries = AVCOL_PRI_BT709;
-    enc->sw_frame->color_trc = AVCOL_TRC_BT709;
-    enc->sw_frame->colorspace = AVCOL_SPC_BT709;
-    enc->sw_frame->color_range = AVCOL_RANGE_MPEG;
-    ret = av_frame_get_buffer(enc->sw_frame, 32);
-    if (ret < 0) {
-        set_av_err(err_buf, err_cap, "av_frame_get_buffer failed", ret);
-        encoder_destroy_ctx(enc);
-        return -1;
+    if (!enc->use_d3d11) {
+        enc->sw_frame = av_frame_alloc();
+        if (!enc->sw_frame) {
+            set_err(err_buf, err_cap, "failed to allocate sw_frame");
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
+        enc->sw_frame->format = enc->sw_fmt;
+        enc->sw_frame->width = w;
+        enc->sw_frame->height = h;
+        enc->sw_frame->color_primaries = AVCOL_PRI_BT709;
+        enc->sw_frame->color_trc = AVCOL_TRC_BT709;
+        enc->sw_frame->colorspace = AVCOL_SPC_BT709;
+        enc->sw_frame->color_range = AVCOL_RANGE_MPEG;
+        ret = av_frame_get_buffer(enc->sw_frame, 32);
+        if (ret < 0) {
+            set_av_err(err_buf, err_cap, "av_frame_get_buffer failed", ret);
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
     }
 
-    if (enc->use_vaapi) {
+    if (enc->use_vaapi || enc->use_d3d11) {
         enc->hw_frame = av_frame_alloc();
         if (!enc->hw_frame) {
             set_err(err_buf, err_cap, "failed to allocate hw_frame");
@@ -467,10 +592,10 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
 }
 
 static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t err_cap) {
-    if (strstr(enc->backend, "_mf") && encoder_try_init_ctx(enc, w, h, 1, err_buf, err_cap) == 0) {
+    if (strstr(enc->backend, "_mf") && encoder_try_init_ctx(enc, w, h, 1, NULL, err_buf, err_cap) == 0) {
         return 0;
     }
-    return encoder_try_init_ctx(enc, w, h, 0, err_buf, err_cap);
+    return encoder_try_init_ctx(enc, w, h, 0, NULL, err_buf, err_cap);
 }
 
 LeEncoder *le_encoder_open(
@@ -515,7 +640,7 @@ void le_encoder_close(LeEncoder *enc) {
 static int ensure_encoder_size(LeEncoder *enc, int src_w, int src_h, char *err_buf, size_t err_cap) {
     int dst_w = make_even(src_w);
     int dst_h = make_even(src_h);
-    if (!enc->ctx || enc->out_w != dst_w || enc->out_h != dst_h) {
+    if (!enc->ctx || enc->use_d3d11 || enc->out_w != dst_w || enc->out_h != dst_h) {
         return encoder_init_ctx(enc, dst_w, dst_h, err_buf, err_cap);
     }
     return 0;
@@ -578,7 +703,9 @@ static int encoder_drain(
     enc->pending_len = 0;
 
     AVFrame *send_frame = enc->sw_frame;
-    if (enc->use_vaapi) {
+    if (enc->use_d3d11) {
+        send_frame = enc->hw_frame;
+    } else if (enc->use_vaapi) {
         av_frame_unref(enc->hw_frame);
         int ret = av_hwframe_get_buffer(enc->ctx->hw_frames_ctx, enc->hw_frame, 0);
         if (ret < 0) {
@@ -739,9 +866,7 @@ int le_encoder_encode_bgra_into(
         set_err(err_buf, err_cap, "invalid BGRA frame");
         return -1;
     }
-    int prev_w = enc->out_w, prev_h = enc->out_h;
     if (ensure_encoder_size(enc, width, height, err_buf, err_cap) < 0) return -1;
-    if (prev_w != enc->out_w || prev_h != enc->out_h) force_keyframe = 1;
     if (ensure_sws(enc, width, height, AV_PIX_FMT_BGRA) < 0) {
         set_err(err_buf, err_cap, "sws_getContext failed");
         return -1;
@@ -759,16 +884,13 @@ int le_encoder_encode_bgra_into(
     return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
 }
 
-int le_encoder_encode_i420_into(
+int le_encoder_encode_yuv_into(
     LeEncoder *enc,
     int width,
     int height,
-    const uint8_t *y,
-    int y_stride,
-    const uint8_t *u,
-    int u_stride,
-    const uint8_t *v,
-    int v_stride,
+    const uint8_t *pixels,
+    size_t pixels_len,
+    int nv12,
     int64_t pts_us,
     int force_keyframe,
     uint8_t *out_buf,
@@ -779,28 +901,96 @@ int le_encoder_encode_i420_into(
     char *err_buf,
     size_t err_cap
 ) {
-    if (!enc || !y || !u || !v || width <= 0 || height <= 0) {
-        set_err(err_buf, err_cap, "invalid I420 frame");
+    size_t area = (size_t)width * height;
+    if (!enc || !pixels || width < 2 || height < 2 || width > 16384 || height > 16384 ||
+        (width & 1) || (height & 1) || pixels_len < area + area / 2) {
+        set_err(err_buf, err_cap, nv12 ? "invalid NV12 frame" : "invalid I420 frame");
         return -1;
     }
-    int prev_w = enc->out_w, prev_h = enc->out_h;
     if (ensure_encoder_size(enc, width, height, err_buf, err_cap) < 0) return -1;
-    if (prev_w != enc->out_w || prev_h != enc->out_h) force_keyframe = 1;
     if (av_frame_make_writable(enc->sw_frame) < 0) {
         set_err(err_buf, err_cap, "av_frame_make_writable failed");
         return -1;
     }
-    const uint8_t *src_slices[4] = { y, u, v, NULL };
-    int src_strides[4] = { y_stride, u_stride, v_stride, 0 };
-    if (enc->sw_fmt == AV_PIX_FMT_YUV420P && width == enc->out_w && height == enc->out_h) {
-        av_image_copy(enc->sw_frame->data, enc->sw_frame->linesize, src_slices, src_strides, AV_PIX_FMT_YUV420P, width, height);
-    } else if (ensure_sws(enc, width, height, AV_PIX_FMT_YUV420P) < 0 ||
+    enum AVPixelFormat fmt = nv12 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+    const uint8_t *chroma = pixels + area;
+    const uint8_t *src_slices[4] = { pixels, chroma, nv12 ? NULL : chroma + area / 4, NULL };
+    int src_strides[4] = { width, nv12 ? width : width / 2, nv12 ? 0 : width / 2, 0 };
+    if (enc->sw_fmt == fmt && width == enc->out_w && height == enc->out_h) {
+        av_image_copy(enc->sw_frame->data, enc->sw_frame->linesize, src_slices, src_strides, fmt, width, height);
+    } else if (ensure_sws(enc, width, height, fmt) < 0 ||
                sws_scale(enc->sws, src_slices, src_strides, 0, height, enc->sw_frame->data, enc->sw_frame->linesize) != enc->out_h) {
-        set_err(err_buf, err_cap, "I420 conversion failed");
+        set_err(err_buf, err_cap, nv12 ? "NV12 conversion failed" : "I420 conversion failed");
         return -1;
     }
     return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
 }
+
+#ifdef LIVEENGINE_OS_WINDOWS
+int le_encoder_encode_d3d11_into(
+    LeEncoder *enc,
+    void *d3d11_device,
+    void *d3d11_texture,
+    int width,
+    int height,
+    int64_t pts_us,
+    int force_keyframe,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!enc || !d3d11_device || !d3d11_texture || width <= 0 || height <= 0) {
+        set_err(err_buf, err_cap, "invalid D3D11 frame");
+        return -1;
+    }
+    if (!strstr(enc->backend, "_nvenc") && !strstr(enc->backend, "_amf")) {
+        return 2;
+    }
+    int dst_w = make_even(width);
+    int dst_h = make_even(height);
+    if (!enc->ctx || !enc->use_d3d11 || enc->d3d11_dev != d3d11_device ||
+        enc->out_w != dst_w || enc->out_h != dst_h) {
+        if (encoder_try_init_ctx(enc, dst_w, dst_h, 0, d3d11_device, err_buf, err_cap) < 0) {
+            return -1;
+        }
+    }
+
+    av_frame_unref(enc->hw_frame);
+    int ret = av_hwframe_get_buffer(enc->ctx->hw_frames_ctx, enc->hw_frame, 0);
+    if (ret < 0) {
+        set_av_err(err_buf, err_cap, "d3d11va hwframe alloc failed", ret);
+        return -1;
+    }
+    enc->hw_frame->color_primaries = AVCOL_PRI_BT709;
+    enc->hw_frame->color_trc = AVCOL_TRC_BT709;
+    enc->hw_frame->colorspace = AVCOL_SPC_BT709;
+    enc->hw_frame->color_range = AVCOL_RANGE_MPEG;
+
+    AVHWDeviceContext *hwdev = (AVHWDeviceContext *)enc->hw_device_ctx->data;
+    AVD3D11VADeviceContext *d3d_hwctx = (AVD3D11VADeviceContext *)hwdev->hwctx;
+    ID3D11Texture2D *dst_tex = (ID3D11Texture2D *)enc->hw_frame->data[0];
+    UINT dst_slice = (UINT)(intptr_t)enc->hw_frame->data[1];
+    ID3D11Texture2D *src_tex = (ID3D11Texture2D *)d3d11_texture;
+
+    if (d3d_hwctx->lock) d3d_hwctx->lock(d3d_hwctx->lock_ctx);
+    ID3D11DeviceContext_CopySubresourceRegion(
+        d3d_hwctx->device_context,
+        (ID3D11Resource *)dst_tex,
+        dst_slice,
+        0, 0, 0,
+        (ID3D11Resource *)src_tex,
+        0,
+        NULL
+    );
+    if (d3d_hwctx->unlock) d3d_hwctx->unlock(d3d_hwctx->lock_ctx);
+
+    return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
+}
+#endif
 
 /* ---------------- Decoder ---------------- */
 
@@ -888,7 +1078,6 @@ LeDecoder *le_decoder_open(
     }
     dec->ctx->max_pixels = 8192LL * 4320;
     dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    dec->ctx->flags2 |= AV_CODEC_FLAG2_FAST;
     dec->ctx->thread_count = 2;
     dec->ctx->thread_type = FF_THREAD_SLICE;
 

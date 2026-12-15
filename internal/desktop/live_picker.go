@@ -260,7 +260,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	preset := ui.NewSignal(-1)
 	ui.Watch(func() int {
 		for i, v := range live.Presets {
-			if live.Heights[height.Get()] == v.Height && live.FrameRates[fps.Get()] == live.PresetFPS && int(kbps.Get()) == v.Kbps {
+			if live.Heights[height.Get()] == v.Height && live.FrameRates[fps.Get()] == v.FPS && int(kbps.Get()) == v.Kbps {
 				return i
 			}
 		}
@@ -282,19 +282,22 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 			cards.Group.Label(locales.QualityPreset()).Style(s.Width(s.Fill), s.Direction(s.Horizontal), s.Gap(10)).OnChange(func() {
 				v := live.Presets[preset.Peek()]
 				height.Set(slices.Index(live.Heights, v.Height))
-				fps.Set(slices.Index(live.FrameRates, live.PresetFPS))
+				fps.Set(slices.Index(live.FrameRates, v.FPS))
 				kbps.Set(float64(v.Kbps))
 			}).Children(func() {
 				for _, v := range live.Presets {
 					name := fmt.Sprintf("%dp", v.Height)
-					cards.Segment().Label(name).Style(
+					if v.Height == -1 {
+						name = locales.Source()
+					}
+					cards.Segment().Label(fmt.Sprintf("%s · %d fps", name, v.FPS)).Style(
 						s.Width(0), s.Grow(1), s.Height(64), s.Direction(s.Vertical), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
 						s.Background(colorRowHoverSoft), s.Radius(10), s.BorderWidth(1), s.BorderColor(colorHairline), controlMotion,
 						s.Hover(s.Y(-1), s.Background(colorRowSelectFill)), s.Pressed(s.Scale(0.98)),
 						s.Checked(s.Background(colorActiveChannelFill), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent)),
 					).Children(func() {
 						ui.Text(name).Style(s.FontWeight(s.Semibold), s.FontSize(16))
-						ui.Text(fmt.Sprintf("%d fps · %g Mbps", live.PresetFPS, float64(v.Kbps)/1000)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Text(fmt.Sprintf("%d fps · %g Mbps", v.FPS, float64(v.Kbps)/1000)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					})
 				}
 			})

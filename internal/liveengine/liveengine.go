@@ -41,9 +41,12 @@ type EncodedPacketInfo struct {
 // EncodedBatch describes the encoded packets written into a caller-owned output buffer.
 // When RequiredBytes > 0, the output buffer was too small and the caller must grow it
 // and call Drain to retrieve the pending packets without re-encoding.
+// When GPUFallback is true on EncodeGPU, this encoder cannot consume the GPU frame
+// directly and the caller should read back CPU planes and retry with EncodeNV12.
 type EncodedBatch struct {
 	Packets       []EncodedPacketInfo
 	RequiredBytes int
+	GPUFallback   bool
 }
 
 // VideoDecoderConfig configures a video decoder instance.
@@ -73,12 +76,18 @@ type YUVFrameInfo struct {
 	PTSUs         int64
 }
 
-// CapturedFrameInfo carries metadata for a captured I420 frame written into a native.Buffer.
+// CapturedFrameInfo carries metadata for a captured frame.
+// When GPUFrameID != 0, the scaled NV12 frame resides in GPU memory inside Engine and
+// can be encoded zero-copy via VideoEncoder.EncodeGPU or read back via Engine.ReadGPUFrame;
+// the caller must release it with Engine.ReleaseGPUFrame when done.
 type CapturedFrameInfo struct {
 	Image        YUVFrameInfo
 	SourceWidth  int
 	SourceHeight int
 	ColorInfo    string
+	GPUFrameID   int64
+	// GPUDeviceID changes when capture recreates its D3D11 device, even at the same resolution.
+	GPUDeviceID int64
 }
 
 // CaptureConfig describes a native desktop, window, or camera capture source.
@@ -115,13 +124,17 @@ type OpusPacketInfo struct {
 	Samples int
 }
 
-// VideoEncoder encodes BGRA or I420 frames into Annex-B H.264/HEVC or AV1 OBU packets.
+// VideoEncoder encodes BGRA, I420, NV12, or GPU-resident frames into Annex-B H.264/HEVC or AV1 OBU packets.
 type VideoEncoder interface {
 	io.Closer
 	// EncodeBGRA reads BGRA pixels from src and writes encoded packets into out.
 	EncodeBGRA(width, height, stride int, src *native.Buffer, srcLen int, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
 	// EncodeI420 reads tightly packed Y, U and V planes from pixels and writes encoded packets into out.
 	EncodeI420(width, height int, pixels *native.Buffer, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
+	// EncodeNV12 reads tightly packed Y and interleaved UV planes from pixels and writes encoded packets into out.
+	EncodeNV12(width, height int, pixels *native.Buffer, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
+	// EncodeGPU encodes a GPU-resident frame owned by this Engine without copying pixels to CPU.
+	EncodeGPU(gpuFrameID int64, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
 	// Drain writes any pending encoded packets into a resized out buffer.
 	Drain(out *native.Buffer) (EncodedBatch, error)
 }
@@ -161,4 +174,8 @@ type Engine interface {
 	OpenLiveAudio(cfg LiveAudioConfig) (LiveAudio, error)
 	// ConvertBGRAToI420 scales and converts BGRA pixels from src into dst using a cached scaler.
 	ConvertBGRAToI420(width, height, stride int, src *native.Buffer, srcLen int, targetHeight int, dst *native.Buffer) (YUVFrameInfo, error)
+	// ReadGPUFrame copies a GPU-resident NV12 frame into dst for local preview or CPU fallback.
+	ReadGPUFrame(gpuFrameID int64, dst *native.Buffer) (YUVFrameInfo, error)
+	// ReleaseGPUFrame releases a previously captured GPU-resident frame handle.
+	ReleaseGPUFrame(gpuFrameID int64) error
 }

@@ -89,16 +89,13 @@ int le_encoder_encode_bgra_into(
     size_t err_cap
 );
 
-int le_encoder_encode_i420_into(
+int le_encoder_encode_yuv_into(
     LeEncoder *enc,
     int width,
     int height,
-    const uint8_t *y,
-    int y_stride,
-    const uint8_t *u,
-    int u_stride,
-    const uint8_t *v,
-    int v_stride,
+    const uint8_t *pixels,
+    size_t pixels_len,
+    int nv12,
     int64_t pts_us,
     int force_keyframe,
     uint8_t *out_buf,
@@ -109,6 +106,26 @@ int le_encoder_encode_i420_into(
     char *err_buf,
     size_t err_cap
 );
+
+#ifdef LIVEENGINE_OS_WINDOWS
+/* Returns: 0 = ok, 1 = out_buf too small, 2 = GPU encoding unsupported (fallback to CPU NV12), -1 = error */
+int le_encoder_encode_d3d11_into(
+    LeEncoder *enc,
+    void *d3d11_device,
+    void *d3d11_texture,
+    int width,
+    int height,
+    int64_t pts_us,
+    int force_keyframe,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
+    char *err_buf,
+    size_t err_cap
+);
+#endif
 
 int le_encoder_drain_into(
     LeEncoder *enc,

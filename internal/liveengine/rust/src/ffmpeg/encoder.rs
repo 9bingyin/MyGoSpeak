@@ -1,12 +1,14 @@
 use super::{scale::valid_plane, sys::*};
 use crate::{
+    PackedYuv,
     error::LiveError,
+    gpu::GpuFrameStore,
     mygo::{EncodedBatch, EncodedPacketInfo, VideoEncoderConfig},
 };
 use std::{
     ffi::{CString, c_char, c_int},
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 struct RawEncoder(*mut LeEncoder);
@@ -25,10 +27,17 @@ impl Drop for RawEncoder {
 
 pub struct Encoder {
     inner: Mutex<Option<RawEncoder>>,
+    #[cfg(target_os = "windows")]
+    gpu_store: Arc<GpuFrameStore>,
 }
 
 impl Encoder {
-    pub fn open(cfg: VideoEncoderConfig) -> Result<Self, LiveError> {
+    pub fn open(
+        cfg: VideoEncoderConfig,
+        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_store: Arc<
+            GpuFrameStore,
+        >,
+    ) -> Result<Self, LiveError> {
         let codec = CString::new(cfg.codec).map_err(|_| LiveError::Invalid("invalid codec"))?;
         let backend =
             CString::new(cfg.backend).map_err(|_| LiveError::Invalid("invalid backend"))?;
@@ -51,6 +60,8 @@ impl Encoder {
         }
         Ok(Self {
             inner: Mutex::new(Some(RawEncoder(ptr))),
+            #[cfg(target_os = "windows")]
+            gpu_store,
         })
     }
 }
@@ -65,10 +76,16 @@ fn collect_batch(
     if rc < 0 {
         return Err(LiveError::Backend(c_err_string(err_buf)));
     }
+    if rc == 2 {
+        return Ok(EncodedBatch {
+            gpu_fallback: true,
+            ..Default::default()
+        });
+    }
     if rc == 1 {
         return Ok(EncodedBatch {
-            packets: Vec::new(),
             required_bytes: required_bytes as i64,
+            ..Default::default()
         });
     }
     let mut packets = Vec::with_capacity(count);
@@ -86,7 +103,7 @@ fn collect_batch(
     }
     Ok(EncodedBatch {
         packets,
-        required_bytes: 0,
+        ..Default::default()
     })
 }
 
@@ -147,25 +164,37 @@ impl Encoder {
         collect_batch(rc, metas, count, required, &err_buf)
     }
 
-    pub fn encode_i420(
+    pub fn encode_yuv(
         &self,
         width: i64,
         height: i64,
-        data: &[u8],
+        pixels: PackedYuv<'_>,
         pts_us: i64,
         force_keyframe: bool,
         out: &mut [u8],
     ) -> Result<EncodedBatch, LiveError> {
+        let (data, nv12) = match pixels {
+            PackedYuv::I420(data) => (data, false),
+            PackedYuv::Nv12(data) => (data, true),
+        };
         if !(2..=16384).contains(&width)
             || !(2..=16384).contains(&height)
             || width % 2 != 0
             || height % 2 != 0
         {
-            return Err(LiveError::Invalid("invalid I420 frame dimensions"));
+            return Err(LiveError::Invalid(if nv12 {
+                "invalid NV12 frame dimensions"
+            } else {
+                "invalid I420 frame dimensions"
+            }));
         }
         let area = (width * height) as usize;
         if data.len() < area + area / 2 {
-            return Err(LiveError::Invalid("truncated I420 frame"));
+            return Err(LiveError::Invalid(if nv12 {
+                "truncated NV12 frame"
+            } else {
+                "truncated I420 frame"
+            }));
         }
         let guard = self
             .inner
@@ -180,16 +209,13 @@ impl Encoder {
         let mut err_buf = [0 as c_char; 256];
         // SAFETY: validated plane bounds and exclusive access via Mutex.
         let rc = unsafe {
-            le_encoder_encode_i420_into(
+            le_encoder_encode_yuv_into(
                 raw.0,
                 width as c_int,
                 height as c_int,
                 data.as_ptr(),
-                width as c_int,
-                data[area..].as_ptr(),
-                (width / 2) as c_int,
-                data[area + area / 4..].as_ptr(),
-                (width / 2) as c_int,
+                data.len(),
+                i32::from(nv12),
                 pts_us,
                 i32::from(force_keyframe),
                 out.as_mut_ptr(),
@@ -202,6 +228,59 @@ impl Encoder {
             )
         };
         collect_batch(rc, metas, count, required, &err_buf)
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    pub fn encode_gpu(
+        &self,
+        gpu_frame_id: i64,
+        pts_us: i64,
+        force_keyframe: bool,
+        out: &mut [u8],
+    ) -> Result<EncodedBatch, LiveError> {
+        #[cfg(target_os = "windows")]
+        {
+            let frame = self.gpu_store.get(gpu_frame_id)?;
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| LiveError::LockPoisoned("encoder"))?;
+            let Some(raw) = guard.as_ref() else {
+                return Err(LiveError::Closed("encoder"));
+            };
+            let mut metas: *const LePacketMeta = ptr::null();
+            let mut count: usize = 0;
+            let mut required: usize = 0;
+            let mut err_buf = [0 as c_char; 256];
+            // SAFETY: frame holds live Arc-owned COM refs to device and texture for the duration
+            // of this call; encoder is protected by Mutex.
+            let rc = unsafe {
+                le_encoder_encode_d3d11_into(
+                    raw.0,
+                    frame.device_raw(),
+                    frame.texture_raw(),
+                    frame.width as c_int,
+                    frame.height as c_int,
+                    pts_us,
+                    i32::from(force_keyframe),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut metas,
+                    &mut count,
+                    &mut required,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            collect_batch(rc, metas, count, required, &err_buf)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(EncodedBatch {
+                gpu_fallback: true,
+                ..Default::default()
+            })
+        }
     }
 
     pub fn drain(&self, out: &mut [u8]) -> Result<EncodedBatch, LiveError> {
@@ -230,5 +309,51 @@ impl Encoder {
             )
         };
         collect_batch(rc, metas, count, required, &err_buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ffmpeg::probe_codecs;
+
+    #[test]
+    fn encode_nv12_produces_keyframe_and_rejects_invalid_inputs() -> Result<(), LiveError> {
+        let inv = probe_codecs(true, false);
+        let Some(backend) = inv.h264_encoders.first() else {
+            return Ok(());
+        };
+        let store = Arc::new(GpuFrameStore::new());
+        let enc = Encoder::open(
+            VideoEncoderConfig {
+                codec: "H264".to_string(),
+                backend: backend.clone(),
+                width: 0,
+                height: 0,
+                fps: 30,
+                kbps: 500,
+            },
+            store,
+        )?;
+        let mut out = vec![0u8; 64 * 1024];
+        let mut nv12 = vec![128u8; 64 * 96];
+        for frame in [PackedYuv::I420(&nv12), PackedYuv::Nv12(&nv12)] {
+            assert!(enc.encode_yuv(63, 64, frame, 0, true, &mut out).is_err());
+        }
+        for frame in [PackedYuv::I420(&nv12[..100]), PackedYuv::Nv12(&nv12[..100])] {
+            assert!(enc.encode_yuv(64, 64, frame, 0, true, &mut out).is_err());
+        }
+        for y in 0..64 {
+            for x in 0..64 {
+                nv12[y * 64 + x] = if (x / 8 + y / 8) % 2 == 0 { 220 } else { 32 };
+            }
+        }
+        let batch = enc.encode_yuv(64, 64, PackedYuv::Nv12(&nv12), 0, true, &mut out)?;
+        assert!(!batch.gpu_fallback);
+        assert!(batch.packets.iter().any(|p| p.keyframe && p.size > 0));
+
+        #[cfg(not(target_os = "windows"))]
+        assert!(enc.encode_gpu(1, 33_333, false, &mut out)?.gpu_fallback);
+        Ok(())
     }
 }

@@ -142,10 +142,25 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.FPS)))
 	defer ticker.Stop()
 	var buf *native.Buffer
+	var readbackErr error
 	for {
 		frame, err := captureNextInto(cap, 80, &buf)
 		if err != nil {
 			return err
+		}
+		if frame.GPUFrameID != 0 {
+			slot := yuvSlot{engine: eng, gpuFrameID: frame.GPUFrameID, info: frame.Image, buf: buf}
+			err = slot.ensureCPU()
+			_ = eng.ReleaseGPUFrame(frame.GPUFrameID)
+			if err != nil {
+				if readbackErr != nil {
+					return err
+				}
+				readbackErr = err
+				deadline = time.Now().Add(4 * time.Second)
+				continue
+			}
+			frame.Image, buf = slot.info, slot.buf
 		}
 		if frame.Image.HasFrame {
 			if err = out.sendYUVInfo(frame.Image, buf.Bytes(), 0); err != nil || req.One {
@@ -153,6 +168,9 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 			}
 			deadline = time.Time{}
 		} else if !deadline.IsZero() && time.Now().After(deadline) {
+			if readbackErr != nil {
+				return readbackErr
+			}
 			return ErrNoPreview
 		}
 		select {
@@ -172,31 +190,37 @@ func openCapture(eng liveengine.Engine, kind, target string, extra bool, fps, he
 }
 
 type latestSlotSender struct {
-	ch   chan *yuvSlot
-	done chan struct{}
-	once sync.Once
+	ch          chan *yuvSlot
+	done        chan struct{}
+	once        sync.Once
+	nextPreview time.Time
 }
 
-func newLatestSlotSender(out *ipcWriter, shm *shmRing, minInterval time.Duration, notifyShm bool) *latestSlotSender {
+// Throttle on the publisher thread before a synchronous GPU readback.
+func (s *latestSlotSender) preview(slot *yuvSlot, now time.Time) error {
+	if now.Before(s.nextPreview) {
+		return nil
+	}
+	if err := slot.ensureCPU(); err != nil {
+		return err
+	}
+	const interval = time.Second / PreviewFPS
+	if now.Sub(s.nextPreview) >= interval {
+		s.nextPreview = now
+	}
+	s.nextPreview = s.nextPreview.Add(interval)
+	pushLatestSlot(s.ch, slot)
+	return nil
+}
+
+func newLatestSlotSender(out *ipcWriter, shm *shmRing, notifyShm bool) *latestSlotSender {
 	s := &latestSlotSender{
 		ch:   make(chan *yuvSlot, 1),
 		done: make(chan struct{}),
 	}
 	go func() {
 		defer close(s.done)
-		var next time.Time
 		for slot := range s.ch {
-			if minInterval > 0 {
-				now := time.Now()
-				if now.Before(next) {
-					slot.release()
-					continue
-				}
-				if now.Sub(next) >= minInterval {
-					next = now
-				}
-				next = next.Add(minInterval)
-			}
 			var err error
 			switch {
 			case shm == nil:
@@ -250,7 +274,7 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool
 		return err
 	}
 	defer func() { _ = cap.Close() }()
-	backend, _ := cap.BackendInfo()
+	var backend string
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.Settings.FPS)))
 	defer ticker.Stop()
 	lastCapture := time.Now()
@@ -268,11 +292,21 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool
 		}
 		now := time.Now()
 		if f.Image.HasFrame {
+			slot.engine = eng
 			slot.info = f.Image
+			slot.gpuFrameID = f.GPUFrameID
+			slot.gpuDeviceID = f.GPUDeviceID
 			slot.sourceWidth = f.SourceWidth
 			slot.sourceHeight = f.SourceHeight
+			if current == nil || current.gpuDeviceID != f.GPUDeviceID {
+				backend, _ = cap.BackendInfo()
+			}
 			slot.backend, slot.colorInfo = backend, f.ColorInfo
-			expectedBytes = f.Image.YLen + f.Image.ULen + f.Image.VLen
+			if f.GPUFrameID == 0 {
+				expectedBytes = f.Image.YLen + f.Image.ULen + f.Image.VLen
+			} else {
+				expectedBytes = 1
+			}
 			current.release()
 			current = slot
 			lastCapture = now
@@ -439,12 +473,17 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		return
 	}
 	defer func() { _ = preview.Close() }()
-	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm, time.Second/PreviewFPS, false)
+	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm, false)
 	defer previewSender.close()
 
-	if !previewPaused.Load() {
-		pushLatestSlot(previewSender.ch, firstSlot)
+	sendPreview := func(slot *yuvSlot) {
+		if !previewPaused.Load() {
+			if err := previewSender.preview(slot, time.Now()); err != nil {
+				sendLog("preview readback failed: %v", err)
+			}
+		}
 	}
+	sendPreview(firstSlot)
 	firstSlot.release()
 
 	var audioWG sync.WaitGroup
@@ -498,8 +537,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			return
 		case slot = <-frames:
 		}
-		info := slot.info
-		info.PTSUs = time.Since(start).Microseconds()
+		ptsUs := time.Since(start).Microseconds()
 		status := publishStatus{Viewers: *viewers.Load()}
 		// Release unused hardware sessions before opening another codec.
 		for i, n := range status.Viewers {
@@ -512,7 +550,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 				continue
 			}
 			e := &encoders[i]
-			packets, err := e.encode(info, slot.buf, keyframes[i].Swap(false))
+			packets, err := e.encode(slot, ptsUs, keyframes[i].Swap(false))
 			if err != nil {
 				slot.release()
 				out.sendError(err)
@@ -534,9 +572,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 			previous, lastStatus = status, time.Now()
 		}
-		if !previewPaused.Load() {
-			pushLatestSlot(previewSender.ch, slot)
-		}
+		sendPreview(slot)
 		slot.release()
 	}
 }
@@ -612,7 +648,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 
 	pool := &yuvSlotPool{}
-	frameSender := newLatestSlotSender(out, frameShm, 0, true)
+	frameSender := newLatestSlotSender(out, frameShm, true)
 	defer frameSender.close()
 
 	inBuf := native.NewBuffer(256 * 1024)

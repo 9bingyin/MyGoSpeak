@@ -91,16 +91,13 @@ unsafe extern "C" {
         err_buf: *mut c_char,
         err_cap: usize,
     ) -> c_int;
-    pub(super) fn le_encoder_encode_i420_into(
+    pub(super) fn le_encoder_encode_yuv_into(
         enc: *mut LeEncoder,
         width: c_int,
         height: c_int,
-        y: *const u8,
-        y_stride: c_int,
-        u: *const u8,
-        u_stride: c_int,
-        v: *const u8,
-        v_stride: c_int,
+        pixels: *const u8,
+        pixels_len: usize,
+        nv12: c_int,
         pts_us: i64,
         force_keyframe: c_int,
         out_buf: *mut u8,
@@ -155,6 +152,26 @@ pub(super) fn c_err_string(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" {
+    pub(super) fn le_encoder_encode_d3d11_into(
+        enc: *mut LeEncoder,
+        d3d11_device: *mut std::ffi::c_void,
+        d3d11_texture: *mut std::ffi::c_void,
+        width: c_int,
+        height: c_int,
+        pts_us: i64,
+        force_keyframe: c_int,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_metas: *mut *const LePacketMeta,
+        out_count: *mut usize,
+        required_bytes: *mut usize,
+        err_buf: *mut c_char,
+        err_cap: usize,
+    ) -> c_int;
 }
 
 #[cfg(target_os = "linux")]

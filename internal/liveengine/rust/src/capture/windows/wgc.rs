@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -25,12 +25,15 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows_core::{IInspectable, Interface, factory};
 
+use super::gpu_nv12::{GpuNv12Processor, SourceCopy};
 use super::hdr_lut::{F16SrgbLut, ensure_staging_texture, query_monitor_hdr, read_staging_to_bgra};
-use super::{BgraFrame, LiveError};
+use super::{BgraFrame, LiveError, RawFrame};
 
 struct WgcSharedState {
-    latest: Option<(usize, usize, Vec<u8>, String)>,
+    latest: Option<(usize, usize, Vec<u8>, bool)>,
     spare: Vec<u8>,
+    latest_gpu: Option<(u32, u32, SourceCopy)>,
+    spare_gpu: Option<SourceCopy>,
 
     closed: bool,
     err: Option<String>,
@@ -41,8 +44,10 @@ pub(super) struct WgcCapture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     state: Arc<(Mutex<WgcSharedState>, Condvar)>,
+    gpu_proc: Option<GpuNv12Processor>,
     window: bool,
     handle: usize,
+    max_height: i64,
     color: (bool, f32),
     color_checked: Instant,
     pub(super) fps: u32,
@@ -50,9 +55,6 @@ pub(super) struct WgcCapture {
 
     pub(super) info: String,
 }
-
-// SAFETY: WgcCapture is accessed exclusively under Mutex; WinRT frame pool uses CreateFreeThreaded.
-unsafe impl Send for WgcCapture {}
 
 impl Drop for WgcCapture {
     fn drop(&mut self) {
@@ -71,7 +73,13 @@ impl WgcCapture {
         };
         query_monitor_hdr(monitor)
     }
-    pub(super) fn open(is_window: bool, handle_raw: usize, fps: u32) -> Result<Self, LiveError> {
+    pub(super) fn open(
+        is_window: bool,
+        handle_raw: usize,
+        fps: u32,
+        max_height: i64,
+        allow_gpu: bool,
+    ) -> Result<Self, LiveError> {
         let (is_hdr, sdr_white_nits) = Self::color_info(is_window, handle_raw);
 
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -93,6 +101,12 @@ impl WgcCapture {
         }?;
         let device = device.ok_or(LiveError::Invalid("WGC D3D11 device is None"))?;
         let ctx = ctx.ok_or(LiveError::Invalid("WGC D3D11 context is None"))?;
+        let gpu_proc = if allow_gpu {
+            GpuNv12Processor::open(&device, &ctx)
+        } else {
+            None
+        };
+        let use_gpu = gpu_proc.is_some();
 
         let dxgi_dev: IDXGIDevice = device.cast()?;
         // SAFETY: valid DXGI device.
@@ -129,6 +143,8 @@ impl WgcCapture {
             Mutex::new(WgcSharedState {
                 latest: None,
                 spare: Vec::new(),
+                latest_gpu: None,
+                spare_gpu: None,
 
                 closed: false,
                 err: None,
@@ -147,14 +163,14 @@ impl WgcCapture {
         unsafe impl Send for SendWgcCtx {}
 
         let cb_state = Arc::clone(&state);
-        let cb_lut = Arc::new(F16SrgbLut::new(is_hdr, sdr_white_nits));
-        let cb_wgc = Arc::new(Mutex::new(SendWgcCtx {
+        let cb_lut = LazyLock::new(move || F16SrgbLut::new(is_hdr, sdr_white_nits));
+        let cb_wgc = Mutex::new(SendWgcCtx {
             dev: device,
             ctx,
             winrt_dev,
             staging: None,
             size: init_size,
-        }));
+        });
 
         pool.FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
@@ -220,56 +236,71 @@ impl WgcCapture {
                             }
                             return Ok(());
                         }
-                        let dev = wgc.dev.clone();
                         let cw = (content_size.Width as usize).min(desc.Width as usize);
                         let ch = (content_size.Height as usize).min(desc.Height as usize);
-                        let mut bgra = cb_state
-                            .0
-                            .lock()
-                            .ok()
-                            .map(|mut g| std::mem::take(&mut g.spare))
-                            .unwrap_or_default();
-                        let result = ensure_staging_texture(
-                            &dev,
-                            &mut wgc.staging,
-                            desc.Width,
-                            desc.Height,
-                            desc.Format,
-                        )
-                        .and_then(|staging| {
-                            // SAFETY: staging matches the source texture, which is still live;
-                            // the mutex gives exclusive access to the immediate context.
-                            unsafe { wgc.ctx.CopyResource(&staging, &tex) };
-                            read_staging_to_bgra(
-                                &wgc.ctx,
-                                &staging,
-                                cw,
-                                ch,
+                        if use_gpu {
+                            let spare = cb_state.0.lock().ok().and_then(|mut g| g.spare_gpu.take());
+                            let result =
+                                SourceCopy::capture(&wgc.dev, &wgc.ctx, &tex, &desc, spare);
+                            if let Ok(mut g) = cb_state.0.lock() {
+                                match result {
+                                    Ok(slot) => {
+                                        if let Some((_, _, old)) =
+                                            g.latest_gpu.replace((cw as u32, ch as u32, slot))
+                                        {
+                                            g.spare_gpu = Some(old);
+                                        }
+                                    }
+                                    Err(err) => g.err = Some(err.to_string()),
+                                }
+                                cb_state.1.notify_one();
+                            }
+                        } else {
+                            let mut bgra = cb_state
+                                .0
+                                .lock()
+                                .ok()
+                                .map(|mut g| std::mem::take(&mut g.spare))
+                                .unwrap_or_default();
+                            let wgc = &mut *wgc;
+                            let result = ensure_staging_texture(
+                                &wgc.dev,
+                                &mut wgc.staging,
+                                desc.Width,
+                                desc.Height,
                                 desc.Format,
-                                &cb_lut,
-                                &mut bgra,
                             )
-                        });
-                        if let Ok(mut g) = cb_state.0.lock() {
-                            match result {
-                                Ok(()) => {
-                                    let tag = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                                        format!("wgc-16f-hdr({sdr_white_nits:.0}nits)->srgb")
-                                    } else {
-                                        "wgc-bgra".to_string()
-                                    };
-                                    if let Some((_, _, old, _)) =
-                                        g.latest.replace((cw, ch, bgra, tag))
-                                    {
-                                        g.spare = old;
+                            .and_then(|staging| {
+                                // SAFETY: staging matches the source texture, which is still live;
+                                // the mutex gives exclusive access to the immediate context.
+                                unsafe { wgc.ctx.CopyResource(&staging, &tex) };
+                                read_staging_to_bgra(
+                                    &wgc.ctx,
+                                    &staging,
+                                    cw,
+                                    ch,
+                                    desc.Format,
+                                    &cb_lut,
+                                    &mut bgra,
+                                )
+                            });
+                            if let Ok(mut g) = cb_state.0.lock() {
+                                match result {
+                                    Ok(()) => {
+                                        let is_16f = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                                        if let Some((_, _, old, _)) =
+                                            g.latest.replace((cw, ch, bgra, is_16f))
+                                        {
+                                            g.spare = old;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        g.spare = bgra;
+                                        g.err = Some(err.to_string());
                                     }
                                 }
-                                Err(err) => {
-                                    g.spare = bgra;
-                                    g.err = Some(err.to_string());
-                                }
+                                cb_state.1.notify_one();
                             }
-                            cb_state.1.notify_one();
                         }
                     }
                     let _ = frame.Close();
@@ -284,6 +315,7 @@ impl WgcCapture {
                 if let Ok(mut g) = close_state.0.lock() {
                     g.closed = true;
                     g.latest = None;
+                    g.latest_gpu = None;
                     close_state.1.notify_all();
                 }
                 Ok(())
@@ -293,7 +325,8 @@ impl WgcCapture {
         session.StartCapture()?;
 
         let info = format!(
-            "win-wgc {} hdr={} sdr_white={:.0}nits",
+            "win-wgc{} {} hdr={} sdr_white={:.0}nits",
+            if use_gpu { "-gpu-nv12" } else { "" },
             if is_window { "window" } else { "monitor" },
             is_hdr,
             sdr_white_nits
@@ -303,8 +336,10 @@ impl WgcCapture {
             pool,
             session,
             state,
+            gpu_proc,
             window: is_window,
             handle: handle_raw,
+            max_height,
             color: (is_hdr, sdr_white_nits),
             color_checked: Instant::now(),
             fps,
@@ -319,20 +354,52 @@ impl WgcCapture {
         }
     }
 
-    pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, LiveError> {
+    fn reopen(&mut self, allow_gpu: bool) -> Result<(), LiveError> {
+        let start = self.start;
+        *self = Self::open(
+            self.window,
+            self.handle,
+            self.fps,
+            self.max_height,
+            allow_gpu,
+        )?;
+        self.start = start;
+        Ok(())
+    }
+
+    pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<RawFrame>, LiveError> {
+        if self
+            .gpu_proc
+            .as_ref()
+            .is_some_and(GpuNv12Processor::readback_failed)
+        {
+            self.reopen(false)?;
+        }
         if self.color_checked.elapsed() >= Duration::from_secs(1) {
             self.color_checked = Instant::now();
             if Self::color_info(self.window, self.handle) != self.color {
-                let start = self.start;
-                *self = Self::open(self.window, self.handle, self.fps)?;
-                self.start = start;
+                self.reopen(self.gpu_proc.is_some())?;
             }
         }
+        match self.take_frame(timeout_ms) {
+            Err(LiveError::Closed(reason)) => Err(LiveError::Closed(reason)),
+            Err(err) if self.gpu_proc.is_some() => {
+                // FrameArrived captured the selected path. Reopen it on this apartment
+                // so subsequent callbacks use CPU staging, even for a static desktop.
+                eprintln!("WGC GPU capture failed, switching to CPU: {err}");
+                self.reopen(false)?;
+                self.take_frame(timeout_ms)
+            }
+            result => result,
+        }
+    }
+
+    fn take_frame(&mut self, timeout_ms: u32) -> Result<Option<RawFrame>, LiveError> {
         let (mu, cv) = &*self.state;
         let g = mu.lock().map_err(|_| LiveError::LockPoisoned("WGC"))?;
         let (mut g, _) = cv
             .wait_timeout_while(g, Duration::from_millis(timeout_ms as u64), |g| {
-                g.latest.is_none() && g.err.is_none() && !g.closed
+                g.latest_gpu.is_none() && g.latest.is_none() && g.err.is_none() && !g.closed
             })
             .map_err(|_| LiveError::LockPoisoned("WGC"))?;
         if g.closed {
@@ -341,13 +408,53 @@ impl WgcCapture {
         if let Some(ref e) = g.err {
             return Err(LiveError::Backend(e.clone()));
         }
-        Ok(g.latest.take().map(|(w, h, data, color_info)| BgraFrame {
-            width: w as i64,
-            height: h as i64,
-            stride: (w * 4) as i64,
-            data,
-            pts_us: self.start.elapsed().as_micros() as i64,
-            color_info,
+        if let Some((cw, ch, slot)) = g.latest_gpu.take() {
+            drop(g);
+            let pts_us = self.start.elapsed().as_micros() as i64;
+            let format = slot.format;
+            let res = self
+                .gpu_proc
+                .as_mut()
+                .ok_or(LiveError::Invalid("WGC GPU processor missing"))
+                .and_then(|proc| {
+                    proc.process(
+                        &slot.tex,
+                        Some(&slot.srv),
+                        cw,
+                        ch,
+                        self.max_height,
+                        self.color.0,
+                        self.color.1,
+                        pts_us,
+                    )
+                });
+            if let Ok(mut g) = self.state.0.lock() {
+                g.spare_gpu = Some(slot);
+            }
+            return Ok(res?.map(|frame| RawFrame::Gpu {
+                frame,
+                source_width: i64::from(cw),
+                source_height: i64::from(ch),
+                color_info: if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                    format!("wgc-gpu-16f-hdr({:.0}nits)->nv12", self.color.1)
+                } else {
+                    "wgc-gpu-nv12".to_string()
+                },
+            }));
+        }
+        Ok(g.latest.take().map(|(w, h, data, is_16f)| {
+            RawFrame::Bgra(BgraFrame {
+                width: w as i64,
+                height: h as i64,
+                stride: (w * 4) as i64,
+                data,
+                pts_us: self.start.elapsed().as_micros() as i64,
+                color_info: if is_16f {
+                    format!("wgc-16f-hdr({:.0}nits)->srgb", self.color.1)
+                } else {
+                    "wgc-bgra".to_string()
+                },
+            })
         }))
     }
 }

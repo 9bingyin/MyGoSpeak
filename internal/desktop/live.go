@@ -154,19 +154,32 @@ func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 	// The bitmap borrows the YUV planes until the next frame. Drop it on pause too.
 	ui.Show(func() bool { return !paused() }, func() {
 		bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+		frameGen := ui.NewSignal(uint64(0))
+		var renderer livePictureRenderer
 		var cancel func()
 		var tick func()
 		tick = func() {
 			if d.UpdateBitmap(bm) {
 				_, h := bm.Size()
 				height.Set(h)
+				frameGen.Set(frameGen.Peek() + 1)
 			}
 			cancel = c.After(interval, tick)
 		}
 		cancel = c.After(0, tick)
-		ui.OnCleanup(func() { cancel() })
+		ui.OnCleanup(func() {
+			cancel()
+			renderer.reset()
+		})
 		ui.Show(func() bool { return height.Get() > 0 }, func() {
-			ui.Image(bm).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+			box := ui.Box().Role(ui.RoleImage).Style(s.Width(s.Fill), s.Height(s.Fill))
+			ui.Effect(func() {
+				frameGen.Get()
+				box.Repaint()
+			})
+			box.Draw(func(p *ui.Painter, r ui.Rect) {
+				renderer.draw(p, r, bm, frameGen.Peek())
+			})
 		}, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	})
 	return height

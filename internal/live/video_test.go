@@ -24,13 +24,13 @@ func TestMain(m *testing.M) {
 }
 
 func TestBroadcastDefaults(t *testing.T) {
-	for height, kbps := range map[int]int{480: 1500, 720: 3000, 1080: 5000} {
+	for height, kbps := range map[int]int{480: 1500, 720: 3000, 1080: 3000, 1440: 8000} {
 		got := Settings{Height: height}.Normalized()
 		if got.Height != height || got.FPS != 30 || got.Kbps != kbps {
 			t.Errorf("%dp: got %+v", height, got)
 		}
 	}
-	if got := (Settings{}).Normalized(); got.Height != 720 || got.Kbps != 3000 {
+	if got := (Settings{}).Normalized(); got.Height != 1080 || got.Kbps != 3000 {
 		t.Errorf("default: %+v", got)
 	}
 	custom := Settings{Height: 1080, FPS: 60, Kbps: 8700, Codec: HEVC, AudioKbps: 192}
@@ -169,6 +169,136 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	}
 }
 
+type testGPUFrames struct {
+	liveengine.Engine
+	reads, releases int
+}
+
+func (g *testGPUFrames) ReadGPUFrame(id int64, dst *native.Buffer) (liveengine.YUVFrameInfo, error) {
+	g.reads++
+	if id == 1 {
+		return liveengine.YUVFrameInfo{}, os.ErrInvalid
+	}
+	return liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2,
+		YStride: 2, UStride: 2, YLen: 4, ULen: 2}, nil
+}
+
+func (g *testGPUFrames) ReleaseGPUFrame(int64) error {
+	g.releases++
+	return nil
+}
+
+func TestPreviewThrottlesBeforeReadbackAndRetainsFrame(t *testing.T) {
+	engine := &testGPUFrames{}
+	pool := &yuvSlotPool{}
+	sender := latestSlotSender{ch: make(chan *yuvSlot, 1)}
+	start := time.Now()
+	for i := range 4 {
+		slot := pool.get(1)
+		slot.engine, slot.gpuFrameID = engine, int64(i+2)
+		slot.info = liveengine.YUVFrameInfo{HasFrame: true, YLen: 4, ULen: 2}
+		if err := sender.preview(slot, start.Add(time.Duration(i)*time.Second/60)); err != nil {
+			t.Fatal(err)
+		}
+		slot.release()
+	}
+	if engine.reads != 2 || engine.releases != 3 {
+		t.Fatalf("60 fps input: reads=%d releases=%d", engine.reads, engine.releases)
+	}
+	slot := <-sender.ch
+	defer slot.release()
+	if slot.gpuFrameID != 4 || slot.buf.Len() < 6 {
+		t.Fatalf("unexpected preview slot: id=%d bytes=%d", slot.gpuFrameID, slot.buf.Len())
+	}
+	if err := slot.ensureCPU(); err != nil || engine.reads != 2 {
+		t.Fatalf("encoder didn't reuse preview readback: reads=%d err=%v", engine.reads, err)
+	}
+}
+
+type testGPUFallback struct {
+	liveengine.VideoEncoder
+	gpuErr  error
+	stalled bool
+	forced  bool
+}
+
+func (e *testGPUFallback) EncodeGPU(_ int64, _ int64, force bool, _ *native.Buffer) (liveengine.EncodedBatch, error) {
+	e.forced = force
+	return liveengine.EncodedBatch{GPUFallback: e.gpuErr == nil && !e.stalled}, e.gpuErr
+}
+
+func (e *testGPUFallback) EncodeNV12(_, _ int, _ *native.Buffer, _ int64, force bool, dst *native.Buffer) (liveengine.EncodedBatch, error) {
+	e.forced = force
+	// An IDR without SPS/PPS must not inherit them from the old context.
+	n := copy(dst.Bytes(), []byte{0, 0, 1, 0x65, 0x99})
+	return liveengine.EncodedBatch{Packets: []liveengine.EncodedPacketInfo{{Size: n, Keyframe: true}}}, nil
+}
+
+func (e *testGPUFallback) EncodeI420(_, _ int, _ *native.Buffer, _ int64, force bool, _ *native.Buffer) (liveengine.EncodedBatch, error) {
+	e.forced = force
+	return liveengine.EncodedBatch{}, nil
+}
+
+func TestGPUInputRecovery(t *testing.T) {
+	for name, enc := range map[string]*testGPUFallback{
+		"unsupported":   {},
+		"runtime error": {gpuErr: os.ErrInvalid},
+		"no output":     {stalled: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine := &testGPUFrames{}
+			slot := (&yuvSlotPool{}).get(6)
+			defer slot.release()
+			slot.engine, slot.gpuFrameID, slot.gpuDeviceID = engine, 2, 1
+			slot.info = liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2, YLen: 4, ULen: 2}
+			p := publishEncoder{enc: enc, candidates: []string{"test"}, settings: Settings{Codec: H264},
+				width: 2, height: 2, gpuDeviceID: 1, ready: true, lastOutput: time.Now(), log: t.Logf}
+			p.headers.prepare(H264, []byte{0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2})
+			if enc.stalled {
+				p.lastOutput = p.lastOutput.Add(-3 * time.Second)
+			}
+			out, err := p.encode(slot, 33_333, false)
+			if err != nil || len(out) != 0 || !enc.forced || engine.reads != 1 || !p.gpuDisabled || p.ready {
+				t.Fatalf("fallback: err=%v packets=%d forced=%v reads=%d disabled=%v ready=%v", err, len(out), enc.forced, engine.reads, p.gpuDisabled, p.ready)
+			}
+
+			// Same dimensions, fresh device: try GPU input again with a clean stream.
+			slot.gpuDeviceID++
+			enc.gpuErr, enc.stalled, enc.forced = nil, true, false
+			p.ready = true
+			if _, err := p.encode(slot, 66_666, false); err != nil || p.gpuDisabled || p.ready || !enc.forced {
+				t.Fatalf("device change: err=%v disabled=%v ready=%v forced=%v", err, p.gpuDisabled, p.ready, enc.forced)
+			}
+		})
+	}
+}
+
+func TestReadbackFailureKeepsEncoderForCPURecovery(t *testing.T) {
+	engine := &testGPUFrames{}
+	enc := &testGPUFallback{}
+	publisher := publishEncoder{enc: enc, candidates: []string{"test"}, log: t.Logf}
+	pool := &yuvSlotPool{}
+	slot := pool.get(6)
+	slot.engine, slot.gpuFrameID = engine, 1
+	slot.info = liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2, YLen: 4, ULen: 2}
+	for range 2 {
+		if _, err := publisher.encode(slot, 0, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slot.release()
+	cpu := pool.get(6)
+	defer cpu.release()
+	cpu.info = liveengine.YUVFrameInfo{HasFrame: true, Format: "i420", Width: 2, Height: 2,
+		YStride: 2, UStride: 1, VStride: 1, YLen: 4, ULen: 1, VLen: 1}
+	if _, err := publisher.encode(cpu, 33_333, false); err != nil {
+		t.Fatal(err)
+	}
+	if engine.reads != 1 || engine.releases != 1 || !enc.forced || publisher.enc != enc {
+		t.Fatalf("CPU recovery: reads=%d releases=%d forced=%v", engine.reads, engine.releases, enc.forced)
+	}
+}
+
 func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
 	if err != nil || len(opts[0].Encoders) == 0 {
@@ -191,7 +321,8 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 	}
 	defer enc.close()
 	for range 2 {
-		packets, err := enc.encode(f, yuvBuf, false)
+		slot := &yuvSlot{info: f, buf: yuvBuf}
+		packets, err := enc.encode(slot, f.PTSUs, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,6 +333,36 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 		if len(enc.candidates) != 1 || enc.candidates[0] != opts[0].Encoders[0] {
 			t.Fatalf("unexpected candidates after close: %v", enc.candidates)
 		}
+	}
+	// Verify packed NV12 slots encode cleanly through publishEncoder as well.
+	nv12Buf := native.NewBuffer(320 * 180 * 3 / 2)
+	nv12Bytes := nv12Buf.Bytes()
+	for i := range 320 * 180 {
+		nv12Bytes[i] = 200
+	}
+	for i := 320 * 180; i < len(nv12Bytes); i++ {
+		nv12Bytes[i] = 128
+	}
+	nv12Slot := &yuvSlot{
+		info: liveengine.YUVFrameInfo{
+			HasFrame: true,
+			Format:   "nv12",
+			Width:    320,
+			Height:   180,
+			YStride:  320,
+			UStride:  320,
+			YLen:     320 * 180,
+			ULen:     320 * 90,
+			Matrix:   "bt709",
+		},
+		buf: nv12Buf,
+	}
+	packets, err := enc.encode(nv12Slot, 33_333, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(packets) == 0 || !packets[0].Keyframe {
+		t.Fatal("expected a decodable keyframe for NV12 input")
 	}
 }
 

@@ -14,6 +14,7 @@ mod audio;
 mod capture;
 mod error;
 mod ffmpeg;
+mod gpu;
 
 use error::LiveError;
 use std::sync::Arc;
@@ -27,11 +28,13 @@ use mygo::{
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     Ok(Arc::new(LiveEngine {
         scaler: ffmpeg::Scaler::new()?,
+        gpu_frames: Arc::new(gpu::GpuFrameStore::new()),
     }))
 }
 
 struct LiveEngine {
     scaler: ffmpeg::Scaler,
+    gpu_frames: Arc<gpu::GpuFrameStore>,
 }
 
 fn input_bytes<'a>(buf: &'a Buffer, len: i64, dst: &Buffer) -> Result<&'a [u8], LiveError> {
@@ -91,7 +94,7 @@ impl Engine for LiveEngine {
     }
 
     fn open_video_encoder(&self, cfg: VideoEncoderConfig) -> Result<Arc<dyn VideoEncoder>, Error> {
-        let enc = ffmpeg::Encoder::open(cfg)?;
+        let enc = ffmpeg::Encoder::open(cfg, Arc::clone(&self.gpu_frames))?;
         Ok(Arc::new(enc))
     }
 
@@ -101,7 +104,10 @@ impl Engine for LiveEngine {
     }
 
     fn open_capture(&self, cfg: CaptureConfig) -> Result<Arc<dyn VideoCapture>, Error> {
-        Ok(Arc::new(capture::Capture::open(cfg)?))
+        Ok(Arc::new(capture::Capture::open(
+            cfg,
+            Arc::clone(&self.gpu_frames),
+        )?))
     }
 
     fn open_live_audio(&self, cfg: LiveAudioConfig) -> Result<Arc<dyn LiveAudio>, Error> {
@@ -129,6 +135,14 @@ impl Engine for LiveEngine {
             dst.bytes_mut(),
         )?)
     }
+
+    fn read_gpu_frame(&self, gpu_frame_id: i64, mut dst: Buffer) -> Result<YUVFrameInfo, Error> {
+        Ok(self.gpu_frames.read_nv12(gpu_frame_id, dst.bytes_mut())?)
+    }
+
+    fn release_gpu_frame(&self, gpu_frame_id: i64) -> Result<(), Error> {
+        Ok(self.gpu_frames.release(gpu_frame_id)?)
+    }
 }
 
 impl From<LiveError> for Error {
@@ -144,6 +158,11 @@ impl LiveAudio for audio::Session {
     fn next_packet(&self, timeout_ms: i64, mut dst: Buffer) -> Result<OpusPacketInfo, Error> {
         Ok(self.next_packet(timeout_ms, dst.bytes_mut())?)
     }
+}
+
+enum PackedYuv<'a> {
+    I420(&'a [u8]),
+    Nv12(&'a [u8]),
 }
 
 impl VideoEncoder for ffmpeg::Encoder {
@@ -181,14 +200,41 @@ impl VideoEncoder for ffmpeg::Encoder {
         force_keyframe: bool,
         mut out: Buffer,
     ) -> Result<EncodedBatch, Error> {
-        Ok(self.encode_i420(
+        Ok(self.encode_yuv(
             width,
             height,
-            input_bytes(&pixels, pixels.len() as i64, &out)?,
+            PackedYuv::I420(input_bytes(&pixels, pixels.len() as i64, &out)?),
             pts_us,
             force_keyframe,
             out.bytes_mut(),
         )?)
+    }
+    fn encode_nv12(
+        &self,
+        width: i64,
+        height: i64,
+        pixels: Buffer,
+        pts_us: i64,
+        force_keyframe: bool,
+        mut out: Buffer,
+    ) -> Result<EncodedBatch, Error> {
+        Ok(self.encode_yuv(
+            width,
+            height,
+            PackedYuv::Nv12(input_bytes(&pixels, pixels.len() as i64, &out)?),
+            pts_us,
+            force_keyframe,
+            out.bytes_mut(),
+        )?)
+    }
+    fn encode_gpu(
+        &self,
+        gpu_frame_id: i64,
+        pts_us: i64,
+        force_keyframe: bool,
+        mut out: Buffer,
+    ) -> Result<EncodedBatch, Error> {
+        Ok(self.encode_gpu(gpu_frame_id, pts_us, force_keyframe, out.bytes_mut())?)
     }
     fn drain(&self, mut out: Buffer) -> Result<EncodedBatch, Error> {
         Ok(self.drain(out.bytes_mut())?)

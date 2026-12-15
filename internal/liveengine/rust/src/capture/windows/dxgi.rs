@@ -22,31 +22,36 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows_core::Interface;
 
+use super::gpu_nv12::GpuNv12Processor;
 use super::hdr_lut::{F16SrgbLut, ensure_staging_texture, query_monitor_hdr, read_staging_to_bgra};
-use super::{BgraFrame, LiveError};
+use super::{BgraFrame, LiveError, RawFrame};
 
 pub(super) struct DxgiScreenCapture {
     pub(super) monitor_raw: usize,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
+    gpu_proc: Option<GpuNv12Processor>,
     staging: Option<ID3D11Texture2D>,
     bgra_scratch: Vec<u8>,
     is_hdr: bool,
     sdr_white_nits: f32,
-    lut: F16SrgbLut,
+    lut: Option<F16SrgbLut>,
     pub(super) fps: u32,
+    pub(super) max_height: i64,
     pub(super) start: Instant,
     pub(super) lost: bool,
 
     pub(super) info: String,
 }
 
-// SAFETY: DxgiScreenCapture is owned exclusively inside a Mutex.
-unsafe impl Send for DxgiScreenCapture {}
-
 impl DxgiScreenCapture {
-    pub(super) fn open(monitor_raw: usize, fps: u32) -> Result<Self, LiveError> {
+    pub(super) fn open(
+        monitor_raw: usize,
+        fps: u32,
+        max_height: i64,
+        allow_gpu: bool,
+    ) -> Result<Self, LiveError> {
         let monitor = HMONITOR(monitor_raw as *mut c_void);
 
         // SAFETY: standard DXGI/D3D11 creation and DuplicateOutput1.
@@ -99,6 +104,11 @@ impl DxgiScreenCapture {
             )?;
             let device = device.ok_or(LiveError::Invalid("D3D11 device is None"))?;
             let ctx = ctx.ok_or(LiveError::Invalid("D3D11 context is None"))?;
+            let gpu_proc = if allow_gpu {
+                GpuNv12Processor::open(&device, &ctx)
+            } else {
+                None
+            };
 
             let prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -111,22 +121,25 @@ impl DxgiScreenCapture {
             }
             let dupl = dupl?;
 
-            let lut = F16SrgbLut::new(is_hdr, sdr_white_nits);
             let info = format!(
-                "win-dxgi-dupl1 hdr={} sdr_white={:.0}nits",
-                is_hdr, sdr_white_nits
+                "win-dxgi-dupl1{} hdr={} sdr_white={:.0}nits",
+                if gpu_proc.is_some() { "-gpu-nv12" } else { "" },
+                is_hdr,
+                sdr_white_nits
             );
             Ok(Self {
                 monitor_raw: monitor.0 as usize,
                 device,
                 ctx,
                 dupl,
+                gpu_proc,
                 staging: None,
                 bgra_scratch: Vec::new(),
                 is_hdr,
                 sdr_white_nits,
-                lut,
+                lut: None,
                 fps: fps.max(1),
+                max_height,
                 start: Instant::now(),
                 lost: false,
 
@@ -139,7 +152,21 @@ impl DxgiScreenCapture {
         self.bgra_scratch = buf;
     }
 
-    pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, LiveError> {
+    pub(super) fn uses_gpu(&self) -> bool {
+        self.gpu_proc.is_some()
+    }
+
+    pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<RawFrame>, LiveError> {
+        if self
+            .gpu_proc
+            .as_ref()
+            .is_some_and(GpuNv12Processor::readback_failed)
+        {
+            // Recreate duplication to obtain a fresh first frame on an idle desktop.
+            self.gpu_proc = None;
+            self.lost = true;
+            return Ok(None);
+        }
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         // SAFETY: valid out pointers; ReleaseFrame paired on success.
@@ -150,13 +177,55 @@ impl DxgiScreenCapture {
 
         match hr {
             Ok(()) => {
-                let read_res = (|| -> Result<(usize, usize, Vec<u8>, String), LiveError> {
+                let pts_us = self.start.elapsed().as_micros() as i64;
+                let read_res = (|| -> Result<Option<RawFrame>, LiveError> {
                     let res =
                         resource.ok_or(LiveError::Invalid("AcquireNextFrame resource is None"))?;
                     let tex: ID3D11Texture2D = res.cast()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     // SAFETY: valid texture.
                     unsafe { tex.GetDesc(&mut desc) };
+                    if let Some(gpu_proc) = self.gpu_proc.as_mut() {
+                        match gpu_proc.process(
+                            &tex,
+                            None,
+                            desc.Width,
+                            desc.Height,
+                            self.max_height,
+                            self.is_hdr,
+                            self.sdr_white_nits,
+                            pts_us,
+                        ) {
+                            Ok(None) => return Ok(None),
+                            Ok(Some(frame)) => {
+                                let color_tag = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                                    if self.is_hdr {
+                                        format!(
+                                            "dxgi-gpu-16f-hdr({:.0}nits)->nv12",
+                                            self.sdr_white_nits
+                                        )
+                                    } else {
+                                        "dxgi-gpu-16f-acm->nv12".to_string()
+                                    }
+                                } else if desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+                                    "dxgi-gpu-bgra-srgb->nv12".to_string()
+                                } else {
+                                    "dxgi-gpu-nv12".to_string()
+                                };
+                                return Ok(Some(RawFrame::Gpu {
+                                    frame,
+                                    source_width: i64::from(desc.Width),
+                                    source_height: i64::from(desc.Height),
+                                    color_info: color_tag,
+                                }));
+                            }
+                            Err(err) => {
+                                eprintln!("DXGI GPU capture failed, switching to CPU: {err}");
+                                self.gpu_proc = None;
+                                self.info = self.info.replace("-gpu-nv12", "");
+                            }
+                        }
+                    }
                     let staging = ensure_staging_texture(
                         &self.device,
                         &mut self.staging,
@@ -173,7 +242,9 @@ impl DxgiScreenCapture {
                         desc.Width as usize,
                         desc.Height as usize,
                         desc.Format,
-                        &self.lut,
+                        self.lut.get_or_insert_with(|| {
+                            F16SrgbLut::new(self.is_hdr, self.sdr_white_nits)
+                        }),
                         &mut bgra,
                     );
                     if let Err(err) = res {
@@ -191,7 +262,14 @@ impl DxgiScreenCapture {
                     } else {
                         "dxgi-bgra-unorm".to_string()
                     };
-                    Ok((desc.Width as usize, desc.Height as usize, bgra, color_tag))
+                    Ok(Some(RawFrame::Bgra(BgraFrame {
+                        width: i64::from(desc.Width),
+                        height: i64::from(desc.Height),
+                        stride: i64::from(desc.Width) * 4,
+                        data: bgra,
+                        pts_us,
+                        color_info: color_tag,
+                    })))
                 })();
                 // SAFETY: paired with AcquireNextFrame Ok(()).
                 if let Err(err) = unsafe { self.dupl.ReleaseFrame() } {
@@ -201,17 +279,7 @@ impl DxgiScreenCapture {
                     }
                     return Err(err.into());
                 }
-                let (w, h, bgra, color_tag) = read_res?;
-                self.info = color_tag.clone();
-
-                Ok(Some(BgraFrame {
-                    width: w as i64,
-                    height: h as i64,
-                    stride: (w * 4) as i64,
-                    data: bgra,
-                    pts_us: self.start.elapsed().as_micros() as i64,
-                    color_info: color_tag,
-                }))
+                read_res
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
             Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {

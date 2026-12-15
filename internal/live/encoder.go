@@ -13,12 +13,18 @@ import (
 
 const initialEncodedBufBytes = 1 << 20 // 1 MiB reusable buffer for encoded access units
 
-// yuvSlot owns a native.Buffer holding packed YUV planes and returns to its pool
-// when all consumers (capture, encoder, preview) release it.
+// yuvSlot owns a native.Buffer holding packed YUV planes and/or a GPU-resident
+// NV12 frame handle inside liveengine.Engine, returning to its pool when all
+// consumers (capture, encoder, preview) release it.
 type yuvSlot struct {
 	pool         *yuvSlotPool
+	engine       liveengine.Engine
 	buf          *native.Buffer
 	info         liveengine.YUVFrameInfo
+	gpuFrameID   int64
+	gpuDeviceID  int64
+	cpuReady     bool
+	readErr      error
 	sourceWidth  int
 	sourceHeight int
 	backend      string
@@ -30,14 +36,45 @@ func (s *yuvSlot) release() {
 	if s == nil {
 		return
 	}
-	if s.refs.Add(-1) == 0 && s.pool != nil {
-		s.pool.put(s)
+	if s.refs.Add(-1) == 0 {
+		if s.gpuFrameID != 0 && s.engine != nil {
+			_ = s.engine.ReleaseGPUFrame(s.gpuFrameID)
+		}
+		s.gpuFrameID = 0
+		s.gpuDeviceID = 0
+		s.readErr = nil
+		s.engine = nil
+		if s.pool != nil {
+			s.pool.put(s)
+		}
 	}
+}
+
+func (s *yuvSlot) ensureCPU() error {
+	if s.cpuReady || s.gpuFrameID == 0 || s.readErr != nil {
+		return s.readErr
+	}
+	s.ensureSize(s.info.YLen + s.info.ULen + s.info.VLen)
+	info, err := s.engine.ReadGPUFrame(s.gpuFrameID, s.buf)
+	if err == nil && !info.HasFrame {
+		err = errors.New("GPU frame readback returned no frame")
+	}
+	if err != nil {
+		s.readErr = err
+		return err
+	}
+	info.PTSUs = s.info.PTSUs
+	s.info = info
+	s.cpuReady = true
+	return nil
 }
 
 // Native allocations are reclaimed by GC but don't contribute to the Go
 // heap trigger. Grow geometrically during resize instead of once per frame.
 func growBuffer(buf *native.Buffer, n int) *native.Buffer {
+	if buf == nil {
+		return native.NewBuffer(max(1, n))
+	}
 	if n <= buf.Len() {
 		return buf
 	}
@@ -66,6 +103,7 @@ func (p *yuvSlotPool) get(initialBytes int) *yuvSlot {
 	} else if initialBytes > 0 {
 		s.ensureSize(initialBytes)
 	}
+	s.cpuReady = false
 	s.refs.Store(1)
 	return s
 }
@@ -95,6 +133,9 @@ type publishEncoder struct {
 	width, height            int
 	headers                  parameterSets
 	ready                    bool
+	gpuDeviceID              int64
+	gpuDisabled              bool
+	gpuLogged                bool
 	lastOutput, keyRequested time.Time
 	lastReport               time.Time
 	frames                   int
@@ -110,22 +151,41 @@ func (e *publishEncoder) close() {
 	}
 }
 
-func (e *publishEncoder) encodeBuffer(enc liveengine.VideoEncoder, f liveengine.YUVFrameInfo, pixels *native.Buffer, force bool) (liveengine.EncodedBatch, error) {
-	if !f.HasFrame || f.Width != f.YStride || f.UStride*2 != f.Width || f.VStride != f.UStride || f.YLen != f.Width*f.Height || f.ULen*4 != f.YLen || f.VLen != f.ULen {
-		return liveengine.EncodedBatch{}, errors.New("invalid packed I420 frame")
+func (e *publishEncoder) encodeFrame(slot *yuvSlot, gpu bool, ptsUs int64, force bool) (liveengine.EncodedBatch, error) {
+	f := slot.info
+	if !gpu && !f.HasFrame {
+		return liveengine.EncodedBatch{}, errors.New("empty YUV frame")
 	}
 	if e.outBuf == nil {
 		e.outBuf = native.NewBuffer(initialEncodedBufBytes)
 	}
-	batch, err := enc.EncodeI420(f.Width, f.Height, pixels, f.PTSUs, force, e.outBuf)
+	var (
+		batch liveengine.EncodedBatch
+		err   error
+	)
+	switch {
+	case gpu:
+		batch, err = e.enc.EncodeGPU(slot.gpuFrameID, ptsUs, force, e.outBuf)
+	case f.Format == "nv12":
+		if f.Width != f.YStride || f.UStride != f.Width || f.VStride != 0 || f.YLen != f.Width*f.Height || f.ULen*2 != f.YLen || f.VLen != 0 {
+			return liveengine.EncodedBatch{}, errors.New("invalid packed NV12 frame")
+		}
+		batch, err = e.enc.EncodeNV12(f.Width, f.Height, slot.buf, ptsUs, force, e.outBuf)
+	default:
+		if f.Width != f.YStride || f.UStride*2 != f.Width || f.VStride != f.UStride || f.YLen != f.Width*f.Height || f.ULen*4 != f.YLen || f.VLen != f.ULen {
+			return liveengine.EncodedBatch{}, errors.New("invalid packed I420 frame")
+		}
+		batch, err = e.enc.EncodeI420(f.Width, f.Height, slot.buf, ptsUs, force, e.outBuf)
+	}
 	if err == nil && batch.RequiredBytes > 0 {
 		e.outBuf = growBuffer(e.outBuf, batch.RequiredBytes)
-		batch, err = enc.Drain(e.outBuf)
+		batch, err = e.enc.Drain(e.outBuf)
 	}
 	return batch, err
 }
 
-func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer, force bool) ([]encodedPacket, error) {
+func (e *publishEncoder) encode(slot *yuvSlot, ptsUs int64, force bool) ([]encodedPacket, error) {
+	f := slot.info
 	var err error
 	for {
 		if e.enc == nil {
@@ -136,11 +196,19 @@ func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer
 				return nil, err
 			}
 			e.name = e.candidates[0]
+			e.gpuDisabled = false
+			e.gpuLogged = false
 			e.log("opening encoder=%s %dx%d@%d", e.name, f.Width, f.Height, e.settings.FPS)
-			e.enc, err = e.engine.OpenVideoEncoder(liveengine.VideoEncoderConfig{
-				Codec: e.settings.Codec, Backend: e.name, Width: f.Width, Height: f.Height,
+			cfg := liveengine.VideoEncoderConfig{
+				Codec: e.settings.Codec, Backend: e.name,
 				FPS: e.settings.FPS, Kbps: e.settings.Kbps,
-			})
+			}
+			// Zero dimensions defer opening FFmpeg until the first GPU frame
+			// supplies its device. Don't create a throwaway CPU-input session.
+			if slot.gpuFrameID == 0 {
+				cfg.Width, cfg.Height = f.Width, f.Height
+			}
+			e.enc, err = e.engine.OpenVideoEncoder(cfg)
 			if err != nil {
 				e.enc = nil
 				e.candidates = e.candidates[1:]
@@ -150,6 +218,11 @@ func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer
 			e.width = 0
 		}
 		now := time.Now()
+		if e.gpuDeviceID != slot.gpuDeviceID {
+			e.gpuDeviceID = slot.gpuDeviceID
+			e.gpuDisabled, e.gpuLogged = false, false
+			e.width = 0
+		}
 		if e.width != f.Width || e.height != f.Height {
 			e.width, e.height = f.Width, f.Height
 			e.headers = parameterSets{}
@@ -161,9 +234,23 @@ func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer
 		if force && e.keyRequested.IsZero() {
 			e.keyRequested = now
 		}
+		gpuInput := slot.gpuFrameID != 0 && !e.gpuDisabled
+		if !gpuInput {
+			if err := slot.ensureCPU(); err != nil {
+				// Native capture reopens on CPU after a failed staging read.
+				// Keep the encoder and request a keyframe on the next usable frame.
+				e.log("GPU readback failed: %v", err)
+				e.width = 0
+				return nil, nil
+			}
+		}
 		var batch liveengine.EncodedBatch
-		batch, err = e.encodeBuffer(e.enc, f, pixels, force)
-		if err == nil {
+		batch, err = e.encodeFrame(slot, gpuInput, ptsUs, force)
+		if err == nil && !batch.GPUFallback {
+			if gpuInput && !e.gpuLogged && len(batch.Packets) > 0 {
+				e.gpuLogged = true
+				e.log("encoder=%s using D3D11 GPU input", e.name)
+			}
 			raw := e.outBuf.Bytes()
 			out := e.outScratch[:0]
 			for _, meta := range batch.Packets {
@@ -188,6 +275,17 @@ func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer
 				return out, nil
 			}
 			err = ErrKeyframeTimeout
+		}
+		if gpuInput {
+			// Retry this frame once on the same encoder. Changing input recreates
+			// the codec context, so its parameter sets must be collected anew.
+			if err != nil {
+				e.log("encoder=%s D3D11 input failed: %v", e.name, err)
+			}
+			e.log("encoder=%s switching to CPU NV12 input", e.name)
+			e.gpuDisabled = true
+			e.width = 0
+			continue
 		}
 		e.log("encoder=%s failed: %v", e.name, err)
 		e.candidates = e.candidates[1:]

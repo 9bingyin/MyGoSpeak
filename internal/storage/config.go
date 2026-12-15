@@ -116,7 +116,7 @@ func DefaultAudioConfig() AudioConfig {
 func DefaultLiveConfig() LiveConfig {
 	return LiveConfig{
 		Codec:            CodecH264,
-		Height:           720,
+		Height:           1080,
 		FPS:              30,
 		BitrateKbps:      3000,
 		AudioBitrateKbps: 128,

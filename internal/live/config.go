@@ -16,8 +16,6 @@ const (
 	H264 = "H264"
 	HEVC = "H265"
 	AV1  = "AV1"
-
-	PresetFPS = 30
 )
 
 var (
@@ -25,7 +23,10 @@ var (
 	Heights       = []int{360, 480, 720, 1080, 1440, -1}
 	FrameRates    = []int{5, 30, 60}
 	AudioBitrates = []int{64, 96, 128, 192, 256, 320}
-	Presets       = []struct{ Height, Kbps int }{{480, 1500}, {720, 3000}, {1080, 5000}}
+	Presets       = []struct{ Height, FPS, Kbps int }{
+		{720, 30, 1500}, {1080, 30, 3000},
+		{-1, 30, 3000}, {1080, 60, 5000},
+	}
 )
 
 type Settings struct {
@@ -41,18 +42,21 @@ func (s Settings) Normalized() Settings {
 		s.Codec = H264
 	}
 	if !slices.Contains(Heights, s.Height) {
-		s.Height = 720
+		s.Height = 1080
 	}
 	if !slices.Contains(FrameRates, s.FPS) {
-		s.FPS = PresetFPS
+		s.FPS = 30
 	}
 	if s.Kbps < 100 || s.Kbps > 100000 {
-		s.Kbps = 3000
-		for _, preset := range Presets {
-			if s.Height == preset.Height {
-				s.Kbps = preset.Kbps
-				break
-			}
+		switch {
+		case s.Height == 360 || s.Height == 480:
+			s.Kbps = 1500
+		case s.Height == 1440:
+			s.Kbps = 8000
+		case s.Height == 1080 && s.FPS == 60:
+			s.Kbps = 5000
+		default:
+			s.Kbps = 3000
 		}
 	}
 	if !slices.Contains(AudioBitrates, s.AudioKbps) {

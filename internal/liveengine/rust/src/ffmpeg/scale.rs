@@ -143,6 +143,53 @@ mod tests {
     }
 
     #[test]
+    fn odd_window_keeps_pixel_aligned_text_edges() -> Result<(), LiveError> {
+        let scaler = Scaler::new()?;
+        let mut src = [0; 321 * 17 * 4];
+        for (i, pixel) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.fill(if (i % 321 + i / 321) % 2 == 0 { 255 } else { 0 });
+        }
+        let mut dst = vec![0; 322 * 18 * 3 / 2];
+        let frame = scaler.convert_bgra_to_i420_into(321, 17, 321 * 4, &src, 1080, &mut dst)?;
+        assert_eq!((frame.width, frame.height), (322, 18));
+        for (i, &y) in dst[..322 * 18].iter().enumerate() {
+            let x = (i % 322).min(320);
+            let row = (i / 322).min(16);
+            let expected = if (x + row) % 2 == 0 { 235 } else { 16 };
+            assert!(
+                y.abs_diff(expected) <= 1,
+                "pixel {i}: {y} instead of {expected}"
+            );
+        }
+        assert!(dst[322 * 18..].iter().all(|&v| v == 128));
+        Ok(())
+    }
+
+    #[test]
+    fn half_scale_separates_thin_strokes_without_large_halos() -> Result<(), LiveError> {
+        let scaler = Scaler::new()?;
+        let mut row = [64; 128 * 4];
+        for x in [32, 36, 41, 45] {
+            row[x * 4..(x + 1) * 4].fill(192);
+        }
+        row[64 * 4..96 * 4].fill(192);
+        let src = row.repeat(32);
+        let mut dst = vec![0; 64 * 16 * 3 / 2];
+        scaler.convert_bgra_to_i420_into(128, 32, 128 * 4, &src, 16, &mut dst)?;
+        let y = &dst[8 * 64..9 * 64];
+        // Gray 64 and 192 map to 71 and 181 in limited-range luma.
+        assert!(y[8].abs_diff(71) <= 1 && y[40].abs_diff(181) <= 1);
+        // A one-pixel stroke covers half an output pixel, on either sampling phase.
+        for gap in [17, 21] {
+            let peak = y[gap - 1].min(y[gap + 1]);
+            assert!(peak.saturating_sub(y[gap]) >= 55, "{y:?}");
+        }
+        // Keep overshoot at the solid bar tight (<= 8% of step) to avoid halos and motion shimmer.
+        assert!(y[28..52].iter().all(|v| (62..=190).contains(v)), "{y:?}");
+        Ok(())
+    }
+
+    #[test]
     fn narrow_conversion_respects_destination_and_chroma_boundaries() -> Result<(), LiveError> {
         let scaler = Scaler::new()?;
         let src = [0; 6 * 180 * 4 + 64];
