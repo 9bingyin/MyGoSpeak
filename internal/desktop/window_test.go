@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -403,6 +404,9 @@ func TestWindowReadOnlySymlinkConfigAllowsRuntimeTweaks(t *testing.T) {
 
 func TestWindowUpdateSettingsSaveChannel(t *testing.T) {
 	dir := t.TempDir()
+	prevPrereleases := mygo.Updater.Prereleases()
+	defer mygo.Updater.SetPrereleases(prevPrereleases)
+
 	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
 	w.showSettings(settingsTabAbout)
 	flush()
@@ -415,6 +419,9 @@ func TestWindowUpdateSettingsSaveChannel(t *testing.T) {
 	if w.updates.channel.Peek() != storage.UpdateStable || !tester.HasExactText("正式版") {
 		t.Fatal("expected stable updates by default")
 	}
+	if mygo.Updater.Prereleases() {
+		t.Fatal("expected prereleases disabled on stable channel")
+	}
 	if button, ok := tester.AccessNamed("检查更新"); !ok || !button.Disabled {
 		t.Fatal("expected the manual check button to be disabled in development builds")
 	}
@@ -423,27 +430,146 @@ func TestWindowUpdateSettingsSaveChannel(t *testing.T) {
 	if button, ok := tester.AccessNamed("检查更新"); !ok || button.Disabled {
 		t.Fatal("turning off automatic checks must not disable manual checks")
 	}
-	if sw, ok := tester.AccessNamed("自动下载并安装"); !ok || !sw.Disabled {
+	if sw, ok := tester.AccessByRole(ui.RoleSwitch, "自动下载并安装"); !ok || !sw.Disabled {
 		t.Fatal("automatic downloads require automatic checks")
 	}
 	w.updates.automaticChecks.Set(true)
 	flush()
-	if sw, ok := tester.AccessNamed("自动下载并安装"); !ok || sw.Disabled {
+	if sw, ok := tester.AccessByRole(ui.RoleSwitch, "自动下载并安装"); !ok || sw.Disabled {
 		t.Fatal("expected automatic downloads to be configurable")
-	}
-	if err := tester.Click("更新通道"); err != nil {
-		t.Fatal(err)
 	}
 	if err := tester.Click("预览版"); err != nil {
 		t.Fatal(err)
 	}
 	flush()
+	if !mygo.Updater.Prereleases() {
+		t.Fatal("switching to preview channel must enable prereleases immediately")
+	}
 
 	restored, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
 	restored.showSettings(settingsTabUpdates)
 	flush()
-	if restored.updates.channel.Peek() != storage.UpdatePreview || !tester.HasExactText("预览版") {
+	if restored.updates.channel.Peek() != storage.UpdatePreview || restored.updates.channelIndex.Peek() != 1 || !tester.HasExactText("预览版") {
 		t.Fatal("expected the selected update channel to survive restart")
+	}
+	if !mygo.Updater.Prereleases() {
+		t.Fatal("expected prereleases to remain enabled after restart on preview channel")
+	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads on updates tab: %v", untracked)
+	}
+}
+
+func TestWindowUpdateStatesAndBadges(t *testing.T) {
+	dir := t.TempDir()
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	w.updates.enabled.Set(true)
+	w.showSettings(settingsTabUpdates)
+	flush()
+
+	w.updates.availableVersion.Set("0.2.0")
+	flush()
+	if !tester.HasText("发现新版本 v0.2.0") {
+		t.Fatal("expected updates tab to display available version")
+	}
+	if !tester.HasExactText("新版本") {
+		t.Fatal("expected sidebar badge for available update")
+	}
+	if _, ok := tester.AccessNamed("查看更新"); !ok {
+		t.Fatal("expected View Update primary button when update is available")
+	}
+
+	// Switch to About tab and verify inline update banner links back to Updates
+	if err := tester.Click("关于"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !tester.HasText("发现新版本 v0.2.0") {
+		t.Fatal("expected about tab to show available update banner")
+	}
+	if err := tester.Click("查看更新"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if w.settings.activeTab.Peek() != settingsTabUpdates {
+		t.Fatalf("expected clicking update banner link to open updates tab, got %q", w.settings.activeTab.Peek())
+	}
+
+	// Installed update switches CTA and badge to restart state
+	w.updates.installed.Set(true)
+	flush()
+	if !tester.HasText("新版本 v0.2.0 已就绪") {
+		t.Fatal("expected installed update status text")
+	}
+	if !tester.HasExactText("待重启") {
+		t.Fatal("expected sidebar badge to reflect restart-ready update")
+	}
+	if button, ok := tester.AccessNamed("重启并更新"); !ok || button.Disabled {
+		t.Fatal("expected enabled Restart to Update button once installed")
+	}
+
+	// Rollback notice banner
+	w.updates.rolledBackVersion.Set("0.1.9")
+	flush()
+	if !tester.HasText("版本 v0.1.9 启动失败") {
+		t.Fatal("expected rollback warning banner when rolledBackVersion is set")
+	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", untracked)
+	}
+}
+
+func TestWindowAboutPage(t *testing.T) {
+	dir := t.TempDir()
+	version := mygo.App.Version()
+	mygo.App.SetVersion("1.2.3")
+	defer mygo.App.SetVersion(version)
+
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	w.showSettings(settingsTabAbout)
+	flush()
+
+	if !tester.HasText("v1.2.3") || !tester.HasText(platformSummary()) {
+		t.Fatal("expected about tab to show version and platform details")
+	}
+
+	if err := tester.Click("复制信息"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	clip := tester.Clipboard()
+	if !strings.Contains(clip, "MyGoSpeak v1.2.3") || !strings.Contains(clip, "Platform: ") || !strings.Contains(clip, "Runtime: Go ") {
+		t.Fatalf("unexpected copied client info: %q", clip)
+	}
+	if !tester.HasText("已复制版本信息") {
+		t.Fatal("expected copy confirmation toast")
+	}
+
+	if err := tester.Click("GitHub 仓库"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("反馈问题"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	urls := tester.OpenedURLs()
+	if len(urls) < 2 || urls[0] != repoURL || urls[1] != repoIssuesURL {
+		t.Fatalf("unexpected opened URLs: %v", urls)
+	}
+
+	// Open-source credits collapsible starts collapsed and expands on click
+	if tester.HasText("DeepFilterNet") {
+		t.Fatal("expected open-source credits to start collapsed")
+	}
+	if err := tester.Click("开源组件与致谢"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !tester.HasText("DeepFilterNet") || !tester.HasText("teamspeak-go") || !tester.HasText("FFmpeg") {
+		t.Fatal("expected open-source credits to expand on click")
+	}
+	if untracked := tester.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads on about tab: %v", untracked)
 	}
 }
 

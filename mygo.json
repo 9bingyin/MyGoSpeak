@@ -1,9 +1,11 @@
 {
   "name": "MyGoSpeak",
   "slug": "mygospeak",
-  "identifier": "io.github.9bingyin.mygospeak",
+  "identifier": "org.bingyin.mygospeak",
   "version": "0.1.0-alpha.1",
-  "publisher": "MyGoSpeak",
+  "publisher": "9bingyin",
+  "copyright": "Copyright © 2026 9bingyin",
+  "license": "GPL-3.0-only",
   "main": "./cmd/mygospeak",
   "out": "build",
   "updates": {
@@ -18,7 +20,7 @@
     "installDirName": "MyGoSpeak"
   },
   "linux": {
-    "comment": "跨平台 TeamSpeak 语音客户端",
+    "comment": "A lightweight native TeamSpeak client",
     "categories": ["Network", "AudioVideo", "Chat"],
     "command": "mygospeak",
     "formats": [],

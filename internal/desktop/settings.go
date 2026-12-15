@@ -191,7 +191,27 @@ func (w *Window) renderSettingsSidebar() {
 					g := grp
 					ui.SidebarSection(g.title, nil, func() {
 						for _, item := range g.items {
-							ui.SidebarItem(item.id, item.icon, item.label)
+							entry := ui.SidebarItem(item.id, item.icon, item.label)
+							if item.id == settingsTabUpdates {
+								entry.Children(func() {
+									ui.Show(w.hasUpdateAttention, func() {
+										ui.Badge(func() string {
+											if w.updates.installed.Get() {
+												return locales.UpdatesReadyBadge()
+											}
+											return locales.UpdatesAvailableBadge()
+										}).Style(
+											s.TextColor(s.Palette.AccentText),
+											s.Dynamic(func() s.Attr {
+												if w.updates.installed.Get() {
+													return s.Background(colorOnlineGreen)
+												}
+												return s.Background(s.Palette.Accent)
+											}),
+										)
+									})
+								})
+							}
 						}
 					})
 				}
@@ -269,7 +289,7 @@ func (w *Window) renderSettingsContent() {
 						case settingsTabUpdates:
 							w.renderUpdatesTab()
 						case settingsTabAbout:
-							renderAboutTab()
+							w.renderAboutTab()
 						default:
 							w.renderSettingsVoiceTab()
 						}
@@ -407,15 +427,6 @@ func (w *Window) applyClientInfo() {
 		return
 	}
 	w.service.SetClientInfo(AppName + " " + cmp.Or(mygo.App.Version(), "dev"))
-}
-
-func renderAboutTab() {
-	ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(48, 0), s.Gap(8)).Children(func() {
-		wordmark(28)
-		if version := mygo.App.Version(); version != "" {
-			ui.Text("v"+version).Selectable().Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-		}
-	})
 }
 
 type deviceOption struct {

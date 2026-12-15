@@ -46,16 +46,184 @@ func (msgs Messages) About() string {
 	return Catalog.Format(msgs.locale, "about", nil)
 }
 
-// AboutSearch says "关于 版本 MyGoSpeak about version"
+// AboutClientInfo says "客户端信息"
+// in the language the app shows.
+func AboutClientInfo() string {
+	return i18n.Say(func(l string) string { return In(l).AboutClientInfo() })
+}
+
+// AboutClientInfo says "客户端信息"
+// in the language of msgs.
+func (msgs Messages) AboutClientInfo() string {
+	return Catalog.Format(msgs.locale, "aboutClientInfo", nil)
+}
+
+// AboutCopied says "已复制版本信息"
+// in the language the app shows.
+func AboutCopied() string {
+	return i18n.Say(func(l string) string { return In(l).AboutCopied() })
+}
+
+// AboutCopied says "已复制版本信息"
+// in the language of msgs.
+func (msgs Messages) AboutCopied() string {
+	return Catalog.Format(msgs.locale, "aboutCopied", nil)
+}
+
+// AboutCopyHint says "点击复制版本与系统信息"
+// in the language the app shows.
+func AboutCopyHint() string {
+	return i18n.Say(func(l string) string { return In(l).AboutCopyHint() })
+}
+
+// AboutCopyHint says "点击复制版本与系统信息"
+// in the language of msgs.
+func (msgs Messages) AboutCopyHint() string {
+	return Catalog.Format(msgs.locale, "aboutCopyHint", nil)
+}
+
+// AboutCopyInfo says "复制信息"
+// in the language the app shows.
+func AboutCopyInfo() string {
+	return i18n.Say(func(l string) string { return In(l).AboutCopyInfo() })
+}
+
+// AboutCopyInfo says "复制信息"
+// in the language of msgs.
+func (msgs Messages) AboutCopyInfo() string {
+	return Catalog.Format(msgs.locale, "aboutCopyInfo", nil)
+}
+
+// AboutLicenses says "开源组件与致谢"
+// in the language the app shows.
+func AboutLicenses() string {
+	return i18n.Say(func(l string) string { return In(l).AboutLicenses() })
+}
+
+// AboutLicenses says "开源组件与致谢"
+// in the language of msgs.
+func (msgs Messages) AboutLicenses() string {
+	return Catalog.Format(msgs.locale, "aboutLicenses", nil)
+}
+
+// AboutLinks says "项目与反馈"
+// in the language the app shows.
+func AboutLinks() string {
+	return i18n.Say(func(l string) string { return In(l).AboutLinks() })
+}
+
+// AboutLinks says "项目与反馈"
+// in the language of msgs.
+func (msgs Messages) AboutLinks() string {
+	return Catalog.Format(msgs.locale, "aboutLinks", nil)
+}
+
+// AboutOpenLogs says "打开日志目录"
+// in the language the app shows.
+func AboutOpenLogs() string {
+	return i18n.Say(func(l string) string { return In(l).AboutOpenLogs() })
+}
+
+// AboutOpenLogs says "打开日志目录"
+// in the language of msgs.
+func (msgs Messages) AboutOpenLogs() string {
+	return Catalog.Format(msgs.locale, "aboutOpenLogs", nil)
+}
+
+// AboutOpenLogsFailed says "打开日志目录失败"
+// in the language the app shows.
+func AboutOpenLogsFailed() string {
+	return i18n.Say(func(l string) string { return In(l).AboutOpenLogsFailed() })
+}
+
+// AboutOpenLogsFailed says "打开日志目录失败"
+// in the language of msgs.
+func (msgs Messages) AboutOpenLogsFailed() string {
+	return Catalog.Format(msgs.locale, "aboutOpenLogsFailed", nil)
+}
+
+// AboutPlatform says "平台"
+// in the language the app shows.
+func AboutPlatform() string {
+	return i18n.Say(func(l string) string { return In(l).AboutPlatform() })
+}
+
+// AboutPlatform says "平台"
+// in the language of msgs.
+func (msgs Messages) AboutPlatform() string {
+	return Catalog.Format(msgs.locale, "aboutPlatform", nil)
+}
+
+// AboutReportIssue says "反馈问题"
+// in the language the app shows.
+func AboutReportIssue() string {
+	return i18n.Say(func(l string) string { return In(l).AboutReportIssue() })
+}
+
+// AboutReportIssue says "反馈问题"
+// in the language of msgs.
+func (msgs Messages) AboutReportIssue() string {
+	return Catalog.Format(msgs.locale, "aboutReportIssue", nil)
+}
+
+// AboutRepository says "GitHub 仓库"
+// in the language the app shows.
+func AboutRepository() string {
+	return i18n.Say(func(l string) string { return In(l).AboutRepository() })
+}
+
+// AboutRepository says "GitHub 仓库"
+// in the language of msgs.
+func (msgs Messages) AboutRepository() string {
+	return Catalog.Format(msgs.locale, "aboutRepository", nil)
+}
+
+// AboutRuntime says "运行环境"
+// in the language the app shows.
+func AboutRuntime() string {
+	return i18n.Say(func(l string) string { return In(l).AboutRuntime() })
+}
+
+// AboutRuntime says "运行环境"
+// in the language of msgs.
+func (msgs Messages) AboutRuntime() string {
+	return Catalog.Format(msgs.locale, "aboutRuntime", nil)
+}
+
+// AboutSearch says "关于 版本 信息 开源 许可 仓库 MyGoSpeak about version info license github"
 // in the language the app shows.
 func AboutSearch() string {
 	return i18n.Say(func(l string) string { return In(l).AboutSearch() })
 }
 
-// AboutSearch says "关于 版本 MyGoSpeak about version"
+// AboutSearch says "关于 版本 信息 开源 许可 仓库 MyGoSpeak about version info license github"
 // in the language of msgs.
 func (msgs Messages) AboutSearch() string {
 	return Catalog.Format(msgs.locale, "aboutSearch", nil)
+}
+
+// AboutTagline says "轻量原生的 TeamSpeak 客户端"
+// in the language the app shows.
+func AboutTagline() string {
+	return i18n.Say(func(l string) string { return In(l).AboutTagline() })
+}
+
+// AboutTagline says "轻量原生的 TeamSpeak 客户端"
+// in the language of msgs.
+func (msgs Messages) AboutTagline() string {
+	return Catalog.Format(msgs.locale, "aboutTagline", nil)
+}
+
+// AboutVersion says "版本"
+// in the language the app shows.
+func AboutVersion() string {
+	return i18n.Say(func(l string) string { return In(l).AboutVersion() })
+}
+
+// AboutVersion says "版本"
+// in the language of msgs.
+func (msgs Messages) AboutVersion() string {
+	return Catalog.Format(msgs.locale, "aboutVersion", nil)
 }
 
 // Acceleration says "硬件加速"
@@ -7666,6 +7834,18 @@ func (msgs Messages) UpdatesAutomaticCheck() string {
 	return Catalog.Format(msgs.locale, "updatesAutomaticCheck", nil)
 }
 
+// UpdatesAutomaticCheckHint says "在后台定期检查新版本"
+// in the language the app shows.
+func UpdatesAutomaticCheckHint() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAutomaticCheckHint() })
+}
+
+// UpdatesAutomaticCheckHint says "在后台定期检查新版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesAutomaticCheckHint() string {
+	return Catalog.Format(msgs.locale, "updatesAutomaticCheckHint", nil)
+}
+
 // UpdatesAutomaticInstall says "自动下载并安装"
 // in the language the app shows.
 func UpdatesAutomaticInstall() string {
@@ -7676,6 +7856,42 @@ func UpdatesAutomaticInstall() string {
 // in the language of msgs.
 func (msgs Messages) UpdatesAutomaticInstall() string {
 	return Catalog.Format(msgs.locale, "updatesAutomaticInstall", nil)
+}
+
+// UpdatesAutomaticInstallHint says "发现新版本后自动下载，下次启动时生效"
+// in the language the app shows.
+func UpdatesAutomaticInstallHint() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAutomaticInstallHint() })
+}
+
+// UpdatesAutomaticInstallHint says "发现新版本后自动下载，下次启动时生效"
+// in the language of msgs.
+func (msgs Messages) UpdatesAutomaticInstallHint() string {
+	return Catalog.Format(msgs.locale, "updatesAutomaticInstallHint", nil)
+}
+
+// UpdatesAvailable says "发现新版本 {version}"
+// in the language the app shows.
+func UpdatesAvailable(version string) string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAvailable(version) })
+}
+
+// UpdatesAvailable says "发现新版本 {version}"
+// in the language of msgs.
+func (msgs Messages) UpdatesAvailable(version string) string {
+	return Catalog.Format(msgs.locale, "updatesAvailable", map[string]any{"version": version})
+}
+
+// UpdatesAvailableBadge says "新版本"
+// in the language the app shows.
+func UpdatesAvailableBadge() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAvailableBadge() })
+}
+
+// UpdatesAvailableBadge says "新版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesAvailableBadge() string {
+	return Catalog.Format(msgs.locale, "updatesAvailableBadge", nil)
 }
 
 // UpdatesBehavior says "自动更新"
@@ -7702,13 +7918,13 @@ func (msgs Messages) UpdatesChannel() string {
 	return Catalog.Format(msgs.locale, "updatesChannel", nil)
 }
 
-// UpdatesChannelHint says "重启后生效"
+// UpdatesChannelHint says "预览版可提前体验新功能，切换后立即生效"
 // in the language the app shows.
 func UpdatesChannelHint() string {
 	return i18n.Say(func(l string) string { return In(l).UpdatesChannelHint() })
 }
 
-// UpdatesChannelHint says "重启后生效"
+// UpdatesChannelHint says "预览版可提前体验新功能，切换后立即生效"
 // in the language of msgs.
 func (msgs Messages) UpdatesChannelHint() string {
 	return Catalog.Format(msgs.locale, "updatesChannelHint", nil)
@@ -7774,6 +7990,66 @@ func (msgs Messages) UpdatesPreview() string {
 	return Catalog.Format(msgs.locale, "updatesPreview", nil)
 }
 
+// UpdatesReady says "新版本 {version} 已就绪"
+// in the language the app shows.
+func UpdatesReady(version string) string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesReady(version) })
+}
+
+// UpdatesReady says "新版本 {version} 已就绪"
+// in the language of msgs.
+func (msgs Messages) UpdatesReady(version string) string {
+	return Catalog.Format(msgs.locale, "updatesReady", map[string]any{"version": version})
+}
+
+// UpdatesReadyBadge says "待重启"
+// in the language the app shows.
+func UpdatesReadyBadge() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesReadyBadge() })
+}
+
+// UpdatesReadyBadge says "待重启"
+// in the language of msgs.
+func (msgs Messages) UpdatesReadyBadge() string {
+	return Catalog.Format(msgs.locale, "updatesReadyBadge", nil)
+}
+
+// UpdatesReadyHint says "重启应用即可完成更新"
+// in the language the app shows.
+func UpdatesReadyHint() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesReadyHint() })
+}
+
+// UpdatesReadyHint says "重启应用即可完成更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesReadyHint() string {
+	return Catalog.Format(msgs.locale, "updatesReadyHint", nil)
+}
+
+// UpdatesRestartNow says "重启并更新"
+// in the language the app shows.
+func UpdatesRestartNow() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesRestartNow() })
+}
+
+// UpdatesRestartNow says "重启并更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesRestartNow() string {
+	return Catalog.Format(msgs.locale, "updatesRestartNow", nil)
+}
+
+// UpdatesRolledBack says "版本 {version} 启动失败，已自动回滚至当前版本"
+// in the language the app shows.
+func UpdatesRolledBack(version string) string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesRolledBack(version) })
+}
+
+// UpdatesRolledBack says "版本 {version} 启动失败，已自动回滚至当前版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesRolledBack(version string) string {
+	return Catalog.Format(msgs.locale, "updatesRolledBack", map[string]any{"version": version})
+}
+
 // UpdatesSearch says "更新 升级 通道 版本 alpha beta stable update"
 // in the language the app shows.
 func UpdatesSearch() string {
@@ -7798,28 +8074,40 @@ func (msgs Messages) UpdatesStable() string {
 	return Catalog.Format(msgs.locale, "updatesStable", nil)
 }
 
-// UpdatesUnavailable says "无法在应用内更新 请从原安装渠道更新"
+// UpdatesUnavailable says "无法在应用内更新，请从原安装渠道更新"
 // in the language the app shows.
 func UpdatesUnavailable() string {
 	return i18n.Say(func(l string) string { return In(l).UpdatesUnavailable() })
 }
 
-// UpdatesUnavailable says "无法在应用内更新 请从原安装渠道更新"
+// UpdatesUnavailable says "无法在应用内更新，请从原安装渠道更新"
 // in the language of msgs.
 func (msgs Messages) UpdatesUnavailable() string {
 	return Catalog.Format(msgs.locale, "updatesUnavailable", nil)
 }
 
-// UpdatesVersion says "当前版本"
+// UpdatesUpToDate says "当前已是最新版本"
 // in the language the app shows.
-func UpdatesVersion() string {
-	return i18n.Say(func(l string) string { return In(l).UpdatesVersion() })
+func UpdatesUpToDate() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesUpToDate() })
 }
 
-// UpdatesVersion says "当前版本"
+// UpdatesUpToDate says "当前已是最新版本"
 // in the language of msgs.
-func (msgs Messages) UpdatesVersion() string {
-	return Catalog.Format(msgs.locale, "updatesVersion", nil)
+func (msgs Messages) UpdatesUpToDate() string {
+	return Catalog.Format(msgs.locale, "updatesUpToDate", nil)
+}
+
+// UpdatesViewUpdate says "查看更新"
+// in the language the app shows.
+func UpdatesViewUpdate() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesViewUpdate() })
+}
+
+// UpdatesViewUpdate says "查看更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesViewUpdate() string {
+	return Catalog.Format(msgs.locale, "updatesViewUpdate", nil)
 }
 
 // Upgrade says "提升"

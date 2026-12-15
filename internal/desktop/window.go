@@ -388,10 +388,7 @@ func (w *Window) Close() {
 	w.cancel()
 	w.account.close()
 	w.audio.close()
-	if w.updates.unsubscribe != nil {
-		w.updates.unsubscribe()
-		w.updates.unsubscribe = nil
-	}
+	w.updates.close()
 	if w.unsubscribe != nil {
 		w.unsubscribe()
 		w.unsubscribe = nil
@@ -938,7 +935,7 @@ func (w *Window) loadConfig() {
 	}
 	w.configLoaded = true
 	w.language.Set(configLanguageToTag(cfg.Language))
-	w.updates.channel.Set(cfg.UpdateChannel)
+	w.setUpdateChannel(cfg.UpdateChannel)
 	w.settings.shareClientInfo.Set(cfg.Privacy.ShareClientInfo)
 	w.live.settings.Set(liveFromConfig(cfg.Live))
 	w.themeMode.Set(themeModeFromConfig(cfg.Appearance.Mode))
