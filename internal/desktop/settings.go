@@ -25,6 +25,7 @@ const (
 	settingsTabLive       = "video"
 	settingsTabSounds     = "sounds"
 	settingsTabAppearance = "appearance"
+	settingsTabUpdates    = "updates"
 	settingsTabDebug      = "debug"
 	settingsTabAbout      = "about"
 )
@@ -80,6 +81,7 @@ func settingsNavItems() []settingsNavItem {
 			icon:     iconPalette,
 			keywords: locales.AppearanceSearch(),
 		},
+		{id: settingsTabUpdates, group: locales.Application(), label: locales.Updates(), icon: iconArrowDown, keywords: locales.UpdatesSearch()},
 		{id: settingsTabDebug, group: locales.Application(), label: locales.Debug(), icon: iconActivity, keywords: locales.DebugSearch()},
 		{
 			id:       settingsTabAbout,
@@ -264,6 +266,8 @@ func (w *Window) renderSettingsContent() {
 							w.sounds.renderSettings()
 						case settingsTabAppearance:
 							w.renderSettingsAppearanceTab()
+						case settingsTabUpdates:
+							w.renderUpdatesTab()
 						case settingsTabAbout:
 							renderAboutTab()
 						default:

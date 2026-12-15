@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-amd64, runner: ubuntu-26.04, app: windows }
+          - { target: linux-amd64, runner: ubuntu-26.04, app: native }
+          - { target: linux-arm64, runner: ubuntu-26.04-arm, app: native }
+          - { target: darwin-arm64, runner: macos-26, app: native }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Validate
+        run: |
+          jq -e '"v" + .version == env.GITHUB_REF_NAME and .updates.github == env.GITHUB_REPOSITORY' mygo.json
+      - name: Nix
+        uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            extra-substituters = https://mygospeak.cachix.org
+            extra-trusted-public-keys = mygospeak.cachix.org-1:wUNQngU+rbvD6jJA1uIUCtTaaRJS0o2d0xoq7nxaPA4=
+      - name: Cachix
+        uses: cachix/cachix-action@v18
+        with:
+          name: mygospeak
+          skipAddingSubstituter: true
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: Build
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+          MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65 }}
+        run: |
+          : "${MYGO_UPDATER_PRIVATE_KEY:?}" "${MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65:?}"
+          nix run .#${{ matrix.app }}
+      - name: Collect
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          archive="mygospeak-$version-$TARGET.tar.gz"
+          manifest="update-$TARGET.json"
+          mkdir release
+          cd "build/$TARGET"
+          jq -e --arg version "$version" --arg archive "$archive" '
+            .version == $version and (.url | endswith("/" + $archive)) and
+            all(., .deltas[]?;
+              (.signature2 | length > 0) and
+              any(.signatures[]?; .algorithm == "ml-dsa-65" and (.signature | length > 0)))
+          ' "$manifest"
+          shopt -s nullglob
+          files=("$archive" "$manifest" ./*.delta)
+          case "$TARGET" in
+            windows-amd64) files+=("mygospeak-setup-$version-amd64.exe" "../mygospeak-$version-$TARGET.zip" install.ps1) ;;
+            darwin-arm64) files+=("mygospeak-$version-arm64.dmg") ;;
+            linux-amd64) files+=(install.sh) ;;
+          esac
+          cp "${files[@]}" ../../release/
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: release/
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download
+        uses: actions/download-artifact@v8
+        with:
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        working-directory: release
+        run: sha256sum -- * > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "Refusing to replace assets of a published release: $tag" >&2
+              exit 1
+            fi
+          else
+            gh release create "$tag" --draft --verify-tag --generate-notes --title "$tag"
+          fi
+          gh release upload "$tag" --clobber release/*
+          gh release edit "$tag" --verify-tag --draft=false --prerelease=${{ contains(github.ref_name, '-') }}

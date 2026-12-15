@@ -401,6 +401,52 @@ func TestWindowReadOnlySymlinkConfigAllowsRuntimeTweaks(t *testing.T) {
 	}
 }
 
+func TestWindowUpdateSettingsSaveChannel(t *testing.T) {
+	dir := t.TempDir()
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	w.showSettings(settingsTabAbout)
+	flush()
+	if err := tester.Click("更新"); err != nil {
+		t.Fatal(err)
+	}
+	if !tester.HasText("无法在应用内更新") {
+		t.Fatal("expected the development build to explain why updates are unavailable")
+	}
+	if w.updates.channel.Peek() != storage.UpdateStable || !tester.HasExactText("正式版") {
+		t.Fatal("expected stable updates by default")
+	}
+	if button, ok := tester.AccessNamed("检查更新"); !ok || !button.Disabled {
+		t.Fatal("expected the manual check button to be disabled in development builds")
+	}
+	w.updates.enabled.Set(true)
+	flush()
+	if button, ok := tester.AccessNamed("检查更新"); !ok || button.Disabled {
+		t.Fatal("turning off automatic checks must not disable manual checks")
+	}
+	if sw, ok := tester.AccessNamed("自动下载并安装"); !ok || !sw.Disabled {
+		t.Fatal("automatic downloads require automatic checks")
+	}
+	w.updates.automaticChecks.Set(true)
+	flush()
+	if sw, ok := tester.AccessNamed("自动下载并安装"); !ok || sw.Disabled {
+		t.Fatal("expected automatic downloads to be configurable")
+	}
+	if err := tester.Click("更新通道"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tester.Click("预览版"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+
+	restored, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	restored.showSettings(settingsTabUpdates)
+	flush()
+	if restored.updates.channel.Peek() != storage.UpdatePreview || !tester.HasExactText("预览版") {
+		t.Fatal("expected the selected update channel to survive restart")
+	}
+}
+
 func TestWindowClientInfoPrivacy(t *testing.T) {
 	const toggle = "共享真实系统和客户端版本"
 	dir := t.TempDir()

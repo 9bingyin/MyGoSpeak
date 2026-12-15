@@ -17,7 +17,7 @@
 ## 构建
 
 - 在 `nix develop`（或 `direnv`）内执行命令；未安装 `mygo` 时用 `go run "github.com/egoist/mygo/cmd/mygo@$(go list -m -f '{{.Version}}' github.com/egoist/mygo)"`。
-- 开发运行：`mygo dev`；当前平台发布包：`mygo build`（输出到 `build/`）；Linux 交叉构建 Windows x64 安装包与便携 ZIP：`nix run .#windows`。
+- 开发运行：`mygo dev`；Linux 和 macOS 本机构建发布包：`nix run .#native`（输出到 `build/`）；Linux 交叉构建 Windows x64 安装包与便携 ZIP：`nix run .#windows`。
 - 原生模块：改完原生 Go 接口先跑 `mygo native check` 重新生成 FFI，单独构建宿主原生库用 `mygo native build -target host ./internal/audioengine` 或 `./internal/liveengine`。
 
 ## 验证

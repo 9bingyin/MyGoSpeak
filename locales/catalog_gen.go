@@ -7642,6 +7642,186 @@ func (msgs Messages) UpdateCacheFailed() string {
 	return Catalog.Format(msgs.locale, "updateCacheFailed", nil)
 }
 
+// Updates says "更新"
+// in the language the app shows.
+func Updates() string {
+	return i18n.Say(func(l string) string { return In(l).Updates() })
+}
+
+// Updates says "更新"
+// in the language of msgs.
+func (msgs Messages) Updates() string {
+	return Catalog.Format(msgs.locale, "updates", nil)
+}
+
+// UpdatesAutomaticCheck says "自动检查更新"
+// in the language the app shows.
+func UpdatesAutomaticCheck() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAutomaticCheck() })
+}
+
+// UpdatesAutomaticCheck says "自动检查更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesAutomaticCheck() string {
+	return Catalog.Format(msgs.locale, "updatesAutomaticCheck", nil)
+}
+
+// UpdatesAutomaticInstall says "自动下载并安装"
+// in the language the app shows.
+func UpdatesAutomaticInstall() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesAutomaticInstall() })
+}
+
+// UpdatesAutomaticInstall says "自动下载并安装"
+// in the language of msgs.
+func (msgs Messages) UpdatesAutomaticInstall() string {
+	return Catalog.Format(msgs.locale, "updatesAutomaticInstall", nil)
+}
+
+// UpdatesBehavior says "自动更新"
+// in the language the app shows.
+func UpdatesBehavior() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesBehavior() })
+}
+
+// UpdatesBehavior says "自动更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesBehavior() string {
+	return Catalog.Format(msgs.locale, "updatesBehavior", nil)
+}
+
+// UpdatesChannel says "更新通道"
+// in the language the app shows.
+func UpdatesChannel() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesChannel() })
+}
+
+// UpdatesChannel says "更新通道"
+// in the language of msgs.
+func (msgs Messages) UpdatesChannel() string {
+	return Catalog.Format(msgs.locale, "updatesChannel", nil)
+}
+
+// UpdatesChannelHint says "重启后生效"
+// in the language the app shows.
+func UpdatesChannelHint() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesChannelHint() })
+}
+
+// UpdatesChannelHint says "重启后生效"
+// in the language of msgs.
+func (msgs Messages) UpdatesChannelHint() string {
+	return Catalog.Format(msgs.locale, "updatesChannelHint", nil)
+}
+
+// UpdatesCheckNow says "检查更新"
+// in the language the app shows.
+func UpdatesCheckNow() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesCheckNow() })
+}
+
+// UpdatesCheckNow says "检查更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesCheckNow() string {
+	return Catalog.Format(msgs.locale, "updatesCheckNow", nil)
+}
+
+// UpdatesDevelopment says "开发版本"
+// in the language the app shows.
+func UpdatesDevelopment() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesDevelopment() })
+}
+
+// UpdatesDevelopment says "开发版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesDevelopment() string {
+	return Catalog.Format(msgs.locale, "updatesDevelopment", nil)
+}
+
+// UpdatesLastCheck says "上次成功检查 {time}"
+// in the language the app shows.
+func UpdatesLastCheck(time_ string) string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesLastCheck(time_) })
+}
+
+// UpdatesLastCheck says "上次成功检查 {time}"
+// in the language of msgs.
+func (msgs Messages) UpdatesLastCheck(time_ string) string {
+	return Catalog.Format(msgs.locale, "updatesLastCheck", map[string]any{"time": time_})
+}
+
+// UpdatesNeverChecked says "尚未检查更新"
+// in the language the app shows.
+func UpdatesNeverChecked() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesNeverChecked() })
+}
+
+// UpdatesNeverChecked says "尚未检查更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesNeverChecked() string {
+	return Catalog.Format(msgs.locale, "updatesNeverChecked", nil)
+}
+
+// UpdatesPreview says "预览版"
+// in the language the app shows.
+func UpdatesPreview() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesPreview() })
+}
+
+// UpdatesPreview says "预览版"
+// in the language of msgs.
+func (msgs Messages) UpdatesPreview() string {
+	return Catalog.Format(msgs.locale, "updatesPreview", nil)
+}
+
+// UpdatesSearch says "更新 升级 通道 版本 alpha beta stable update"
+// in the language the app shows.
+func UpdatesSearch() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesSearch() })
+}
+
+// UpdatesSearch says "更新 升级 通道 版本 alpha beta stable update"
+// in the language of msgs.
+func (msgs Messages) UpdatesSearch() string {
+	return Catalog.Format(msgs.locale, "updatesSearch", nil)
+}
+
+// UpdatesStable says "正式版"
+// in the language the app shows.
+func UpdatesStable() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesStable() })
+}
+
+// UpdatesStable says "正式版"
+// in the language of msgs.
+func (msgs Messages) UpdatesStable() string {
+	return Catalog.Format(msgs.locale, "updatesStable", nil)
+}
+
+// UpdatesUnavailable says "无法在应用内更新 请从原安装渠道更新"
+// in the language the app shows.
+func UpdatesUnavailable() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesUnavailable() })
+}
+
+// UpdatesUnavailable says "无法在应用内更新 请从原安装渠道更新"
+// in the language of msgs.
+func (msgs Messages) UpdatesUnavailable() string {
+	return Catalog.Format(msgs.locale, "updatesUnavailable", nil)
+}
+
+// UpdatesVersion says "当前版本"
+// in the language the app shows.
+func UpdatesVersion() string {
+	return i18n.Say(func(l string) string { return In(l).UpdatesVersion() })
+}
+
+// UpdatesVersion says "当前版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesVersion() string {
+	return Catalog.Format(msgs.locale, "updatesVersion", nil)
+}
+
 // Upgrade says "提升"
 // in the language the app shows.
 func Upgrade() string {

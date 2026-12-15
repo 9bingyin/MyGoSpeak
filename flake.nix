@@ -25,16 +25,20 @@
 
       perSystem =
         { pkgs, lib, ... }:
+        let
+          build = targetPkgs: lib.getExe (pkgs.callPackage ./nix/build.nix { inherit targetPkgs; });
+        in
         {
-          apps = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          apps = {
+            native = {
+              meta.description = "Build the Linux or macOS release for this host";
+              program = build pkgs;
+            };
+          }
+          // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             windows = {
               meta.description = "Build the Windows x64 installer and portable ZIP";
-              program = lib.getExe (
-                pkgs.callPackage ./nix/windows-build.nix {
-                  windows = pkgs.pkgsCross.mingw-msvcrt-x86_64;
-                  windowsFFmpeg = pkgs.pkgsCross.mingw-msvcrt-x86_64.callPackage ./nix/windows-ffmpeg.nix { };
-                }
-              );
+              program = build pkgs.pkgsCross.mingw-msvcrt-x86_64;
             };
           };
 

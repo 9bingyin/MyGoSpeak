@@ -2,10 +2,17 @@
   "name": "MyGoSpeak",
   "slug": "mygospeak",
   "identifier": "io.github.9bingyin.mygospeak",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "publisher": "MyGoSpeak",
   "main": "./cmd/mygospeak",
   "out": "build",
+  "updates": {
+    "github": "9bingyin/MyGoSpeak",
+    "publicKey": "5K0c0z1KP3fsEmWBY4OmzSVUDwJoZ7XQ+k5Kmg8gp5M=",
+    "publicKeys": {
+      "ml-dsa-65": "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"
+    }
+  },
   "i18n": { "dir": "locales", "source": "zh-Hans" },
   "windows": {
     "installDirName": "MyGoSpeak"
@@ -14,6 +21,7 @@
     "comment": "跨平台 TeamSpeak 语音客户端",
     "categories": ["Network", "AudioVideo", "Chat"],
     "command": "mygospeak",
+    "formats": [],
     "webview": false
   },
   "macos": {

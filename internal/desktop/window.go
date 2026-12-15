@@ -237,6 +237,7 @@ type Window struct {
 	passwordPrompt passwordPromptState
 	deleteConfirm  deleteBookmarkState
 	settings       settingsState
+	updates        updateSettings
 	sounds         soundEffects
 
 	pendingToasts []ui.Toast
@@ -320,6 +321,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 			open:         ui.NewSignal(false),
 			bookmarkName: ui.NewSignal(""),
 		},
+		updates: newUpdateSettings(),
 		settings: settingsState{
 			open:             ui.NewSignal(false),
 			activeTab:        ui.NewSignal(settingsTabVoice),
@@ -386,6 +388,10 @@ func (w *Window) Close() {
 	w.cancel()
 	w.account.close()
 	w.audio.close()
+	if w.updates.unsubscribe != nil {
+		w.updates.unsubscribe()
+		w.updates.unsubscribe = nil
+	}
 	if w.unsubscribe != nil {
 		w.unsubscribe()
 		w.unsubscribe = nil
@@ -932,6 +938,7 @@ func (w *Window) loadConfig() {
 	}
 	w.configLoaded = true
 	w.language.Set(configLanguageToTag(cfg.Language))
+	w.updates.channel.Set(cfg.UpdateChannel)
 	w.settings.shareClientInfo.Set(cfg.Privacy.ShareClientInfo)
 	w.live.settings.Set(liveFromConfig(cfg.Live))
 	w.themeMode.Set(themeModeFromConfig(cfg.Appearance.Mode))
@@ -950,7 +957,8 @@ func (w *Window) watchConfig() {
 	first := true
 	ui.WatchFunc(func() storage.Config {
 		return storage.Config{
-			Language: tagToConfigLanguage(w.language.Get()),
+			Language:      tagToConfigLanguage(w.language.Get()),
+			UpdateChannel: w.updates.channel.Get(),
 			Privacy: storage.PrivacyConfig{
 				ShareClientInfo: w.settings.shareClientInfo.Get(),
 			},

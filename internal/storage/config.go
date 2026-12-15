@@ -13,6 +13,9 @@ import (
 const (
 	LanguageSystem = "system"
 
+	UpdateStable  = "stable"
+	UpdatePreview = "preview"
+
 	ThemeModeSystem = "system"
 	ThemeModeDark   = "dark"
 	ThemeModeLight  = "light"
@@ -41,12 +44,13 @@ var (
 // It is intentionally separated from mutable runtime state so it can be managed as a read-only
 // NixOS / Home Manager symlink without conflicting with runtime UI updates.
 type Config struct {
-	Language   string           `json:"language"`
-	Privacy    PrivacyConfig    `json:"privacy"`
-	Appearance AppearanceConfig `json:"appearance"`
-	Audio      AudioConfig      `json:"audio"`
-	Sounds     SoundsConfig     `json:"sounds"`
-	Live       LiveConfig       `json:"live"`
+	Language      string           `json:"language"`
+	UpdateChannel string           `json:"update_channel"`
+	Privacy       PrivacyConfig    `json:"privacy"`
+	Appearance    AppearanceConfig `json:"appearance"`
+	Audio         AudioConfig      `json:"audio"`
+	Sounds        SoundsConfig     `json:"sounds"`
+	Live          LiveConfig       `json:"live"`
 }
 
 type PrivacyConfig struct {
@@ -125,7 +129,8 @@ func DefaultLiveConfig() LiveConfig {
 
 func DefaultConfig() Config {
 	return Config{
-		Language: LanguageSystem,
+		Language:      LanguageSystem,
+		UpdateChannel: UpdateStable,
 		Appearance: AppearanceConfig{
 			Mode: ThemeModeSystem,
 		},
@@ -192,6 +197,9 @@ func (a AudioConfig) Normalized() AudioConfig {
 }
 
 func (c Config) Normalized() Config {
+	if c.UpdateChannel != UpdatePreview {
+		c.UpdateChannel = UpdateStable
+	}
 	c.Language = strings.TrimSpace(c.Language)
 	if c.Language == "" {
 		c.Language = LanguageSystem
