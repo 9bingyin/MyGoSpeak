@@ -108,6 +108,8 @@ writeShellApplication {
   )
   // lib.optionalAttrs isDarwin {
     # capture-system-or-process-audio requires CATapDescription APIs from macOS 14.5+.
+    # cc-wrapper reads DEVELOPER_DIR_<suffixSalt> directly when run outside a Nix build shell.
+    "DEVELOPER_DIR_${cc.suffixSalt}" = "${targetPkgs.apple-sdk_15}";
     DEVELOPER_DIR = "${targetPkgs.apple-sdk_15}";
     SDKROOT = targetPkgs.apple-sdk_15.sdkroot;
   };

@@ -72,13 +72,31 @@ in
           '';
         }
       );
-  svt-av1 = (build svt-av1).overrideAttrs {
-    cmakeFlags = [
-      "-DSVT_AV1_LTO=OFF"
-      "-DBUILD_APPS=OFF"
-      "-DREPRODUCIBLE_BUILDS=ON"
-    ];
-  };
+  svt-av1 = (build svt-av1).overrideAttrs (
+    prev:
+    {
+      cmakeFlags = [
+        "-DSVT_AV1_LTO=OFF"
+        "-DBUILD_APPS=OFF"
+        "-DREPRODUCIBLE_BUILDS=ON"
+      ];
+    }
+    // lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
+      postPatch = (prev.postPatch or "") + ''
+        substituteInPlace \
+          CMakeLists.txt \
+          Source/Lib/ASM_NEON_DOTPROD/CMakeLists.txt \
+          Source/Lib/ASM_NEON_I8MM/CMakeLists.txt \
+          Source/Lib/ASM_SVE/CMakeLists.txt \
+          Source/Lib/ASM_SVE2/CMakeLists.txt \
+          --replace-quiet '-march=armv8.2-a+dotprod+i8mm+sve' '-mcpu=generic+dotprod+i8mm+sve' \
+          --replace-quiet '-march=armv8.2-a+dotprod+i8mm' '-mcpu=generic+dotprod+i8mm' \
+          --replace-quiet '-march=armv8.2-a+dotprod' '-mcpu=generic+dotprod' \
+          --replace-quiet '-march=armv8-a+crc' '-mcpu=generic+crc' \
+          --replace-quiet '-march=armv9-a+i8mm+sve2' '-mcpu=generic+v9a+i8mm+sve2'
+      '';
+    }
+  );
   dav1d = build dav1d;
   libopus = build libopus;
   # Compile against Ubuntu 24.04's VA-API, but load the user's driver stack at runtime.
