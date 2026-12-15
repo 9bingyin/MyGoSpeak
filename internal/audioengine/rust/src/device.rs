@@ -8,7 +8,7 @@ use cpal::{
     BufferSize, FromSample, Host, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     SupportedBufferSize, SupportedStreamConfig,
 };
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
 use rubato::Resampler;
@@ -58,7 +58,7 @@ pub enum Command {
 /// Runs the single-owner audio device controller thread managing CPAL streams.
 pub fn run_controller(
     cmd_rx: Receiver<Command>,
-    mixer_tx: SyncSender<MixerEvent>,
+    mixer: SyncSender<MixerEvent>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
 ) {
@@ -91,7 +91,7 @@ pub fn run_controller(
                             if let Ok(mut cap) = capture.lock() {
                                 cap.attach_render_ref(ref_cons);
                             }
-                            let _ = mixer_tx.send(MixerEvent::AttachSink(prod));
+                            let _ = mixer.send(MixerEvent::AttachSink(prod));
                             playback_stream = Some(new_stream);
                         });
                 let _ = reply.send(res);
@@ -101,7 +101,7 @@ pub fn run_controller(
                 if let Ok(mut cap) = capture.lock() {
                     cap.detach_render_ref();
                 }
-                let _ = mixer_tx.send(MixerEvent::DetachSink);
+                let _ = mixer.send(MixerEvent::DetachSink);
                 let _ = reply.send(Ok(()));
             }
             Command::StartCapture { device_id, reply } => {
@@ -136,18 +136,23 @@ pub fn run_controller(
                 // preserves any active working capture without desynchronizing state.
                 let rb = HeapRb::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let res = AppAudioCapture::start(&app_id, prod)
-                    .map_err(AudioError::from)
-                    .and_then(|new_cap| {
-                        let alive = new_cap.alive_flag();
-                        capture
-                            .lock()
-                            .map_err(|_| AudioError::LockPoisoned)?
-                            .attach_app_audio(cons, Arc::clone(&alive))?;
-                        shared.set_app_audio_alive(Some(alive));
-                        app_capture = Some(new_cap);
-                        Ok(())
-                    });
+                let wake = Arc::clone(&shared);
+                let res = AppAudioCapture::start(&app_id, prod, move || {
+                    if !wake.input_muted.load(Ordering::Relaxed) {
+                        wake.notify_capture_ready();
+                    }
+                })
+                .map_err(AudioError::from)
+                .and_then(|new_cap| {
+                    let alive = new_cap.alive_flag();
+                    capture
+                        .lock()
+                        .map_err(|_| AudioError::LockPoisoned)?
+                        .attach_app_audio(cons, Arc::clone(&alive))?;
+                    shared.set_app_audio_alive(Some(alive));
+                    app_capture = Some(new_cap);
+                    Ok(())
+                });
                 let _ = reply.send(res);
             }
             Command::StopAppAudio(reply) => {
@@ -161,7 +166,7 @@ pub fn run_controller(
                     cap.detach_consumer();
                     cap.detach_render_ref();
                 }
-                let _ = mixer_tx.send(MixerEvent::DetachSink);
+                let _ = mixer.send(MixerEvent::DetachSink);
                 break;
             }
         }
@@ -513,6 +518,9 @@ where
                 let pushed = producer.push_slice(&resampled);
                 if pushed < resampled.len() {
                     shared.stats.inc_capture_drop();
+                }
+                if !muted && producer.occupied_len() >= FRAME_SAMPLES {
+                    shared.notify_capture_ready();
                 }
             }
         },

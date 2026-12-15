@@ -29,7 +29,7 @@ impl CaptureWorker {
 pub(super) fn start_app_source(target: CaptureTarget, gain: f32) -> Result<Source, LiveError> {
     let id = target.logical_id().to_owned();
     let (prod, frames) = HeapRb::<[f32; 2]>::new(FRAME_SAMPLES * 8).split();
-    let capture = Capture::start_target(target, prod, Duration::from_millis(40), true)?;
+    let capture = Capture::start_target(target, prod, Duration::from_millis(40), true, || {})?;
     Ok(Source {
         id,
         capture: CaptureWorker::App(capture),

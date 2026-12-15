@@ -1,9 +1,12 @@
+use crate::dsp::FRAME_SAMPLES;
+use crate::error::AudioError;
+use crate::jitter::MAX_RECV_OPUS_BYTES;
 use crate::stats::AtomicStats;
 use ringbuf::HeapProd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Copy)]
 pub struct SpeakerGain {
@@ -26,7 +29,6 @@ impl SpeakerGain {
 const DEFAULT_APP_AUDIO_VOLUME: f32 = 0.5;
 const DEFAULT_GAIN: f32 = 1.0;
 const MAX_GAIN: f32 = 10.0; // +20 dB
-
 pub struct SharedState {
     pub stats: AtomicStats,
     pub output_muted: AtomicBool,
@@ -37,10 +39,13 @@ pub struct SharedState {
     input_volume_bits: AtomicU32,
     output_volume_bits: AtomicU32,
     app_audio_alive: Mutex<Option<Arc<AtomicBool>>>,
+    capture_ready: SyncSender<()>,
+    capture_rx: Mutex<Receiver<()>>,
 }
 
 impl SharedState {
     pub fn new() -> Self {
+        let (capture_ready, capture_rx) = mpsc::sync_channel(1);
         Self {
             stats: AtomicStats::new(),
             output_muted: AtomicBool::new(false),
@@ -51,7 +56,23 @@ impl SharedState {
             input_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
             output_volume_bits: AtomicU32::new(DEFAULT_GAIN.to_bits()),
             app_audio_alive: Mutex::new(None),
+            capture_ready,
+            capture_rx: Mutex::new(capture_rx),
         }
+    }
+
+    // A pending token covers all frames that arrived before the next poll.
+    pub fn notify_capture_ready(&self) {
+        let _ = self.capture_ready.try_send(());
+    }
+
+    pub fn wait_capture(&self, timeout: Duration) -> Result<(), AudioError> {
+        let rx = self
+            .capture_rx
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        let _ = rx.recv_timeout(timeout);
+        Ok(())
     }
 
     pub fn set_app_audio_alive(&self, flag: Option<Arc<AtomicBool>>) {
@@ -111,17 +132,24 @@ impl SharedState {
     }
 }
 
+// Audio and control events share one FIFO so a reset cannot overtake a packet.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded inline frames avoid per-packet allocation"
+)]
 pub enum MixerEvent {
     Opus {
         speaker_key: u64,
         seq: u16,
         arrival_us: i64,
         gain: SpeakerGain,
-        packet: Vec<u8>,
+        packet: [u8; MAX_RECV_OPUS_BYTES],
+        len: usize,
     },
     Pcm {
         speaker_key: u64,
-        samples: Vec<f32>,
+        samples: [f32; FRAME_SAMPLES],
+        len: usize,
     },
     RestoreSpeakerLevels(Vec<SpeakerLevel>),
     SpeakerLevels(Sender<Vec<SpeakerLevel>>),
@@ -131,4 +159,29 @@ pub enum MixerEvent {
     AttachSink(HeapProd<[f32; 2]>),
     DetachSink,
     Shutdown,
+}
+
+impl MixerEvent {
+    pub fn opus(
+        speaker_key: u64,
+        seq: u16,
+        arrival_us: i64,
+        gain: SpeakerGain,
+        data: &[u8],
+    ) -> Result<Self, AudioError> {
+        let mut packet = [0; MAX_RECV_OPUS_BYTES];
+        let len = data.len();
+        packet
+            .get_mut(..len)
+            .ok_or(AudioError::InvalidPacket)?
+            .copy_from_slice(data);
+        Ok(Self::Opus {
+            speaker_key,
+            seq,
+            arrival_us,
+            gain,
+            packet,
+            len,
+        })
+    }
 }

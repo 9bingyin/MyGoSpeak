@@ -156,10 +156,11 @@ type deleteBookmarkState struct {
 
 // Stores groups the persistence stores used by Window.
 type Stores struct {
-	Profiles *storage.ProfileStore
-	Config   *storage.ConfigStore
-	State    *storage.StateStore
-	Secrets  SessionSecrets
+	Profiles     *storage.ProfileStore
+	Config       *storage.ConfigStore
+	State        *storage.StateStore
+	Secrets      SessionSecrets
+	ChatImageDir string
 }
 
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
@@ -216,6 +217,7 @@ type Window struct {
 	composerText                  *ui.Signal[string]
 	draftImage                    *ui.Signal[*draftImage]
 	zoomImage                     *ui.Signal[*chatImage]
+	chatImageDir                  string
 	chatThumbBytes, chatFileBytes int
 	imageBusy                     *ui.Signal[bool]
 	cancelImage                   context.CancelFunc
@@ -254,11 +256,12 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		initialLang = configLanguageToTag(mygo.App.ChosenLocale())
 	}
 	w := &Window{
-		service:     service,
-		store:       stores.Profiles,
-		configStore: stores.Config,
-		stateStore:  stores.State,
-		profile:     ui.NewSignalFunc(storage.Profile{}, nil),
+		service:      service,
+		store:        stores.Profiles,
+		chatImageDir: stores.ChatImageDir,
+		configStore:  stores.Config,
+		stateStore:   stores.State,
+		profile:      ui.NewSignalFunc(storage.Profile{}, nil),
 
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
 		downloadSlots:     make(chan struct{}, 3),

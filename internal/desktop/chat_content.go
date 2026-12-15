@@ -7,8 +7,10 @@ import (
 	"errors"
 	"image"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -149,10 +151,43 @@ func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, er
 }
 
 type chatImage struct {
-	name      string
-	size      image.Point
-	thumbnail *ui.Bitmap
-	original  []byte
+	name         string
+	size         image.Point
+	thumbnail    *ui.Bitmap
+	original     []byte
+	originalPath string
+}
+
+func (img *chatImage) hasOriginal() bool {
+	return len(img.original) > 0 || img.originalPath != ""
+}
+
+func (img *chatImage) readOriginal() ([]byte, error) {
+	if len(img.original) > 0 {
+		return img.original, nil
+	}
+	if img.originalPath != "" {
+		defer runtime.KeepAlive(img)
+		return os.ReadFile(img.originalPath)
+	}
+	return nil, os.ErrNotExist
+}
+
+func spillOriginalImage(dir string, data []byte) string {
+	if dir == "" {
+		return ""
+	}
+	f, err := os.CreateTemp(dir, "img-*")
+	if err != nil {
+		return ""
+	}
+	p := f.Name()
+	_, writeErr := f.Write(data)
+	if closeErr := f.Close(); writeErr != nil || closeErr != nil {
+		_ = os.Remove(p)
+		return ""
+	}
+	return p
 }
 
 func (w *Window) renderChatImage(name string, download func(context.Context) ([]byte, error)) {
@@ -179,7 +214,12 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 		}
 		photo := &chatImage{name: name, size: size, thumbnail: bitmap}
 		if max(size.X, size.Y) > previewSide {
-			photo.original = data
+			if p := spillOriginalImage(w.chatImageDir, data); p != "" {
+				photo.originalPath = p
+				runtime.AddCleanup(photo, func(file string) { _ = os.Remove(file) }, p)
+			} else {
+				photo.original = data
+			}
 		}
 		return photo, nil
 	})

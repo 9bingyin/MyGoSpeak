@@ -80,6 +80,146 @@ int le_probe_vaapi_available(void) {
 #endif
 }
 
+/* ---------------- Cached BGRA -> I420 Scaler ---------------- */
+
+/* swscale may finish a short row with a full SIMD store. Keep those writes
+ * inside an aligned AVFrame, never in the next packed plane or past dst. */
+static int scale_i420(struct SwsContext *sws, AVFrame **scratch,
+                      const uint8_t *const src[4], const int src_stride[4], int src_h,
+                      uint8_t *dst[4], const int stride[4], int w, int h) {
+    if (stride[1] % 64 == 0 && w % 2 == 0) {
+        return sws_scale(sws, src, src_stride, 0, src_h, dst, stride);
+    }
+    if (!*scratch) *scratch = av_frame_alloc();
+    AVFrame *f = *scratch;
+    if (!f) return AVERROR(ENOMEM);
+    if (!f->data[0] || f->width != w || f->height != h) {
+        av_frame_unref(f);
+        f->format = AV_PIX_FMT_YUV420P;
+        f->width = w;
+        f->height = h;
+        int ret = av_frame_get_buffer(f, 64);
+        if (ret < 0) return ret;
+    }
+    int rows = sws_scale(sws, src, src_stride, 0, src_h, f->data, f->linesize);
+    if (rows == h) {
+        const uint8_t *planes[4] = { f->data[0], f->data[1], f->data[2], NULL };
+        av_image_copy(dst, stride, planes, f->linesize, AV_PIX_FMT_YUV420P, w, h);
+    }
+    return rows;
+}
+
+struct LeScaler {
+    struct SwsContext *sws;
+    AVFrame *scratch;
+    int src_w;
+    int src_h;
+    int dst_w;
+    int dst_h;
+};
+
+LeScaler *le_scaler_open(void) {
+    init_av_log_once();
+    return (LeScaler *)calloc(1, sizeof(LeScaler));
+}
+
+void le_scaler_close(LeScaler *scaler) {
+    if (!scaler) return;
+    if (scaler->sws) sws_freeContext(scaler->sws);
+    av_frame_free(&scaler->scratch);
+    free(scaler);
+}
+
+int le_scaler_bgra_to_i420_into(
+    LeScaler *scaler,
+    int src_w,
+    int src_h,
+    int src_stride,
+    const uint8_t *src_data,
+    int target_height,
+    uint8_t *dst,
+    size_t dst_cap,
+    LeYuvFrameMeta *out,
+    char *err_buf,
+    size_t err_cap
+) {
+    memset(out, 0, sizeof(*out));
+    if (!scaler || !src_data || src_w <= 0 || src_h <= 0 || src_stride < 0 || src_w > src_stride / 4) {
+        set_err(err_buf, err_cap, "invalid BGRA input");
+        return -1;
+    }
+    int dst_w = src_w, dst_h = src_h;
+    if (target_height > 0 && src_h > target_height) {
+        dst_h = target_height;
+        dst_w = (int)((int64_t)src_w * dst_h / src_h);
+    }
+    dst_w = make_even(dst_w);
+    dst_h = make_even(dst_h);
+    int cw = dst_w / 2, ch = dst_h / 2;
+
+    size_t y_len = (size_t)dst_w * (size_t)dst_h;
+    size_t u_len = (size_t)cw * (size_t)ch;
+    size_t v_len = u_len;
+    size_t total = y_len + u_len + v_len;
+
+    out->is_nv12 = 0;
+    out->width = dst_w;
+    out->height = dst_h;
+    out->y_stride = dst_w;
+    out->u_stride = cw;
+    out->v_stride = cw;
+    out->y_len = y_len;
+    out->u_len = u_len;
+    out->v_len = v_len;
+    out->matrix = 1; /* bt709 */
+    out->full_range = 0;
+
+    if (!dst || dst_cap < total) {
+        out->has_frame = 0;
+        out->required_bytes = total;
+        return 1;
+    }
+
+    if (!scaler->sws || scaler->src_w != src_w || scaler->src_h != src_h ||
+        scaler->dst_w != dst_w || scaler->dst_h != dst_h) {
+        if (scaler->sws) {
+            sws_freeContext(scaler->sws);
+            scaler->sws = NULL;
+        }
+        scaler->sws = sws_getContext(
+            src_w, src_h, AV_PIX_FMT_BGRA,
+            dst_w, dst_h, AV_PIX_FMT_YUV420P,
+            SWS_BILINEAR, NULL, NULL, NULL
+        );
+        if (!scaler->sws) {
+            set_err(err_buf, err_cap, "sws_getContext failed");
+            return -1;
+        }
+        const int *coeff = sws_getCoefficients(SWS_CS_ITU709);
+        sws_setColorspaceDetails(scaler->sws, coeff, 1, coeff, 0, 0, 1 << 16, 1 << 16);
+        scaler->src_w = src_w;
+        scaler->src_h = src_h;
+        scaler->dst_w = dst_w;
+        scaler->dst_h = dst_h;
+    }
+
+    const uint8_t *src_slices[4] = { src_data, NULL, NULL, NULL };
+    int src_strides[4] = { src_stride, 0, 0, 0 };
+    uint8_t *dst_planes[4] = { dst, dst + y_len, dst + y_len + u_len, NULL };
+    int dst_strides[4] = { dst_w, cw, cw, 0 };
+    int rows = scale_i420(scaler->sws, &scaler->scratch, src_slices, src_strides, src_h,
+                          dst_planes, dst_strides, dst_w, dst_h);
+    if (rows != dst_h) {
+        set_err(err_buf, err_cap, "BGRA to I420 conversion failed");
+        return -1;
+    }
+    out->has_frame = 1;
+    out->required_bytes = 0;
+    return 0;
+}
+
+/* ---------------- Encoder ---------------- */
+
 struct LeEncoder {
     char codec[16];
     char backend[64];
@@ -102,9 +242,15 @@ struct LeEncoder {
     int sws_src_fmt;
     int64_t frame_index;
 
+    /* Reusable packet metadata and overflow staging buffer (avoids per-packet malloc). */
+    LePacketMeta *metas;
+    size_t metas_cap;
+    size_t metas_count;
+    uint8_t *pending_data;
+    size_t pending_len;
+    size_t pending_cap;
 };
 
-// FFmpeg owns length-prefix parsing, parameter-set conversion and packet allocation.
 static int init_packet_filter(LeEncoder *enc) {
     AVCodecContext *ctx = enc->ctx;
     if (!ctx->extradata_size || ctx->codec_id == AV_CODEC_ID_AV1) return 0;
@@ -135,6 +281,8 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     enc->sws_src_w = 0;
     enc->sws_src_h = 0;
     enc->sws_src_fmt = AV_PIX_FMT_NONE;
+    enc->metas_count = 0;
+    enc->pending_len = 0;
 }
 
 static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *err_buf, size_t err_cap) {
@@ -263,7 +411,6 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, char *e
         const char *params = !strcmp(enc->backend, "libx264") ? "x264-params" : "x265-params";
         av_opt_set(enc->ctx->priv_data, params, "repeat-headers=1", 0);
     } else if (!strcmp(enc->backend, "libsvtav1")) {
-        // SVT's low-delay prediction structure requires CBR.
         enc->ctx->rc_max_rate = enc->ctx->bit_rate;
         av_opt_set_int(enc->ctx->priv_data, "preset", 9, 0);
         av_opt_set(enc->ctx->priv_data, "svtav1-params", "lookahead=0:pred-struct=1:rc=2", 0);
@@ -360,6 +507,8 @@ LeEncoder *le_encoder_open(
 void le_encoder_close(LeEncoder *enc) {
     if (!enc) return;
     encoder_destroy_ctx(enc);
+    free(enc->metas);
+    free(enc->pending_data);
     free(enc);
 }
 
@@ -393,9 +542,40 @@ static int ensure_sws(LeEncoder *enc, int src_w, int src_h, enum AVPixelFormat s
     return 0;
 }
 
-static int encoder_drain(LeEncoder *enc, int64_t pts_us, int force_keyframe, LePacketList *out, char *err_buf, size_t err_cap) {
-    out->items = NULL;
-    out->count = 0;
+static int encoder_append_pending(LeEncoder *enc, const uint8_t *data, size_t len) {
+    size_t need = enc->pending_len + len;
+    if (need > enc->pending_cap) {
+        size_t next_cap = enc->pending_cap ? enc->pending_cap * 2 : 256 * 1024;
+        while (next_cap < need) next_cap *= 2;
+        uint8_t *next = (uint8_t *)realloc(enc->pending_data, next_cap);
+        if (!next) return -1;
+        enc->pending_data = next;
+        enc->pending_cap = next_cap;
+    }
+    if (len > 0) {
+        memcpy(enc->pending_data + enc->pending_len, data, len);
+        enc->pending_len += len;
+    }
+    return 0;
+}
+
+static int encoder_drain(
+    LeEncoder *enc,
+    int64_t pts_us,
+    int force_keyframe,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
+    char *err_buf,
+    size_t err_cap
+) {
+    *out_metas = NULL;
+    *out_count = 0;
+    *required_bytes = 0;
+    enc->metas_count = 0;
+    enc->pending_len = 0;
 
     AVFrame *send_frame = enc->sw_frame;
     if (enc->use_vaapi) {
@@ -429,7 +609,8 @@ static int encoder_drain(LeEncoder *enc, int64_t pts_us, int force_keyframe, LeP
         return -1;
     }
 
-    size_t cap = 0;
+    size_t written = 0;
+    int overflow = 0;
     while (1) {
         av_packet_unref(enc->pkt);
         ret = avcodec_receive_packet(enc->ctx, enc->pkt);
@@ -437,49 +618,108 @@ static int encoder_drain(LeEncoder *enc, int64_t pts_us, int force_keyframe, LeP
             break;
         }
         if (ret < 0) {
-            le_packet_list_free(out);
+            enc->metas_count = 0;
+            enc->pending_len = 0;
             set_av_err(err_buf, err_cap, "avcodec_receive_packet failed", ret);
             return -1;
         }
-        if (out->count == cap) {
-            size_t next_cap = cap ? cap * 2 : 4;
-            LePacketOut *next = (LePacketOut *)realloc(out->items, next_cap * sizeof(LePacketOut));
-            if (!next) {
-                le_packet_list_free(out);
-                set_err(err_buf, err_cap, "out of memory");
-                return -1;
-            }
-            out->items = next;
-            cap = next_cap;
-        }
-
         if (enc->filter) {
             ret = av_bsf_send_packet(enc->filter, enc->pkt);
             if (ret >= 0) ret = av_bsf_receive_packet(enc->filter, enc->pkt);
             if (ret < 0) {
-                le_packet_list_free(out);
+                enc->metas_count = 0;
+                enc->pending_len = 0;
                 set_av_err(err_buf, err_cap, "filter encoded packet", ret);
                 return -1;
             }
         }
-        size_t total = (size_t)enc->pkt->size;
-        uint8_t *buf = malloc(total);
-        if (!buf) {
-            le_packet_list_free(out);
-            set_err(err_buf, err_cap, "out of memory");
-            return -1;
+        if (enc->metas_count == enc->metas_cap) {
+            size_t next_cap = enc->metas_cap ? enc->metas_cap * 2 : 8;
+            LePacketMeta *next = (LePacketMeta *)realloc(enc->metas, next_cap * sizeof(LePacketMeta));
+            if (!next) {
+                enc->metas_count = 0;
+                enc->pending_len = 0;
+                set_err(err_buf, err_cap, "out of memory");
+                return -1;
+            }
+            enc->metas = next;
+            enc->metas_cap = next_cap;
         }
-        memcpy(buf, enc->pkt->data, total);
-        LePacketOut *item = &out->items[out->count++];
-        item->data = buf;
+
+        size_t total = (size_t)enc->pkt->size;
+        size_t offset = overflow ? enc->pending_len : written;
+        if (!overflow && out_buf && total <= out_cap - written) {
+            if (total > 0) {
+                memcpy(out_buf + written, enc->pkt->data, total);
+            }
+            written += total;
+        } else {
+            if (!overflow) {
+                overflow = 1;
+                if (written > 0 && encoder_append_pending(enc, out_buf, written) < 0) {
+                    enc->metas_count = 0;
+                    enc->pending_len = 0;
+                    set_err(err_buf, err_cap, "out of memory");
+                    return -1;
+                }
+                offset = enc->pending_len;
+            }
+            if (encoder_append_pending(enc, enc->pkt->data, total) < 0) {
+                enc->metas_count = 0;
+                enc->pending_len = 0;
+                set_err(err_buf, err_cap, "out of memory");
+                return -1;
+            }
+        }
+
+        LePacketMeta *item = &enc->metas[enc->metas_count++];
+        item->offset = offset;
         item->size = total;
         item->pts_us = enc->pkt->pts != AV_NOPTS_VALUE ? enc->pkt->pts : pts_us;
         item->keyframe = (enc->pkt->flags & AV_PKT_FLAG_KEY) != 0;
     }
+
+    if (overflow) {
+        *required_bytes = enc->pending_len;
+        return 1;
+    }
+    *out_metas = enc->metas;
+    *out_count = enc->metas_count;
     return 0;
 }
 
-int le_encoder_encode_bgra(
+int le_encoder_drain_into(
+    LeEncoder *enc,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
+    char *err_buf,
+    size_t err_cap
+) {
+    *out_metas = NULL;
+    *out_count = 0;
+    *required_bytes = 0;
+    if (!enc) {
+        set_err(err_buf, err_cap, "encoder closed");
+        return -1;
+    }
+    if (enc->pending_len == 0) {
+        return 0;
+    }
+    if (!out_buf || out_cap < enc->pending_len) {
+        *required_bytes = enc->pending_len;
+        return 1;
+    }
+    memcpy(out_buf, enc->pending_data, enc->pending_len);
+    *out_metas = enc->metas;
+    *out_count = enc->metas_count;
+    enc->pending_len = 0;
+    return 0;
+}
+
+int le_encoder_encode_bgra_into(
     LeEncoder *enc,
     int width,
     int height,
@@ -487,7 +727,11 @@ int le_encoder_encode_bgra(
     const uint8_t *data,
     int64_t pts_us,
     int force_keyframe,
-    LePacketList *out,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
     char *err_buf,
     size_t err_cap
 ) {
@@ -512,10 +756,10 @@ int le_encoder_encode_bgra(
         set_err(err_buf, err_cap, "BGRA conversion failed");
         return -1;
     }
-    return encoder_drain(enc, pts_us, force_keyframe, out, err_buf, err_cap);
+    return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
 }
 
-int le_encoder_encode_i420(
+int le_encoder_encode_i420_into(
     LeEncoder *enc,
     int width,
     int height,
@@ -527,7 +771,11 @@ int le_encoder_encode_i420(
     int v_stride,
     int64_t pts_us,
     int force_keyframe,
-    LePacketList *out,
+    uint8_t *out_buf,
+    size_t out_cap,
+    const LePacketMeta **out_metas,
+    size_t *out_count,
+    size_t *required_bytes,
     char *err_buf,
     size_t err_cap
 ) {
@@ -551,17 +799,7 @@ int le_encoder_encode_i420(
         set_err(err_buf, err_cap, "I420 conversion failed");
         return -1;
     }
-    return encoder_drain(enc, pts_us, force_keyframe, out, err_buf, err_cap);
-}
-
-void le_packet_list_free(LePacketList *list) {
-    if (!list) return;
-    for (size_t i = 0; i < list->count; i++) {
-        free(list->items[i].data);
-    }
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
+    return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
 }
 
 /* ---------------- Decoder ---------------- */
@@ -574,6 +812,16 @@ struct LeDecoder {
     AVFrame *sw_frame;
     AVPacket *pkt;
     struct SwsContext *sws;
+
+    AVFrame *scratch;
+
+    /* Reusable padded input packet buffer (avoids per-frame av_new_packet malloc). */
+    uint8_t *in_buf;
+    size_t in_cap;
+
+    /* Pending decoded frame waiting for a larger caller buffer or Drain call. */
+    const AVFrame *pending_src;
+    int64_t pending_pts_us;
 };
 
 static enum AVPixelFormat get_hw_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts) {
@@ -699,11 +947,13 @@ LeDecoder *le_decoder_open(
 void le_decoder_close(LeDecoder *dec) {
     if (!dec) return;
     if (dec->sws) sws_freeContext(dec->sws);
+    av_frame_free(&dec->scratch);
     if (dec->frame) av_frame_free(&dec->frame);
     if (dec->sw_frame) av_frame_free(&dec->sw_frame);
     if (dec->pkt) av_packet_free(&dec->pkt);
     if (dec->ctx) avcodec_free_context(&dec->ctx);
     if (dec->hw_device_ctx) av_buffer_unref(&dec->hw_device_ctx);
+    av_free(dec->in_buf);
     free(dec);
 }
 
@@ -720,295 +970,340 @@ static int frame_matrix(const AVFrame *f) {
     }
 }
 
-static int copy_frame_to_yuv_out(LeDecoder *dec, const AVFrame *src, int64_t pts_us, LeYuvFrameOut *dst) {
-    memset(dst, 0, sizeof(*dst));
+static int copy_frame_into_buf(
+    LeDecoder *dec,
+    const AVFrame *src,
+    int64_t pts_us,
+    uint8_t *dst,
+    size_t dst_cap,
+    LeYuvFrameMeta *out,
+    char *err_buf,
+    size_t err_cap
+) {
+    memset(out, 0, sizeof(*out));
     int w = src->width;
     int h = src->height;
-    if (w <= 0 || h <= 0) return -1;
+    if (w <= 0 || h <= 0) {
+        set_err(err_buf, err_cap, "invalid decoded frame dimensions");
+        return -1;
+    }
     int cw = (w + 1) / 2;
     int ch = (h + 1) / 2;
 
-    dst->width = w;
-    dst->height = h;
-    dst->matrix = frame_matrix(src);
-    dst->full_range = (src->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
-    dst->pts_us = src->pts != AV_NOPTS_VALUE ? src->pts : pts_us;
+    int is_nv12 = src->format == AV_PIX_FMT_NV12;
+    int y_stride = w;
+    int u_stride = is_nv12 ? 2 * cw : cw;
+    int v_stride = is_nv12 ? 0 : cw;
+    size_t y_len = (size_t)w * (size_t)h;
+    size_t u_len = (size_t)u_stride * (size_t)ch;
+    size_t v_len = (size_t)v_stride * (size_t)ch;
+    size_t total = y_len + u_len + v_len;
 
-    dst->is_nv12 = src->format == AV_PIX_FMT_NV12;
-    dst->y_stride = w;
-    dst->u_stride = dst->is_nv12 ? 2 * cw : cw;
-    dst->v_stride = dst->is_nv12 ? 0 : cw;
-    dst->y_len = (size_t)w * h;
-    dst->u_len = (size_t)dst->u_stride * ch;
-    dst->v_len = (size_t)dst->v_stride * ch;
-    dst->y = malloc(dst->y_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    dst->u = malloc(dst->u_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (dst->v_len) dst->v = malloc(dst->v_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!dst->y || !dst->u || (dst->v_len && !dst->v)) goto fail;
+    out->is_nv12 = is_nv12;
+    out->width = w;
+    out->height = h;
+    out->y_stride = y_stride;
+    out->u_stride = u_stride;
+    out->v_stride = v_stride;
+    out->y_len = y_len;
+    out->u_len = u_len;
+    out->v_len = v_len;
+    out->matrix = frame_matrix(src);
+    out->full_range = (src->color_range == AVCOL_RANGE_JPEG || src->format == AV_PIX_FMT_YUVJ420P) ? 1 : 0;
+    out->pts_us = src->pts != AV_NOPTS_VALUE ? src->pts : pts_us;
 
-    uint8_t *planes[4] = { dst->y, dst->u, dst->v, NULL };
-    int strides[4] = { dst->y_stride, dst->u_stride, dst->v_stride, 0 };
+    if (!dst || dst_cap < total) {
+        out->has_frame = 0;
+        out->required_bytes = total;
+        dec->pending_src = src;
+        dec->pending_pts_us = pts_us;
+        return 2;
+    }
+
+    uint8_t *planes[4] = { dst, dst + y_len, v_len ? dst + y_len + u_len : NULL, NULL };
+    int strides[4] = { y_stride, u_stride, v_stride, 0 };
     const uint8_t *input[4] = { src->data[0], src->data[1], src->data[2], src->data[3] };
-    if (dst->is_nv12 || src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P) {
-        if (src->format == AV_PIX_FMT_YUVJ420P) dst->full_range = 1;
+    if (is_nv12 || src->format == AV_PIX_FMT_YUV420P || src->format == AV_PIX_FMT_YUVJ420P) {
         av_image_copy(planes, strides, input, src->linesize, src->format, w, h);
     } else {
         dec->sws = sws_getCachedContext(dec->sws, w, h, src->format, w, h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
-        if (!dec->sws || sws_scale(dec->sws, input, src->linesize, 0, h, planes, strides) != h) goto fail;
+        if (!dec->sws || scale_i420(dec->sws, &dec->scratch, input, src->linesize, h,
+                                      planes, strides, w, h) != h) {
+            set_err(err_buf, err_cap, "failed to convert decoded frame");
+            return -1;
+        }
     }
-    return 0;
-fail:
-    le_yuv_frame_free(dst);
-    return -1;
+    dec->pending_src = NULL;
+    out->has_frame = 1;
+    out->required_bytes = 0;
+    return 1;
 }
 
-int le_decoder_decode(
+static int decoder_receive_next(
+    LeDecoder *dec,
+    int64_t pts_us,
+    uint8_t *dst,
+    size_t dst_cap,
+    LeYuvFrameMeta *out,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (dec->pending_src) {
+        return copy_frame_into_buf(dec, dec->pending_src, dec->pending_pts_us, dst, dst_cap, out, err_buf, err_cap);
+    }
+    av_frame_unref(dec->frame);
+    int ret = avcodec_receive_frame(dec->ctx, dec->frame);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
+        memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    if (ret < 0) {
+        set_av_err(err_buf, err_cap, "avcodec_receive_frame failed", ret);
+        return -1;
+    }
+    const AVFrame *src = dec->frame;
+    if (dec->hw_pix_fmt != AV_PIX_FMT_NONE && dec->frame->format == dec->hw_pix_fmt) {
+        av_frame_unref(dec->sw_frame);
+        ret = av_hwframe_transfer_data(dec->sw_frame, dec->frame, 0);
+        if (ret < 0) {
+            set_av_err(err_buf, err_cap, "av_hwframe_transfer_data failed", ret);
+            return -1;
+        }
+        dec->sw_frame->pts = dec->frame->pts;
+        dec->sw_frame->colorspace = dec->frame->colorspace;
+        dec->sw_frame->color_range = dec->frame->color_range;
+        src = dec->sw_frame;
+    }
+    return copy_frame_into_buf(dec, src, pts_us, dst, dst_cap, out, err_buf, err_cap);
+}
+
+int le_decoder_decode_into(
     LeDecoder *dec,
     const uint8_t *data,
     size_t size,
     int64_t pts_us,
-    LeYuvList *out,
+    uint8_t *dst,
+    size_t dst_cap,
+    LeYuvFrameMeta *out,
     char *err_buf,
     size_t err_cap
 ) {
-    out->items = NULL;
-    out->count = 0;
+    memset(out, 0, sizeof(*out));
     if (!dec || !data || size == 0) return 0;
     if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
         set_err(err_buf, err_cap, "encoded video packet too large");
         return -1;
     }
+    dec->pending_src = NULL;
+
+    size_t need = size + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (need > dec->in_cap) {
+        size_t next_cap = dec->in_cap ? dec->in_cap * 2 : 64 * 1024;
+        while (next_cap < need) next_cap *= 2;
+        uint8_t *next = (uint8_t *)av_realloc(dec->in_buf, next_cap);
+        if (!next) {
+            set_err(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        dec->in_buf = next;
+        dec->in_cap = next_cap;
+    }
+    memcpy(dec->in_buf, data, size);
+    memset(dec->in_buf + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
     av_packet_unref(dec->pkt);
-    if (av_new_packet(dec->pkt, (int)size) < 0) {
-        set_err(err_buf, err_cap, "out of memory");
-        return -1;
-    }
-    memcpy(dec->pkt->data, data, size);
+    dec->pkt->data = dec->in_buf;
+    dec->pkt->size = (int)size;
     dec->pkt->pts = pts_us;
     dec->pkt->dts = pts_us;
 
     int ret = avcodec_send_packet(dec->ctx, dec->pkt);
+    dec->pkt->data = NULL;
+    dec->pkt->size = 0;
     if (ret < 0) {
         set_av_err(err_buf, err_cap, "avcodec_send_packet failed", ret);
         return -1;
     }
-
-    size_t cap = 0;
-    while (1) {
-        av_frame_unref(dec->frame);
-        ret = avcodec_receive_frame(dec->ctx, dec->frame);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) break;
-        if (ret < 0) {
-            le_yuv_list_free(out);
-            set_av_err(err_buf, err_cap, "avcodec_receive_frame failed", ret);
-            return -1;
-        }
-        const AVFrame *src = dec->frame;
-        if (dec->hw_pix_fmt != AV_PIX_FMT_NONE && dec->frame->format == dec->hw_pix_fmt) {
-            av_frame_unref(dec->sw_frame);
-            ret = av_hwframe_transfer_data(dec->sw_frame, dec->frame, 0);
-            if (ret < 0) {
-                le_yuv_list_free(out);
-                set_av_err(err_buf, err_cap, "av_hwframe_transfer_data failed", ret);
-                return -1;
-            }
-            dec->sw_frame->pts = dec->frame->pts;
-            dec->sw_frame->colorspace = dec->frame->colorspace;
-            dec->sw_frame->color_range = dec->frame->color_range;
-            src = dec->sw_frame;
-        }
-
-        if (out->count == cap) {
-            size_t next_cap = cap ? cap * 2 : 2;
-            LeYuvFrameOut *next = (LeYuvFrameOut *)realloc(out->items, next_cap * sizeof(LeYuvFrameOut));
-            if (!next) {
-                le_yuv_list_free(out);
-                set_err(err_buf, err_cap, "out of memory");
-                return -1;
-            }
-            out->items = next;
-            cap = next_cap;
-        }
-        if (copy_frame_to_yuv_out(dec, src, pts_us, &out->items[out->count]) < 0) {
-            le_yuv_list_free(out);
-            set_err(err_buf, err_cap, "failed to convert decoded frame");
-            return -1;
-        }
-        out->count++;
-    }
-    return 0;
+    dec->pending_pts_us = pts_us;
+    return decoder_receive_next(dec, pts_us, dst, dst_cap, out, err_buf, err_cap);
 }
 
-void le_yuv_frame_free(LeYuvFrameOut *f) {
-    if (!f) return;
-    free(f->y); free(f->u); free(f->v);
-    f->y = f->u = f->v = NULL;
-    f->y_len = f->u_len = f->v_len = 0;
-}
-
-void le_yuv_list_free(LeYuvList *list) {
-    if (!list) return;
-    for (size_t i = 0; i < list->count; i++) {
-        le_yuv_frame_free(&list->items[i]);
-    }
-    free(list->items);
-    list->items = NULL;
-    list->count = 0;
-}
-
-int le_bgra_to_i420(
-    int src_w,
-    int src_h,
-    int src_stride,
-    const uint8_t *src_data,
-    int target_height,
-    LeYuvFrameOut *out,
+int le_decoder_drain_into(
+    LeDecoder *dec,
+    uint8_t *dst,
+    size_t dst_cap,
+    LeYuvFrameMeta *out,
     char *err_buf,
     size_t err_cap
 ) {
-    init_av_log_once();
     memset(out, 0, sizeof(*out));
-    if (!src_data || src_w <= 0 || src_h <= 0 || src_stride < 0 || src_w > src_stride / 4) {
-        set_err(err_buf, err_cap, "invalid BGRA input");
+    if (!dec) {
+        set_err(err_buf, err_cap, "decoder closed");
         return -1;
     }
-    int dst_w = src_w, dst_h = src_h;
-    if (target_height > 0 && src_h > target_height) {
-        dst_h = target_height;
-        dst_w = (int)((int64_t)src_w * dst_h / src_h);
-    }
-    dst_w = make_even(dst_w);
-    dst_h = make_even(dst_h);
-    int cw = dst_w / 2, ch = dst_h / 2;
-
-    struct SwsContext *sws = sws_getContext(
-        src_w, src_h, AV_PIX_FMT_BGRA,
-        dst_w, dst_h, AV_PIX_FMT_YUV420P,
-        SWS_BILINEAR, NULL, NULL, NULL
-    );
-    if (!sws) {
-        set_err(err_buf, err_cap, "sws_getContext failed");
-        return -1;
-    }
-    const int *coeff = sws_getCoefficients(SWS_CS_ITU709);
-    sws_setColorspaceDetails(sws, coeff, 1, coeff, 0, 0, 1 << 16, 1 << 16);
-
-    out->is_nv12 = 0;
-    out->width = dst_w;
-    out->height = dst_h;
-    out->y_stride = dst_w;
-    out->u_stride = cw;
-    out->v_stride = cw;
-    out->y_len = (size_t)dst_w * (size_t)dst_h;
-    out->u_len = (size_t)cw * (size_t)ch;
-    out->v_len = (size_t)cw * (size_t)ch;
-    out->matrix = 1; /* bt709 */
-    out->full_range = 0;
-    out->y = malloc(out->y_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    out->u = malloc(out->u_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    out->v = malloc(out->v_len + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (!out->y || !out->u || !out->v) {
-        sws_freeContext(sws);
-        le_yuv_frame_free(out);
-        set_err(err_buf, err_cap, "out of memory");
-        return -1;
-    }
-    const uint8_t *src_slices[4] = { src_data, NULL, NULL, NULL };
-    int src_strides[4] = { src_stride, 0, 0, 0 };
-    uint8_t *dst_planes[4] = { out->y, out->u, out->v, NULL };
-    int dst_strides[4] = { out->y_stride, out->u_stride, out->v_stride, 0 };
-    int rows = sws_scale(sws, src_slices, src_strides, 0, src_h, dst_planes, dst_strides);
-    sws_freeContext(sws);
-    if (rows != dst_h) {
-        le_yuv_frame_free(out);
-        set_err(err_buf, err_cap, "BGRA to I420 conversion failed");
-        return -1;
-    }
-    return 0;
+    return decoder_receive_next(dec, dec->pending_pts_us, dst, dst_cap, out, err_buf, err_cap);
 }
 
-int le_decode_mjpeg_to_bgra(
+/* ---------------- Persistent V4L2 MJPEG / YUYV Converters ---------------- */
+
+typedef struct LeMjpegDecoder {
+    AVCodecContext *ctx;
+    AVPacket *pkt;
+    AVFrame *frame;
+    struct SwsContext *sws;
+    int sws_w;
+    int sws_h;
+    int sws_fmt;
+    uint8_t *in_buf;
+    size_t in_cap;
+    uint8_t *bgra;
+    size_t bgra_cap;
+} LeMjpegDecoder;
+
+void *le_mjpeg_open(void) {
+    init_av_log_once();
+    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+    if (!codec) return NULL;
+    LeMjpegDecoder *d = (LeMjpegDecoder *)calloc(1, sizeof(LeMjpegDecoder));
+    if (!d) return NULL;
+    d->ctx = avcodec_alloc_context3(codec);
+    d->pkt = av_packet_alloc();
+    d->frame = av_frame_alloc();
+    d->sws_fmt = AV_PIX_FMT_NONE;
+    if (!d->ctx || !d->pkt || !d->frame) {
+        le_mjpeg_close(d);
+        return NULL;
+    }
+    d->ctx->max_pixels = 8192LL * 4320;
+    if (avcodec_open2(d->ctx, codec, NULL) < 0) {
+        le_mjpeg_close(d);
+        return NULL;
+    }
+    return d;
+}
+
+int le_mjpeg_decode(
+    void *raw_ctx,
     const uint8_t *jpeg,
     size_t jpeg_len,
     uint8_t **out_bgra,
     int *out_w,
     int *out_h
 ) {
-    init_av_log_once();
     *out_bgra = NULL;
     *out_w = 0;
     *out_h = 0;
-    if (!jpeg || jpeg_len == 0 || jpeg_len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
+    LeMjpegDecoder *d = (LeMjpegDecoder *)raw_ctx;
+    if (!d || !jpeg || jpeg_len == 0 || jpeg_len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) return -1;
 
-    const AVCodec *codec = avcodec_find_decoder(AV_CODEC_ID_MJPEG);
-    if (!codec) return -1;
-    AVCodecContext *ctx = avcodec_alloc_context3(codec);
-    if (!ctx) return -1;
-    ctx->max_pixels = 8192LL * 4320;
-    if (avcodec_open2(ctx, codec, NULL) < 0) { avcodec_free_context(&ctx); return -1; }
-
-    AVPacket *pkt = av_packet_alloc();
-    AVFrame *frame = av_frame_alloc();
-    int ok = -1;
-    if (pkt && frame && av_new_packet(pkt, (int)jpeg_len) >= 0) {
-        memcpy(pkt->data, jpeg, jpeg_len);
-        if (avcodec_send_packet(ctx, pkt) >= 0 && avcodec_receive_frame(ctx, frame) >= 0) {
-            struct SwsContext *sws = sws_getContext(
-                frame->width, frame->height, (enum AVPixelFormat)frame->format,
-                frame->width, frame->height, AV_PIX_FMT_BGRA,
-                SWS_BILINEAR, NULL, NULL, NULL
-            );
-            if (sws) {
-                size_t bytes = (size_t)frame->width * (size_t)frame->height * 4;
-                uint8_t *bgra = malloc(bytes + AV_INPUT_BUFFER_PADDING_SIZE);
-                if (bgra) {
-                    uint8_t *dst_p[4] = { bgra, NULL, NULL, NULL };
-                    int dst_s[4] = { frame->width * 4, 0, 0, 0 };
-                    if (sws_scale(sws, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, dst_p, dst_s) == frame->height) {
-                        *out_bgra = bgra;
-                        *out_w = frame->width;
-                        *out_h = frame->height;
-                        ok = 0;
-                    } else {
-                        free(bgra);
-                    }
-                }
-                sws_freeContext(sws);
-            }
-        }
+    size_t need = jpeg_len + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (need > d->in_cap) {
+        uint8_t *next = (uint8_t *)av_realloc(d->in_buf, need);
+        if (!next) return -1;
+        d->in_buf = next;
+        d->in_cap = need;
     }
-    av_frame_free(&frame);
-    av_packet_free(&pkt);
-    avcodec_free_context(&ctx);
-    return ok;
+    memcpy(d->in_buf, jpeg, jpeg_len);
+    memset(d->in_buf + jpeg_len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+    av_packet_unref(d->pkt);
+    d->pkt->data = d->in_buf;
+    d->pkt->size = (int)jpeg_len;
+    int rc = avcodec_send_packet(d->ctx, d->pkt);
+    d->pkt->data = NULL;
+    d->pkt->size = 0;
+    if (rc < 0) return -1;
+
+    av_frame_unref(d->frame);
+    if (avcodec_receive_frame(d->ctx, d->frame) < 0) return -1;
+
+    int w = d->frame->width;
+    int h = d->frame->height;
+    int fmt = d->frame->format;
+    if (!d->sws || d->sws_w != w || d->sws_h != h || d->sws_fmt != fmt) {
+        if (d->sws) sws_freeContext(d->sws);
+        d->sws = sws_getContext(w, h, (enum AVPixelFormat)fmt, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+        if (!d->sws) return -1;
+        d->sws_w = w;
+        d->sws_h = h;
+        d->sws_fmt = fmt;
+    }
+
+    size_t bytes = (size_t)w * (size_t)h * 4;
+    if (bytes + AV_INPUT_BUFFER_PADDING_SIZE > d->bgra_cap) {
+        uint8_t *next = (uint8_t *)realloc(d->bgra, bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+        if (!next) return -1;
+        d->bgra = next;
+        d->bgra_cap = bytes + AV_INPUT_BUFFER_PADDING_SIZE;
+    }
+    uint8_t *dst_p[4] = { d->bgra, NULL, NULL, NULL };
+    int dst_s[4] = { w * 4, 0, 0, 0 };
+    if (sws_scale(d->sws, (const uint8_t *const *)d->frame->data, d->frame->linesize, 0, h, dst_p, dst_s) != h) {
+        return -1;
+    }
+    *out_bgra = d->bgra;
+    *out_w = w;
+    *out_h = h;
+    return 0;
+}
+
+void le_mjpeg_close(void *raw_ctx) {
+    LeMjpegDecoder *d = (LeMjpegDecoder *)raw_ctx;
+    if (!d) return;
+    if (d->sws) sws_freeContext(d->sws);
+    if (d->frame) av_frame_free(&d->frame);
+    if (d->pkt) av_packet_free(&d->pkt);
+    if (d->ctx) avcodec_free_context(&d->ctx);
+    av_free(d->in_buf);
+    free(d->bgra);
+    free(d);
 }
 
 #if defined(LIVEENGINE_OS_LINUX)
+typedef struct LeYuyvConverter {
+    struct SwsContext *sws;
+    uint8_t *bgra;
+    size_t bgra_cap;
+} LeYuyvConverter;
+
 void *le_yuyv_open(int w, int h, int bt709, int full_range) {
-    struct SwsContext *ctx = sws_getContext(w, h, AV_PIX_FMT_YUYV422, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+    LeYuyvConverter *c = (LeYuyvConverter *)calloc(1, sizeof(LeYuyvConverter));
+    if (!c) return NULL;
+    c->sws = sws_getContext(w, h, AV_PIX_FMT_YUYV422, w, h, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
     const int *coeff = sws_getCoefficients(bt709 ? SWS_CS_ITU709 : SWS_CS_ITU601);
-    if (ctx && sws_setColorspaceDetails(ctx, coeff, full_range, coeff, 1, 0, 1<<16, 1<<16) >= 0) return ctx;
-    sws_freeContext(ctx);
+    if (c->sws && sws_setColorspaceDetails(c->sws, coeff, full_range, coeff, 1, 0, 1 << 16, 1 << 16) >= 0) {
+        return c;
+    }
+    le_yuyv_close(c);
     return NULL;
 }
 
-int le_yuyv_convert(void *ctx, const uint8_t *src, int stride, int w, int h, uint8_t **out) {
-    size_t size = (size_t)w * (size_t)h * 4;
-    uint8_t *bgra = malloc(size + AV_INPUT_BUFFER_PADDING_SIZE);
-    const uint8_t *planes[4] = {src};
-    int strides[4] = {stride};
-    uint8_t *dst[4] = {bgra};
-    int pitches[4] = {w * 4};
-    if (bgra && sws_scale(ctx, planes, strides, 0, h, dst, pitches) == h) {
-        *out = bgra;
+int le_yuyv_convert(void *raw_ctx, const uint8_t *src, int stride, int w, int h, uint8_t **out) {
+    LeYuyvConverter *c = (LeYuyvConverter *)raw_ctx;
+    if (!c || !c->sws) return -1;
+    size_t size = (size_t)w * (size_t)h * 4 + AV_INPUT_BUFFER_PADDING_SIZE;
+    if (size > c->bgra_cap) {
+        uint8_t *next = (uint8_t *)realloc(c->bgra, size);
+        if (!next) return -1;
+        c->bgra = next;
+        c->bgra_cap = size;
+    }
+    const uint8_t *planes[4] = { src, NULL, NULL, NULL };
+    int strides[4] = { stride, 0, 0, 0 };
+    uint8_t *dst[4] = { c->bgra, NULL, NULL, NULL };
+    int pitches[4] = { w * 4, 0, 0, 0 };
+    if (sws_scale(c->sws, planes, strides, 0, h, dst, pitches) == h) {
+        *out = c->bgra;
         return 0;
     }
-    free(bgra);
     return -1;
 }
 
-void le_yuyv_close(void *ctx) {
-    sws_freeContext(ctx);
+void le_yuyv_close(void *raw_ctx) {
+    LeYuyvConverter *c = (LeYuyvConverter *)raw_ctx;
+    if (!c) return;
+    if (c->sws) sws_freeContext(c->sws);
+    free(c->bgra);
+    free(c);
 }
 #endif

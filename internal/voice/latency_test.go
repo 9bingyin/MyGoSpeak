@@ -98,6 +98,24 @@ func BenchmarkWriteSpeakerPCMEnqueue(b *testing.B) {
 	}
 }
 
+func BenchmarkWriteSpeakerOpus(b *testing.B) {
+	engine, err := audioengine.NewEngine()
+	if err != nil {
+		b.Skipf("native audioengine unavailable: %v", err)
+	}
+	defer func() { _ = engine.Close() }()
+	shared := native.NewBuffer(audioengine.MaxRecvOpusBytes)
+	n := copy(shared.Bytes(), []byte{0xf8, 0xff, 0xfe})
+	gain := audioengine.SpeakerGain{Volume: 1.0, LevelKey: 42}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if err := engine.WriteSpeakerOpus(1, uint16(i), int64(i)*20_000, gain, shared, n); err != nil {
+			b.Fatalf("WriteSpeakerOpus: %v", err)
+		}
+	}
+}
+
 // TestSoftwarePipelineLatencyReport measures Go->Rust asynchronous PCM enqueue
 // latency both idle and under background Go GC allocation pressure.
 func TestSoftwarePipelineLatencyReport(t *testing.T) {

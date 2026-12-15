@@ -29,11 +29,21 @@ type VideoEncoderConfig struct {
 	Kbps    int
 }
 
-// EncodedPacket is a single Annex-B (H.264/HEVC) or OBU (AV1) encoded access unit.
-type EncodedPacket struct {
-	Data     []byte
+// EncodedPacketInfo locates one Annex-B (H.264/HEVC) or OBU (AV1) access unit
+// inside the caller's output native.Buffer.
+type EncodedPacketInfo struct {
+	Offset   int
+	Size     int
 	PTSUs    int64
 	Keyframe bool
+}
+
+// EncodedBatch describes the encoded packets written into a caller-owned output buffer.
+// When RequiredBytes > 0, the output buffer was too small and the caller must grow it
+// and call Drain to retrieve the pending packets without re-encoding.
+type EncodedBatch struct {
+	Packets       []EncodedPacketInfo
+	RequiredBytes int
 }
 
 // VideoDecoderConfig configures a video decoder instance.
@@ -42,27 +52,33 @@ type VideoDecoderConfig struct {
 	Backend string
 }
 
-// YUVFrame holds an NV12 or I420 frame ready for GPU display or encoding.
-type YUVFrame struct {
-	Format    string
-	Width     int
-	Height    int
-	Y         []byte
-	U         []byte
-	V         []byte
-	YStride   int
-	UStride   int
-	VStride   int
-	Matrix    string
-	FullRange bool
-	PTSUs     int64
+// YUVFrameInfo describes an NV12 or I420 frame written into a caller-owned native.Buffer.
+// Planes are packed tightly at offsets 0, YLen, and YLen+ULen.
+// When HasFrame is false and RequiredBytes > 0, the caller must grow the output buffer
+// and retry (or call Drain on VideoDecoder).
+type YUVFrameInfo struct {
+	HasFrame      bool
+	RequiredBytes int
+	Format        string
+	Width         int
+	Height        int
+	YStride       int
+	UStride       int
+	VStride       int
+	YLen          int
+	ULen          int
+	VLen          int
+	Matrix        string
+	FullRange     bool
+	PTSUs         int64
 }
 
-// CapturedFrame carries the scaled I420 picture and original source metadata.
-type CapturedFrame struct {
-	Image                     YUVFrame
-	SourceWidth, SourceHeight int
-	ColorInfo                 string
+// CapturedFrameInfo carries metadata for a captured I420 frame written into a native.Buffer.
+type CapturedFrameInfo struct {
+	Image        YUVFrameInfo
+	SourceWidth  int
+	SourceHeight int
+	ColorInfo    string
 }
 
 // CaptureConfig describes a native desktop, window, or camera capture source.
@@ -93,37 +109,43 @@ type LiveAudioConfig struct {
 	BitrateKbps      int
 }
 
-// OpusPacket is a single encoded stereo Opus packet and its 48kHz sample count.
-type OpusPacket struct {
-	Data    []byte
+// OpusPacketInfo describes one stereo Opus packet written into a caller-owned native.Buffer.
+type OpusPacketInfo struct {
+	Size    int
 	Samples int
 }
 
 // VideoEncoder encodes BGRA or I420 frames into Annex-B H.264/HEVC or AV1 OBU packets.
 type VideoEncoder interface {
 	io.Closer
-	EncodeBGRA(width, height, stride int, data []byte, ptsUs int64, forceKeyframe bool) ([]EncodedPacket, error)
-	// EncodeI420 reads tightly packed Y, U and V planes from a shared buffer.
-	EncodeI420(width, height int, pixels *native.Buffer, ptsUs int64, forceKeyframe bool) ([]EncodedPacket, error)
+	// EncodeBGRA reads BGRA pixels from src and writes encoded packets into out.
+	EncodeBGRA(width, height, stride int, src *native.Buffer, srcLen int, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
+	// EncodeI420 reads tightly packed Y, U and V planes from pixels and writes encoded packets into out.
+	EncodeI420(width, height int, pixels *native.Buffer, ptsUs int64, forceKeyframe bool, out *native.Buffer) (EncodedBatch, error)
+	// Drain writes any pending encoded packets into a resized out buffer.
+	Drain(out *native.Buffer) (EncodedBatch, error)
 }
 
-// VideoDecoder decodes Annex-B H.264/HEVC or AV1 OBU access units into YUV frames.
+// VideoDecoder decodes Annex-B H.264/HEVC or AV1 OBU access units into a shared YUV buffer.
 type VideoDecoder interface {
 	io.Closer
-	Decode(data []byte, ptsUs int64) ([]YUVFrame, error)
+	// Decode submits an encoded access unit in src and writes the first decoded frame into dst.
+	Decode(src *native.Buffer, srcLen int, ptsUs int64, dst *native.Buffer) (YUVFrameInfo, error)
+	// Drain writes the next buffered or previously oversized decoded frame into dst.
+	Drain(dst *native.Buffer) (YUVFrameInfo, error)
 }
 
-// VideoCapture captures frames from a screen, window, or camera.
+// VideoCapture captures frames from a screen, window, or camera into a shared YUV buffer.
 type VideoCapture interface {
 	io.Closer
-	NextFrame(timeoutMs int) (*CapturedFrame, error)
+	NextFrame(timeoutMs int, dst *native.Buffer) (CapturedFrameInfo, error)
 	BackendInfo() (string, error)
 }
 
 // LiveAudio captures and mixes system/application audio and encodes stereo Opus packets.
 type LiveAudio interface {
 	io.Closer
-	NextPacket(timeoutMs int) (OpusPacket, error)
+	NextPacket(timeoutMs int, dst *native.Buffer) (OpusPacketInfo, error)
 }
 
 // Engine owns live media codec probing, video encode/decode, native capture, and live audio.
@@ -137,5 +159,6 @@ type Engine interface {
 	OpenVideoDecoder(cfg VideoDecoderConfig) (VideoDecoder, error)
 	OpenCapture(cfg CaptureConfig) (VideoCapture, error)
 	OpenLiveAudio(cfg LiveAudioConfig) (LiveAudio, error)
-	ConvertBGRAToI420(width, height, stride int, data []byte, targetHeight int) (YUVFrame, error)
+	// ConvertBGRAToI420 scales and converts BGRA pixels from src into dst using a cached scaler.
+	ConvertBGRAToI420(width, height, stride int, src *native.Buffer, srcLen int, targetHeight int, dst *native.Buffer) (YUVFrameInfo, error)
 }

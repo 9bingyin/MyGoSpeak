@@ -76,6 +76,16 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 	defer func() { _ = preview.Close() }()
+	previewShm, shmErr := createShmRing()
+	if shmErr != nil {
+		d.Debug.printf("preview shm unavailable, falling back to pipe: %v", shmErr)
+	} else {
+		d.attachShm(previewShm)
+		defer func() {
+			d.detachShm(previewShm)
+			previewShm.unlink()
+		}()
+	}
 	wp, err := d.manager.startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
 	_ = writer.Close()
 	if err != nil {
@@ -100,6 +110,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		Target:           target,
 		HasExtraFD:       extraFD != nil,
 		PreviewFD:        wp.previewFD,
+		PreviewShm:       previewShm.Name(),
 		Audio:            c.Audio,
 		ExcludePID:       uint32(os.Getpid()),
 	}

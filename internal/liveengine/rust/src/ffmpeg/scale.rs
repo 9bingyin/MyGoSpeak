@@ -1,41 +1,30 @@
 use super::sys::*;
-use crate::{error::LiveError, mygo::YUVFrame};
+use crate::{error::LiveError, mygo::YUVFrameInfo};
 use std::{
     ffi::{c_char, c_int},
     ptr,
+    sync::Mutex,
 };
 
-/// # Safety
-/// Non-null planes with nonzero lengths must point to initialized data from a
-/// successful shim call and remain allocated until this copy returns.
-pub(super) unsafe fn yuv_frame(f: &LeYuvFrameOut) -> YUVFrame {
-    let copy_plane = |data: *const u8, len| {
-        if data.is_null() || len == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: called only for f's planes, which the caller guarantees are readable.
-            unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
-        }
-    };
-    let y = copy_plane(f.y, f.y_len);
-    let u = copy_plane(f.u, f.u_len);
-    let v = copy_plane(f.v, f.v_len);
+pub(super) fn yuv_frame_info(f: &LeYuvFrameMeta) -> YUVFrameInfo {
     let matrix = match f.matrix {
         0 => "bt601",
         2 => "bt2020",
         _ => "bt709",
     }
     .to_string();
-    YUVFrame {
+    YUVFrameInfo {
+        has_frame: f.has_frame != 0,
+        required_bytes: f.required_bytes as i64,
         format: if f.is_nv12 != 0 { "nv12" } else { "i420" }.to_string(),
         width: f.width as i64,
         height: f.height as i64,
-        y,
-        u,
-        v,
         y_stride: f.y_stride as i64,
         u_stride: f.u_stride as i64,
         v_stride: f.v_stride as i64,
+        y_len: f.y_len as i64,
+        u_len: f.u_len as i64,
+        v_len: f.v_len as i64,
         matrix,
         full_range: f.full_range != 0,
         pts_us: f.pts_us,
@@ -50,55 +39,76 @@ pub(super) fn valid_plane(width: i64, height: i64, stride: i64, len: usize) -> b
         && height as usize <= len / stride as usize
 }
 
-pub fn convert_bgra_to_i420(
-    width: i64,
-    height: i64,
-    stride: i64,
-    data: &[u8],
-    target_height: i64,
-) -> Result<YUVFrame, LiveError> {
-    if !valid_plane(width.saturating_mul(4), height, stride, data.len()) {
-        return Err(LiveError::Invalid("invalid BGRA frame dimensions"));
+struct RawScaler(*mut LeScaler);
+// SAFETY: LeScaler is accessed exclusively under Mutex.
+unsafe impl Send for RawScaler {}
+
+impl Drop for RawScaler {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: owns self.0 exclusively.
+            unsafe { le_scaler_close(self.0) };
+            self.0 = ptr::null_mut();
+        }
     }
-    let mut out = LeYuvFrameOut {
-        is_nv12: 0,
-        width: 0,
-        height: 0,
-        y: ptr::null_mut(),
-        y_len: 0,
-        y_stride: 0,
-        u: ptr::null_mut(),
-        u_len: 0,
-        u_stride: 0,
-        v: ptr::null_mut(),
-        v_len: 0,
-        v_stride: 0,
-        matrix: 1,
-        full_range: 0,
-        pts_us: 0,
-    };
-    let mut err_buf = [0 as c_char; 256];
-    // SAFETY: validated buffer bounds; out and err_buf are valid stack allocations.
-    let rc = unsafe {
-        le_bgra_to_i420(
-            width as c_int,
-            height as c_int,
-            stride as c_int,
-            data.as_ptr(),
-            target_height as c_int,
-            &mut out,
-            err_buf.as_mut_ptr(),
-            err_buf.len(),
-        )
-    };
-    if rc < 0 {
-        return Err(LiveError::Backend(c_err_string(&err_buf)));
+}
+
+/// Reusable SwsContext holder for zero-allocation BGRA -> I420 conversion.
+pub struct Scaler {
+    inner: Mutex<RawScaler>,
+}
+
+impl Scaler {
+    pub fn new() -> Result<Self, LiveError> {
+        // SAFETY: allocates an opaque LeScaler.
+        let ptr = unsafe { le_scaler_open() };
+        if ptr.is_null() {
+            return Err(LiveError::Backend("failed to allocate scaler".to_string()));
+        }
+        Ok(Self {
+            inner: Mutex::new(RawScaler(ptr)),
+        })
     }
-    // SAFETY: on success the shim initialized the planes; they are still owned by out.
-    let frame = unsafe { yuv_frame(&out) };
-    // SAFETY: out was populated by le_bgra_to_i420.
-    unsafe { le_yuv_frame_free(&mut out) };
-    Ok(frame)
+
+    pub fn convert_bgra_to_i420_into(
+        &self,
+        width: i64,
+        height: i64,
+        stride: i64,
+        data: &[u8],
+        target_height: i64,
+        dst: &mut [u8],
+    ) -> Result<YUVFrameInfo, LiveError> {
+        if !valid_plane(width.saturating_mul(4), height, stride, data.len()) {
+            return Err(LiveError::Invalid("invalid BGRA frame dimensions"));
+        }
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("scaler"))?;
+        let mut out = LeYuvFrameMeta::default();
+        let mut err_buf = [0 as c_char; 256];
+        // SAFETY: validated source bounds and writable destination slice under Mutex.
+        let rc = unsafe {
+            le_scaler_bgra_to_i420_into(
+                guard.0,
+                width as c_int,
+                height as c_int,
+                stride as c_int,
+                data.as_ptr(),
+                target_height as c_int,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(LiveError::Backend(c_err_string(&err_buf)));
+        }
+        Ok(yuv_frame_info(&out))
+    }
 }
 
 #[cfg(test)]
@@ -133,15 +143,40 @@ mod tests {
     }
 
     #[test]
-    fn bgra_rejects_truncated_frames_and_overflowing_row_width() {
+    fn narrow_conversion_respects_destination_and_chroma_boundaries() -> Result<(), LiveError> {
+        let scaler = Scaler::new()?;
+        let src = [0; 6 * 180 * 4 + 64];
+        for width in [2, 4, 6] {
+            let len = width * 180 * 3 / 2;
+            let mut dst = vec![0xab; len + 64];
+            let frame = scaler.convert_bgra_to_i420_into(
+                width as i64,
+                180,
+                (width * 4) as i64,
+                &src,
+                0,
+                &mut dst[..len],
+            )?;
+            assert!(frame.has_frame);
+            assert!(dst[width * 180..len].iter().all(|&v| v == 128));
+            assert_eq!(&dst[len..], &[0xab; 64]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bgra_rejects_truncated_frames_and_overflowing_row_width() -> Result<(), LiveError> {
+        let scaler = Scaler::new()?;
         let data = [0; 32];
+        let mut dst = [0; 64];
         assert!(matches!(
-            convert_bgra_to_i420(4, 3, 16, &data, 0),
+            scaler.convert_bgra_to_i420_into(4, 3, 16, &data, 0, &mut dst),
             Err(LiveError::Invalid(_))
         ));
         assert!(matches!(
-            convert_bgra_to_i420(i64::MAX, 1, 16, &data, 0),
+            scaler.convert_bgra_to_i420_into(i64::MAX, 1, 16, &data, 0, &mut dst),
             Err(LiveError::Invalid(_))
         ));
+        Ok(())
     }
 }

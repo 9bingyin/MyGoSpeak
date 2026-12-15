@@ -21,6 +21,8 @@ const (
 	FrameBytes = FrameSamples * 4
 	// MaxOpusFrameBytes matches TeamSpeak's maximum outgoing voice payload budget per packet.
 	MaxOpusFrameBytes = 484
+	// MaxRecvOpusBytes matches RFC 6716 maximum single-frame incoming Opus payload size.
+	MaxRecvOpusBytes = 1276
 )
 
 // Device describes an addressable OS audio input or output endpoint.
@@ -141,11 +143,11 @@ type Engine interface {
 	SetTargetLUFS(target float64) error
 	RestoreSpeakerLevels(levels []SpeakerLevel) error
 	SpeakerLevels() ([]SpeakerLevel, error)
-	// WriteSpeakerOpus enqueues a compressed Opus packet into speakerKey's adaptive
-	// jitter buffer for sequence reordering, FEC/PLC, speech leveling, and mixing.
-	// arrivalUs is a relative monotonic arrival timestamp in microseconds.
-	// An empty opusPacket signals end-of-speech for speakerKey.
-	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain SpeakerGain, opusPacket []byte) error
+	// WriteSpeakerOpus enqueues a compressed Opus packet from a shared buffer into
+	// speakerKey's adaptive jitter buffer for sequence reordering, FEC/PLC, speech leveling,
+	// and mixing. arrivalUs is a relative monotonic arrival timestamp in microseconds.
+	// byteLen == 0 signals end-of-speech for speakerKey.
+	WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain SpeakerGain, buf *native.Buffer, byteLen int) error
 	// WriteSpeakerPCM queues 48kHz mono float32 LE samples from a shared buffer into the mixer.
 	WriteSpeakerPCM(speakerKey uint64, buf *native.Buffer, byteLen int) error
 	// RemoveSpeaker drops jitter buffer, decoder, and buffered audio for speakerKey.

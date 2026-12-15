@@ -2143,7 +2143,8 @@ func TestChatImageViewer(t *testing.T) {
 		Messages: []teamspeak.ChatMessage{{ID: 1, Target: ts.TextMessageTargetChannel, ChannelID: 7, Body: "[img]ts3image://test.png?channel=7&path=/[/img]"}},
 	})
 	svc.channelImage = data.Bytes()
-	w, tt, flush := newTestHarness(t, svc, nil)
+	dir := t.TempDir()
+	w, tt, flush := newTestHarnessWithStores(t, svc, Stores{ChatImageDir: dir})
 	tt.SetReduceMotion(true)
 	waitFor := func(label string) ui.Rect {
 		t.Helper()
@@ -2164,6 +2165,13 @@ func TestChatImageViewer(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage := waitFor("图片画布")
+	photo := w.zoomImage.Peek()
+	if photo == nil || filepath.Dir(photo.originalPath) != dir {
+		t.Fatal("image was not cached in the instance directory")
+	}
+	if raw, err := photo.readOriginal(); err != nil || !bytes.Equal(raw, data.Bytes()) {
+		t.Fatalf("cached original mismatch: %v", err)
+	}
 	if err := tt.Click("原始大小"); err != nil {
 		t.Fatal(err)
 	}
@@ -2187,7 +2195,7 @@ func TestChatImageViewer(t *testing.T) {
 	if w.zoomImage.Peek() != nil {
 		t.Fatal("Escape kept the image viewer open")
 	}
-	if w.chatThumbBytes <= 0 || w.chatThumbBytes > 600*600*4 || w.chatFileBytes != cap(data.Bytes()) {
+	if w.chatThumbBytes <= 0 || w.chatThumbBytes > 600*600*4 || w.chatFileBytes != 0 {
 		t.Fatalf("chat image buffers: %d pixel bytes, %d file bytes", w.chatThumbBytes, w.chatFileBytes)
 	}
 	svc.publish(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfChannelID: 8})

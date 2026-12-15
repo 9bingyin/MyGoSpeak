@@ -39,6 +39,10 @@ func main() {
 			log.Fatalf("create XDG directory %s: %v", dir, err)
 		}
 	}
+	images, err := openImageCache(dirs.Cache)
+	if err != nil {
+		log.Printf("chat image cache disabled: %v", err)
+	}
 	mygo.App.SetPath(mygo.PathUserData, dirs.State)
 	mygo.App.SetPath(mygo.PathCache, dirs.Cache)
 	mygo.App.SetPath(mygo.PathLogs, logsDir)
@@ -76,10 +80,11 @@ func main() {
 
 		var win *mygo.Window
 		view := desktop.NewWindow(session, desktop.Stores{
-			Profiles: profiles,
-			Config:   configStore,
-			State:    stateStore,
-			Secrets:  mygo.Secrets,
+			Profiles:     profiles,
+			Config:       configStore,
+			State:        stateStore,
+			Secrets:      mygo.Secrets,
+			ChatImageDir: images.dir,
 		}, func(fn func()) {
 			if win != nil {
 				win.Update(fn)
@@ -119,7 +124,9 @@ func main() {
 		})
 	})
 
-	if err := mygo.App.Run(); err != nil {
+	err = mygo.App.Run()
+	images.close()
+	if err != nil {
 		log.Fatal(err)
 	}
 }

@@ -131,13 +131,13 @@ impl From<stats::Stats> for mygo::Stats {
 
 struct EngineWorkers {
     cmd_tx: Option<Sender<Command>>,
-    mixer_tx: Option<SyncSender<MixerEvent>>,
     ctl_handle: Option<JoinHandle<()>>,
     mix_handle: Option<JoinHandle<()>>,
 }
 
 struct AudioEngine {
     workers: Mutex<EngineWorkers>,
+    mixer: SyncSender<MixerEvent>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
 }
@@ -148,7 +148,7 @@ impl AudioEngine {
         let capture = Arc::new(Mutex::new(CapturePipeline::new()?));
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>();
-        let (mixer_tx, mixer_rx) = mpsc::sync_channel::<MixerEvent>(128);
+        let (mixer, mixer_rx) = mpsc::sync_channel(128);
 
         let mix_shared = Arc::clone(&shared);
         let mix_handle = thread::Builder::new()
@@ -158,19 +158,19 @@ impl AudioEngine {
 
         let ctl_shared = Arc::clone(&shared);
         let ctl_capture = Arc::clone(&capture);
-        let ctl_mixer_tx = mixer_tx.clone();
+        let ctl_mixer = mixer.clone();
         let ctl_handle = thread::Builder::new()
             .name("audioengine-ctl".to_string())
-            .spawn(move || run_controller(cmd_rx, ctl_mixer_tx, ctl_shared, ctl_capture))
+            .spawn(move || run_controller(cmd_rx, ctl_mixer, ctl_shared, ctl_capture))
             .map_err(AudioError::from)?;
 
         Ok(Self {
             workers: Mutex::new(EngineWorkers {
                 cmd_tx: Some(cmd_tx),
-                mixer_tx: Some(mixer_tx),
                 ctl_handle: Some(ctl_handle),
                 mix_handle: Some(mix_handle),
             }),
+            mixer,
             shared,
             capture,
         })
@@ -193,14 +193,7 @@ impl AudioEngine {
     }
 
     fn send_mixer(&self, ev: MixerEvent) -> Result<(), Error> {
-        let tx = self
-            .workers
-            .lock()
-            .map_err(|_| AudioError::LockPoisoned)?
-            .mixer_tx
-            .clone()
-            .ok_or(AudioError::Closed)?;
-        tx.send(ev).map_err(|_| AudioError::Closed)?;
+        self.mixer.send(ev).map_err(|_| AudioError::Closed)?;
         Ok(())
     }
 
@@ -220,26 +213,27 @@ impl AudioEngine {
         // Return to Go once per frame even during silence so cancellation stays bounded.
         let deadline = Instant::now() + Duration::from_millis(20);
         loop {
-            let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-            if let Some(result) = step(&mut cap, buf.bytes_mut()) {
-                return Ok(result? as i64);
+            {
+                let mut cap = self.capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                if let Some(result) = step(&mut cap, buf.bytes_mut()) {
+                    return Ok(result? as i64);
+                }
             }
-            drop(cap);
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Ok(-1);
             }
-            thread::sleep(Duration::from_millis(2));
+            self.shared.wait_capture(deadline - now)?;
         }
     }
 
     fn shutdown(&self) {
-        let (cmd_tx, mixer_tx, ctl_handle, mix_handle) = {
+        let (cmd_tx, ctl_handle, mix_handle) = {
             let Ok(mut workers) = self.workers.lock() else {
                 return;
             };
             (
                 workers.cmd_tx.take(),
-                workers.mixer_tx.take(),
                 workers.ctl_handle.take(),
                 workers.mix_handle.take(),
             )
@@ -250,10 +244,8 @@ impl AudioEngine {
         if let Some(h) = ctl_handle {
             let _ = h.join();
         }
-        if let Some(tx) = mixer_tx {
-            let _ = tx.send(MixerEvent::Shutdown);
-        }
         if let Some(h) = mix_handle {
+            let _ = self.mixer.send(MixerEvent::Shutdown);
             let _ = h.join();
         }
     }
@@ -424,15 +416,26 @@ impl Engine for AudioEngine {
         seq: u16,
         arrival_us: i64,
         gain: SpeakerGain,
-        opus_packet: Vec<u8>,
+        buf: Buffer,
+        byte_len: i64,
     ) -> Result<(), Error> {
-        self.send_mixer(MixerEvent::Opus {
+        let len = usize::try_from(byte_len)
+            .map_err(|_| AudioError::InvalidBuffer(format!("negative byte_len: {byte_len}")))?;
+        let raw = buf.bytes();
+        if len > raw.len() {
+            return Err(AudioError::InvalidBuffer(format!(
+                "invalid opus byte_len={len} for buffer len={}",
+                raw.len()
+            ))
+            .into());
+        }
+        self.send_mixer(MixerEvent::opus(
             speaker_key,
             seq,
             arrival_us,
-            gain: gain.into(),
-            packet: opus_packet,
-        })
+            gain.into(),
+            &raw[..len],
+        )?)
     }
 
     fn write_speaker_pcm(&self, speaker_key: u64, buf: Buffer, byte_len: i64) -> Result<(), Error> {
@@ -446,18 +449,18 @@ impl Engine for AudioEngine {
             ))
             .into());
         }
-
-        let samples: Vec<f32> = raw[..len]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&chunk| f32::from_le_bytes(chunk))
-            .collect();
-
-        self.send_mixer(MixerEvent::Pcm {
-            speaker_key,
-            samples,
-        })
+        for chunk in raw[..len].as_chunks::<4>().0.chunks(FRAME_SAMPLES) {
+            let mut samples = [0.0; FRAME_SAMPLES];
+            for (dst, &bytes) in samples.iter_mut().zip(chunk) {
+                *dst = f32::from_le_bytes(bytes);
+            }
+            self.send_mixer(MixerEvent::Pcm {
+                speaker_key,
+                samples,
+                len: chunk.len(),
+            })?;
+        }
+        Ok(())
     }
 
     fn remove_speaker(&self, speaker_key: u64) -> Result<(), Error> {
@@ -481,16 +484,10 @@ impl Engine for AudioEngine {
     }
 
     fn set_mic_monitor(&self, enabled: bool) -> Result<(), Error> {
-        let sink = if enabled {
-            let workers = self.workers.lock().map_err(|_| AudioError::LockPoisoned)?;
-            Some(workers.mixer_tx.clone().ok_or(AudioError::Closed)?)
-        } else {
-            None
-        };
         self.capture
             .lock()
             .map_err(|_| AudioError::LockPoisoned)?
-            .set_monitor(sink);
+            .set_monitor(enabled.then(|| self.mixer.clone()));
         if !enabled {
             self.send_mixer(MixerEvent::RemoveSpeaker(0))?;
         }

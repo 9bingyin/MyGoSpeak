@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/native"
 	"github.com/go-macos/screencapture"
 	"github.com/honeybbq/teamspeak-go/stream"
 	"golang.org/x/sys/unix"
@@ -92,9 +93,15 @@ func configureWorkerCmd(_ *exec.Cmd, _ *os.File) {}
 
 type sckCapture struct {
 	*screencapture.Stream
-	start     time.Time
-	engine    liveengine.Engine
-	maxHeight int
+	start      time.Time
+	engine     liveengine.Engine
+	maxHeight  int
+	bgraBuf    *native.Buffer
+	pendingW   int
+	pendingH   int
+	pendingStr int
+	pendingLen int
+	pendingPTS int64
 }
 
 func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
@@ -117,23 +124,35 @@ func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (livee
 	if err != nil {
 		return nil, err
 	}
-	return &sckCapture{stream, time.Now(), eng, cfg.MaxHeight}, nil
+	return &sckCapture{Stream: stream, start: time.Now(), engine: eng, maxHeight: cfg.MaxHeight}, nil
 }
 func (c *sckCapture) BackendInfo() (string, error) { return "ScreenCaptureKit", nil }
-func (c *sckCapture) NextFrame(timeoutMs int) (*liveengine.CapturedFrame, error) {
+func (c *sckCapture) NextFrame(timeoutMs int, dst *native.Buffer) (liveengine.CapturedFrameInfo, error) {
 	if err := c.Err(); err != nil {
-		return nil, err
+		return liveengine.CapturedFrameInfo{}, err
 	}
-	f, fresh := c.Frame()
-	if !fresh {
-		time.Sleep(time.Duration(timeoutMs) * time.Millisecond)
-		return nil, nil
+	w, h, stride, n, pts := c.pendingW, c.pendingH, c.pendingStr, c.pendingLen, c.pendingPTS
+	if n == 0 {
+		f, fresh := c.Frame()
+		if !fresh {
+			time.Sleep(time.Duration(timeoutMs) * time.Millisecond)
+			return liveengine.CapturedFrameInfo{}, nil
+		}
+		c.bgraBuf = growBuffer(c.bgraBuf, len(f.Pix))
+		copy(c.bgraBuf.Bytes(), f.Pix)
+		w, h, stride, n = f.Width, f.Height, f.Stride, len(f.Pix)
+		pts = time.Since(c.start).Microseconds()
 	}
-	// The surface stays borrowed until the next Frame or Close on this worker.
-	image, err := c.engine.ConvertBGRAToI420(f.Width, f.Height, f.Stride, f.Pix, c.maxHeight)
+	image, err := c.engine.ConvertBGRAToI420(w, h, stride, c.bgraBuf, n, c.maxHeight, dst)
 	if err != nil {
-		return nil, err
+		c.pendingLen = 0
+		return liveengine.CapturedFrameInfo{}, err
 	}
-	image.PTSUs = time.Since(c.start).Microseconds()
-	return &liveengine.CapturedFrame{Image: image, SourceWidth: f.Width, SourceHeight: f.Height, ColorInfo: "sck-bgra-srgb"}, nil
+	image.PTSUs = pts
+	if !image.HasFrame && image.RequiredBytes > 0 {
+		c.pendingW, c.pendingH, c.pendingStr, c.pendingLen, c.pendingPTS = w, h, stride, n, pts
+	} else {
+		c.pendingLen = 0
+	}
+	return liveengine.CapturedFrameInfo{Image: image, SourceWidth: w, SourceHeight: h, ColorInfo: "sck-bgra-srgb"}, nil
 }

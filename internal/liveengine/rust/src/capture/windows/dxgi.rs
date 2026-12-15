@@ -31,6 +31,7 @@ pub(super) struct DxgiScreenCapture {
     ctx: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
+    bgra_scratch: Vec<u8>,
     is_hdr: bool,
     sdr_white_nits: f32,
     lut: F16SrgbLut,
@@ -121,6 +122,7 @@ impl DxgiScreenCapture {
                 ctx,
                 dupl,
                 staging: None,
+                bgra_scratch: Vec::new(),
                 is_hdr,
                 sdr_white_nits,
                 lut,
@@ -131,6 +133,10 @@ impl DxgiScreenCapture {
                 info,
             })
         }
+    }
+
+    pub(super) fn recycle_bgra(&mut self, buf: Vec<u8>) {
+        self.bgra_scratch = buf;
     }
 
     pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, LiveError> {
@@ -160,14 +166,20 @@ impl DxgiScreenCapture {
                     )?;
                     // SAFETY: CopyResource preserves raw pixel bits with zero shader conversion.
                     unsafe { self.ctx.CopyResource(&staging, &tex) };
-                    let bgra = read_staging_to_bgra(
+                    let mut bgra = std::mem::take(&mut self.bgra_scratch);
+                    let res = read_staging_to_bgra(
                         &self.ctx,
                         &staging,
                         desc.Width as usize,
                         desc.Height as usize,
                         desc.Format,
                         &self.lut,
-                    )?;
+                        &mut bgra,
+                    );
+                    if let Err(err) = res {
+                        self.bgra_scratch = bgra;
+                        return Err(err);
+                    }
                     let color_tag = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                         if self.is_hdr {
                             format!("dxgi-16f-hdr({:.0}nits)->srgb", self.sdr_white_nits)

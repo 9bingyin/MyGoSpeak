@@ -5,7 +5,7 @@ mod wasapi_loopback;
 
 use crate::{
     error::LiveError,
-    mygo::{LiveAudioConfig, OpusPacket},
+    mygo::{LiveAudioConfig, OpusPacketInfo},
 };
 use app::{Source, start_app_source};
 use app_audio_capture::{FRAME_SAMPLES, SAMPLE_RATE, targets};
@@ -199,7 +199,14 @@ impl Session {
         Ok(())
     }
 
-    pub fn next_packet(&self, timeout_ms: i64) -> Result<OpusPacket, LiveError> {
+    pub fn next_packet(
+        &self,
+        timeout_ms: i64,
+        dst: &mut [u8],
+    ) -> Result<OpusPacketInfo, LiveError> {
+        if dst.len() < 1200 {
+            return Err(LiveError::Invalid("opus output buffer too small"));
+        }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1) as u64);
         loop {
             let sleep_dur = {
@@ -218,21 +225,19 @@ impl Session {
                         g.sources.iter_mut().map(|src| (&mut src.frames, src.gain)),
                         master_gain,
                     );
-                    let mut out = vec![0u8; 1200];
-                    let n = g.encoder.encode_float(&pcm, &mut out)?;
-                    out.truncate(n);
+                    let n = g.encoder.encode_float(&pcm, dst)?;
                     g.next_tick += PERIOD;
                     if g.next_tick <= now {
                         g.next_tick = now + PERIOD;
                     }
-                    return Ok(OpusPacket {
-                        data: out,
+                    return Ok(OpusPacketInfo {
+                        size: n as i64,
                         samples: FRAME_SAMPLES as i64,
                     });
                 }
                 if now >= deadline {
-                    return Ok(OpusPacket {
-                        data: Vec::new(),
+                    return Ok(OpusPacketInfo {
+                        size: 0,
                         samples: 0,
                     });
                 }

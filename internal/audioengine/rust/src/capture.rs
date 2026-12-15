@@ -415,7 +415,8 @@ impl CapturePipeline {
             if let Some(sink) = &self.monitor {
                 let _ = sink.try_send(MixerEvent::Pcm {
                     speaker_key: 0,
-                    samples: self.frame_scratch.to_vec(),
+                    samples: self.frame_scratch,
+                    len: FRAME_SAMPLES,
                 });
                 false
             } else {
@@ -559,6 +560,7 @@ mod tests {
             let Ok(MixerEvent::Pcm {
                 speaker_key: 0,
                 samples,
+                len: FRAME_SAMPLES,
             }) = rx.try_recv()
             else {
                 panic!("missing local monitor frame")

@@ -136,13 +136,17 @@ func (f *fakeAudioEngine) RestoreSpeakerLevels(levels []audioengine.SpeakerLevel
 func (f *fakeAudioEngine) SpeakerLevels() ([]audioengine.SpeakerLevel, error) {
 	return f.levels, nil
 }
-func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain audioengine.SpeakerGain, data []byte) error {
+func (f *fakeAudioEngine) WriteSpeakerOpus(speakerKey uint64, seq uint16, arrivalUs int64, gain audioengine.SpeakerGain, buf *native.Buffer, byteLen int) error {
+	var data []byte
+	if buf != nil && byteLen > 0 {
+		data = append([]byte(nil), buf.Bytes()[:byteLen]...)
+	}
 	rec := recordedOpusWrite{
 		speakerKey: speakerKey,
 		gain:       gain,
 		seq:        seq,
 		arrivalUs:  arrivalUs,
-		data:       append([]byte(nil), data...),
+		data:       data,
 	}
 	f.mu.Lock()
 	f.opusWrites = append(f.opusWrites, rec)
@@ -336,6 +340,19 @@ func TestSpeakerLevelsSurviveRestart(t *testing.T) {
 	NewPipeline(restarted, storage.NewStateStore(dir))
 	if len(restarted.levels) != 1 || restarted.levels[0] != want {
 		t.Fatalf("restored levels: %+v", restarted.levels)
+	}
+}
+
+func TestPlayStreamDropsOversizeWithoutTruncating(t *testing.T) {
+	eng := newFakeAudioEngine()
+	p := NewPipeline(eng, nil)
+	for i, size := range []int{audioengine.MaxRecvOpusBytes + 1, audioengine.MaxRecvOpusBytes, 0} {
+		if err := p.PlayStream(1, uint16(i), 0, 1, make([]byte, size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(eng.opusWrites) != 2 || eng.opusWrites[0].seq != 1 || len(eng.opusWrites[0].data) != audioengine.MaxRecvOpusBytes || len(eng.opusWrites[1].data) != 0 {
+		t.Fatal("expected only the intact packet and end marker")
 	}
 }
 

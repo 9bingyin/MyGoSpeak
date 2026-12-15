@@ -25,6 +25,7 @@ unsafe extern "C" {
         cap: *mut LeLinuxCapture,
         timeout_ms: c_int,
         out_data: *mut *mut u8,
+        out_owned: *mut c_int,
         out_w: *mut c_int,
         out_h: *mut c_int,
         out_stride: *mut c_int,
@@ -113,6 +114,7 @@ impl RawCapture for LinuxCapture {
             return Err(LiveError::Closed("capture"));
         };
         let mut data_ptr: *mut u8 = ptr::null_mut();
+        let mut owned: c_int = 0;
         let mut w: c_int = 0;
         let mut h: c_int = 0;
         let mut stride: c_int = 0;
@@ -125,6 +127,7 @@ impl RawCapture for LinuxCapture {
                 raw.0,
                 timeout_ms as c_int,
                 &mut data_ptr,
+                &mut owned,
                 &mut w,
                 &mut h,
                 &mut stride,
@@ -133,7 +136,11 @@ impl RawCapture for LinuxCapture {
                 err_buf.len(),
             )
         };
-        let data = NonNull::new(data_ptr).map(|ptr| BgraData { ptr, len: 0 });
+        let data = NonNull::new(data_ptr).map(|ptr| BgraData {
+            ptr,
+            len: 0,
+            owned: owned != 0,
+        });
         if rc < 0 {
             // SAFETY: err_buf is NUL-terminated by snprintf.
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
@@ -179,24 +186,40 @@ fn bgra_len(width: c_int, height: c_int, stride: c_int) -> Option<usize> {
 pub(super) struct BgraData {
     ptr: NonNull<u8>,
     len: usize,
+    owned: bool,
 }
+
+// SAFETY: BgraData is only accessed while the owning Capture mutex holds exclusive frame lifetime.
+unsafe impl Send for BgraData {}
+
 impl AsRef<[u8]> for BgraData {
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: the shim transfers ownership of stride * height bytes to this object.
+        // SAFETY: the shim guarantees ptr is readable for len bytes until drop or next capture call.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
+
 impl Drop for BgraData {
     fn drop(&mut self) {
-        // SAFETY: the shim transferred this allocation to us, and Drop releases it only once.
-        unsafe { le_capture_free_bytes(self.ptr.as_ptr()) }
+        if self.owned {
+            // SAFETY: owned buffers were allocated for transfer to us and freed only once.
+            unsafe { le_capture_free_bytes(self.ptr.as_ptr()) }
+        }
     }
 }
 
 #[repr(C)]
 pub struct CameraConverter {
-    pub mjpeg:
-        unsafe extern "C" fn(*const u8, usize, *mut *mut u8, *mut c_int, *mut c_int) -> c_int,
+    pub open_mjpeg: unsafe extern "C" fn() -> *mut c_void,
+    pub mjpeg: unsafe extern "C" fn(
+        *mut c_void,
+        *const u8,
+        usize,
+        *mut *mut u8,
+        *mut c_int,
+        *mut c_int,
+    ) -> c_int,
+    pub close_mjpeg: unsafe extern "C" fn(*mut c_void),
     pub open_yuyv: unsafe extern "C" fn(c_int, c_int, c_int, c_int) -> *mut c_void,
     pub yuyv:
         unsafe extern "C" fn(*mut c_void, *const u8, c_int, c_int, c_int, *mut *mut u8) -> c_int,

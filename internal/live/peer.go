@@ -435,9 +435,21 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 	stopWorker := context.AfterFunc(ctx, wp.close)
 	defer stopWorker()
 
+	frameShm, shmErr := createShmRing()
+	if shmErr != nil {
+		d.Debug.printf("watch shm unavailable, falling back to pipe: %v", shmErr)
+	} else {
+		d.attachShm(frameShm)
+		defer func() {
+			d.detachShm(frameShm)
+			frameShm.unlink()
+		}()
+	}
+
 	if err := wp.in.sendJSON(msgWatchStart, watchStartReq{
 		Codec:    codec,
 		Decoders: decoders,
+		FrameShm: frameShm.Name(),
 	}); err != nil {
 		return err
 	}
@@ -481,6 +493,8 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 				return
 			}
 			switch kind {
+			case msgYUVShmNotify:
+				lastFrameNs.Store(time.Now().UnixNano())
 			case msgYUVFrame:
 				lastFrameNs.Store(time.Now().UnixNano())
 				if !d.Paused.Load() {

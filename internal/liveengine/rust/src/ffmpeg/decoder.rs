@@ -1,7 +1,7 @@
-use super::{scale::yuv_frame, sys::*};
+use super::{scale::yuv_frame_info, sys::*};
 use crate::{
     error::LiveError,
-    mygo::{VideoDecoderConfig, YUVFrame},
+    mygo::{VideoDecoderConfig, YUVFrameInfo},
 };
 use std::{
     ffi::{CString, c_char},
@@ -49,9 +49,7 @@ impl Decoder {
             inner: Mutex::new(Some(RawDecoder(ptr))),
         })
     }
-}
 
-impl Decoder {
     pub fn close(&self) -> Result<(), LiveError> {
         let mut guard = self
             .inner
@@ -61,7 +59,12 @@ impl Decoder {
         Ok(())
     }
 
-    pub fn decode(&self, data: &[u8], pts_us: i64) -> Result<Vec<YUVFrame>, LiveError> {
+    pub fn decode(
+        &self,
+        data: &[u8],
+        pts_us: i64,
+        dst: &mut [u8],
+    ) -> Result<YUVFrameInfo, LiveError> {
         let guard = self
             .inner
             .lock()
@@ -69,18 +72,17 @@ impl Decoder {
         let Some(raw) = guard.as_ref() else {
             return Err(LiveError::Closed("decoder"));
         };
-        let mut out = LeYuvList {
-            items: ptr::null_mut(),
-            count: 0,
-        };
+        let mut out = LeYuvFrameMeta::default();
         let mut err_buf = [0 as c_char; 256];
-        // SAFETY: valid buffer and exclusive Mutex access.
+        // SAFETY: valid slices and exclusive Mutex access.
         let rc = unsafe {
-            le_decoder_decode(
+            le_decoder_decode_into(
                 raw.0,
                 data.as_ptr(),
                 data.len(),
                 pts_us,
+                dst.as_mut_ptr(),
+                dst.len(),
                 &mut out,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
@@ -89,17 +91,33 @@ impl Decoder {
         if rc < 0 {
             return Err(LiveError::Backend(c_err_string(&err_buf)));
         }
-        let mut frames = Vec::with_capacity(out.count);
-        if !out.items.is_null() && out.count > 0 {
-            // SAFETY: out.items has out.count initialized items.
-            let items = unsafe { std::slice::from_raw_parts(out.items, out.count) };
-            for item in items {
-                // SAFETY: the successful decode owns each initialized plane until the list is freed.
-                frames.push(unsafe { yuv_frame(item) });
-            }
+        Ok(yuv_frame_info(&out))
+    }
+
+    pub fn drain(&self, dst: &mut [u8]) -> Result<YUVFrameInfo, LiveError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("decoder"))?;
+        let Some(raw) = guard.as_ref() else {
+            return Err(LiveError::Closed("decoder"));
+        };
+        let mut out = LeYuvFrameMeta::default();
+        let mut err_buf = [0 as c_char; 256];
+        // SAFETY: valid destination slice and exclusive Mutex access.
+        let rc = unsafe {
+            le_decoder_drain_into(
+                raw.0,
+                dst.as_mut_ptr(),
+                dst.len(),
+                &mut out,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        if rc < 0 {
+            return Err(LiveError::Backend(c_err_string(&err_buf)));
         }
-        // SAFETY: frees C-allocated YUV planes and array.
-        unsafe { le_yuv_list_free(&mut out) };
-        Ok(frames)
+        Ok(yuv_frame_info(&out))
     }
 }

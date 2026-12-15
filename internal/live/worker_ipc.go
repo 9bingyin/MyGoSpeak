@@ -27,6 +27,7 @@ const (
 	msgWatchHiddenPacket
 	msgWatchNeedPLI
 	msgYUVFrame
+	msgYUVShmNotify
 	msgEncodedVideo
 	msgEncodedAudio
 	msgLog
@@ -42,7 +43,7 @@ type ipcWriter struct {
 }
 
 func newIPCWriter(w io.Writer) *ipcWriter {
-	return &ipcWriter{w: bufio.NewWriterSize(w, 256*1024)}
+	return &ipcWriter{w: bufio.NewWriterSize(w, 32*1024)}
 }
 
 func (iw *ipcWriter) send(kind byte, parts ...[]byte) error {
@@ -62,6 +63,9 @@ func (iw *ipcWriter) send(kind byte, parts ...[]byte) error {
 		return err
 	}
 	for _, part := range parts {
+		if len(part) == 0 {
+			continue
+		}
 		if _, err := iw.w.Write(part); err != nil {
 			return err
 		}
@@ -86,7 +90,7 @@ type ipcReader struct {
 }
 
 func newIPCReader(r io.Reader) *ipcReader {
-	return &ipcReader{r: bufio.NewReaderSize(r, 256*1024)}
+	return &ipcReader{r: bufio.NewReaderSize(r, 32*1024)}
 }
 
 func (ir *ipcReader) recv() (byte, []byte, error) {
@@ -120,10 +124,10 @@ func (ir *ipcReader) recvFor(d *Session) (byte, []byte, error) {
 	return hdr[0], buf, nil
 }
 
-const yuvHeaderLen = 3 + 4*8 + 8
+const yuvHeaderLen = 3 + 4*8 + 8 + 8
 
-func (iw *ipcWriter) sendYUV(f liveengine.YUVFrame) error {
-	var buf [yuvHeaderLen]byte
+func encodeYUVHeader(buf []byte, f liveengine.YUVFrameInfo, seq uint64) {
+	clear(buf[:yuvHeaderLen])
 	if f.Format == "nv12" {
 		buf[0] = 1
 	}
@@ -148,13 +152,24 @@ func (iw *ipcWriter) sendYUV(f liveengine.YUVFrame) error {
 	putU32(f.VStride)
 	binary.LittleEndian.PutUint64(buf[off:], uint64(f.PTSUs))
 	off += 8
-	putU32(len(f.Y))
-	putU32(len(f.U))
-	putU32(len(f.V))
-	return iw.send(msgYUVFrame, buf[:], f.Y, f.U, f.V)
+	putU32(f.YLen)
+	putU32(f.ULen)
+	putU32(f.VLen)
+	binary.LittleEndian.PutUint64(buf[off:], seq)
+}
+
+func (iw *ipcWriter) sendYUVInfo(info liveengine.YUVFrameInfo, pixels []byte, seq uint64) error {
+	var buf [yuvHeaderLen]byte
+	encodeYUVHeader(buf[:], info, seq)
+	total := info.YLen + info.ULen + info.VLen
+	if total < 0 || total > len(pixels) {
+		return errors.New("truncated YUV buffer")
+	}
+	return iw.send(msgYUVFrame, buf[:], pixels[:total])
 }
 
 type Frame struct {
+	seq            uint64
 	Format, Matrix string
 	Width, Height  int
 	Planes         [3][]byte
@@ -167,6 +182,10 @@ func decodeYUVPayload(buf []byte) (*Frame, error) {
 	if len(buf) < yuvHeaderLen {
 		return nil, io.ErrUnexpectedEOF
 	}
+	return decodeYUV(buf[:yuvHeaderLen], buf[yuvHeaderLen:], true)
+}
+
+func decodeYUV(buf, pixels []byte, exact bool) (*Frame, error) {
 	format := "i420"
 	if buf[0] == 1 {
 		format = "nv12"
@@ -195,20 +214,21 @@ func decodeYUVPayload(buf []byte) (*Frame, error) {
 	lenY := getU32()
 	lenU := getU32()
 	lenV := getU32()
-	if buf[0] > 1 || buf[1] > 2 || buf[2] > 1 || w <= 0 || h <= 0 || w > 16384 || h > 16384 || uint64(lenY)+uint64(lenU)+uint64(lenV) != uint64(len(buf)-off) {
+	seq := binary.LittleEndian.Uint64(buf[off:])
+	total := uint64(lenY) + uint64(lenU) + uint64(lenV)
+	if buf[0] > 1 || buf[1] > 2 || buf[2] > 1 || w <= 0 || h <= 0 || w > 16384 || h > 16384 || total > uint64(len(pixels)) || exact && total != uint64(len(pixels)) {
 		return nil, errors.New("invalid YUV payload")
 	}
 	cw, ch := (w+1)/2, (h+1)/2
 	valid := func(stride, width, height, size int) bool { return stride >= width && stride <= size/height }
-	if !valid(yStride, w, h, lenY) || format == "nv12" && (!valid(uStride, 2*cw, ch, lenU) || lenV != 0) || format == "i420" && (!valid(uStride, cw, ch, lenU) || !valid(vStride, cw, ch, lenV)) {
+	if !valid(yStride, w, h, lenY) || format == "nv12" && (uStride%2 != 0 || !valid(uStride, 2*cw, ch, lenU) || lenV != 0) || format == "i420" && (!valid(uStride, cw, ch, lenU) || !valid(vStride, cw, ch, lenV)) {
 		return nil, errors.New("invalid YUV plane size")
 	}
-	y := buf[off : off+lenY]
-	off += lenY
-	u := buf[off : off+lenU]
-	off += lenU
-	v := buf[off : off+lenV]
+	y := pixels[:lenY:lenY]
+	u := pixels[lenY : lenY+lenU : lenY+lenU]
+	v := pixels[lenY+lenU : total : total]
 	return &Frame{
+		seq:       seq,
 		PTSUs:     ptsUs,
 		Format:    format,
 		Width:     w,
@@ -220,15 +240,14 @@ func decodeYUVPayload(buf []byte) (*Frame, error) {
 	}, nil
 }
 
-func encodeVideoPayload(trackIdx byte, keyframe bool, ptsUs int64, data []byte) []byte {
-	buf := make([]byte, 10+len(data))
-	buf[0] = trackIdx
+func (iw *ipcWriter) sendVideoPacket(trackIdx byte, keyframe bool, ptsUs int64, data []byte) error {
+	var hdr [10]byte
+	hdr[0] = trackIdx
 	if keyframe {
-		buf[1] = 1
+		hdr[1] = 1
 	}
-	binary.LittleEndian.PutUint64(buf[2:], uint64(ptsUs))
-	copy(buf[10:], data)
-	return buf
+	binary.LittleEndian.PutUint64(hdr[2:], uint64(ptsUs))
+	return iw.send(msgEncodedVideo, hdr[:], data)
 }
 
 func decodeVideoPayload(buf []byte) (trackIdx byte, keyframe bool, ptsUs int64, data []byte, err error) {
@@ -238,11 +257,10 @@ func decodeVideoPayload(buf []byte) (trackIdx byte, keyframe bool, ptsUs int64, 
 	return buf[0], buf[1] != 0, int64(binary.LittleEndian.Uint64(buf[2:])), buf[10:], nil
 }
 
-func encodeAudioPayload(samples int, opus []byte) []byte {
-	buf := make([]byte, 4+len(opus))
-	binary.LittleEndian.PutUint32(buf[0:], uint32(samples))
-	copy(buf[4:], opus)
-	return buf
+func (iw *ipcWriter) sendAudioPacket(samples int, opus []byte) error {
+	var hdr [4]byte
+	binary.LittleEndian.PutUint32(hdr[:], uint32(samples))
+	return iw.send(msgEncodedAudio, hdr[:], opus)
 }
 
 func decodeAudioPayload(buf []byte) (samples int, opus []byte, err error) {
@@ -308,6 +326,7 @@ type publishStartReq struct {
 	Target           string   `json:"target"`
 	HasExtraFD       bool     `json:"has_extra_fd"`
 	PreviewFD        uintptr  `json:"preview_fd"`
+	PreviewShm       string   `json:"preview_shm,omitempty"`
 	Audio            AudioMix `json:"audio"`
 	ExcludePID       uint32   `json:"exclude_pid"`
 }
@@ -333,4 +352,5 @@ type publishCtrlReq struct {
 type watchStartReq struct {
 	Codec    string   `json:"codec"`
 	Decoders []string `json:"decoders"`
+	FrameShm string   `json:"frame_shm,omitempty"`
 }

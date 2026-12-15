@@ -19,16 +19,50 @@ use error::LiveError;
 use std::sync::Arc;
 
 use mygo::{
-    AudioApp, Buffer, CaptureConfig, CodecInventory, EncodedPacket, Engine, Error, LiveAudio,
-    LiveAudioConfig, OpusPacket, VideoCapture, VideoDecoder, VideoDecoderConfig, VideoEncoder,
-    VideoEncoderConfig, YUVFrame,
+    AudioApp, Buffer, CaptureConfig, CodecInventory, EncodedBatch, Engine, Error, LiveAudio,
+    LiveAudioConfig, OpusPacketInfo, VideoCapture, VideoDecoder, VideoDecoderConfig, VideoEncoder,
+    VideoEncoderConfig, YUVFrameInfo,
 };
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
-    Ok(Arc::new(LiveEngine))
+    Ok(Arc::new(LiveEngine {
+        scaler: ffmpeg::Scaler::new()?,
+    }))
 }
 
-struct LiveEngine;
+struct LiveEngine {
+    scaler: ffmpeg::Scaler,
+}
+
+fn input_bytes<'a>(buf: &'a Buffer, len: i64, dst: &Buffer) -> Result<&'a [u8], LiveError> {
+    let n = usize::try_from(len).map_err(|_| LiveError::Invalid("negative buffer length"))?;
+    let input = buf
+        .bytes()
+        .get(..n)
+        .ok_or(LiveError::Invalid("buffer length exceeds capacity"))?;
+    // The caller will borrow all of dst mutably while reading this prefix.
+    if overlaps(input, dst.bytes()) {
+        return Err(LiveError::Invalid("input and output buffers overlap"));
+    }
+    Ok(input)
+}
+
+fn overlaps(a: &[u8], b: &[u8]) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && a.as_ptr_range().start < b.as_ptr_range().end
+        && b.as_ptr_range().start < a.as_ptr_range().end
+}
+
+#[test]
+fn buffer_overlap_includes_partial_aliases_but_not_adjacent_ranges() {
+    let buf = [0; 8];
+    assert!(overlaps(&buf, &buf));
+    assert!(overlaps(&buf[..5], &buf[4..]));
+    assert!(overlaps(&buf[4..], &buf[..5]));
+    assert!(!overlaps(&buf[..4], &buf[4..]));
+    assert!(!overlaps(&buf, &buf[2..2]));
+}
 
 impl Engine for LiveEngine {
     fn close(&self) -> Result<(), Error> {
@@ -80,15 +114,19 @@ impl Engine for LiveEngine {
         width: i64,
         height: i64,
         stride: i64,
-        data: Vec<u8>,
+        src: Buffer,
+        src_len: i64,
         target_height: i64,
-    ) -> Result<YUVFrame, Error> {
-        Ok(ffmpeg::convert_bgra_to_i420(
+        mut dst: Buffer,
+    ) -> Result<YUVFrameInfo, Error> {
+        let data = input_bytes(&src, src_len, &dst)?;
+        Ok(self.scaler.convert_bgra_to_i420_into(
             width,
             height,
             stride,
-            &data,
+            data,
             target_height,
+            dst.bytes_mut(),
         )?)
     }
 }
@@ -103,8 +141,8 @@ impl LiveAudio for audio::Session {
     fn close(&self) -> Result<(), Error> {
         Ok(self.close()?)
     }
-    fn next_packet(&self, timeout_ms: i64) -> Result<OpusPacket, Error> {
-        Ok(self.next_packet(timeout_ms)?)
+    fn next_packet(&self, timeout_ms: i64, mut dst: Buffer) -> Result<OpusPacketInfo, Error> {
+        Ok(self.next_packet(timeout_ms, dst.bytes_mut())?)
     }
 }
 
@@ -117,21 +155,43 @@ impl VideoEncoder for ffmpeg::Encoder {
         width: i64,
         height: i64,
         stride: i64,
-        data: Vec<u8>,
+        src: Buffer,
+        src_len: i64,
         pts_us: i64,
         force_keyframe: bool,
-    ) -> Result<Vec<EncodedPacket>, Error> {
-        Ok(self.encode_bgra(width, height, stride, &data, pts_us, force_keyframe)?)
+        mut out: Buffer,
+    ) -> Result<EncodedBatch, Error> {
+        let data = input_bytes(&src, src_len, &out)?;
+        Ok(self.encode_bgra(
+            width,
+            height,
+            stride,
+            data,
+            pts_us,
+            force_keyframe,
+            out.bytes_mut(),
+        )?)
     }
     fn encode_i420(
         &self,
         width: i64,
         height: i64,
-        data: Buffer,
+        pixels: Buffer,
         pts_us: i64,
         force_keyframe: bool,
-    ) -> Result<Vec<EncodedPacket>, Error> {
-        Ok(self.encode_i420(width, height, data.bytes(), pts_us, force_keyframe)?)
+        mut out: Buffer,
+    ) -> Result<EncodedBatch, Error> {
+        Ok(self.encode_i420(
+            width,
+            height,
+            input_bytes(&pixels, pixels.len() as i64, &out)?,
+            pts_us,
+            force_keyframe,
+            out.bytes_mut(),
+        )?)
+    }
+    fn drain(&self, mut out: Buffer) -> Result<EncodedBatch, Error> {
+        Ok(self.drain(out.bytes_mut())?)
     }
 }
 
@@ -139,7 +199,17 @@ impl VideoDecoder for ffmpeg::Decoder {
     fn close(&self) -> Result<(), Error> {
         Ok(self.close()?)
     }
-    fn decode(&self, data: Vec<u8>, pts_us: i64) -> Result<Vec<YUVFrame>, Error> {
-        Ok(self.decode(&data, pts_us)?)
+    fn decode(
+        &self,
+        src: Buffer,
+        src_len: i64,
+        pts_us: i64,
+        mut dst: Buffer,
+    ) -> Result<YUVFrameInfo, Error> {
+        let data = input_bytes(&src, src_len, &dst)?;
+        Ok(self.decode(data, pts_us, dst.bytes_mut())?)
+    }
+    fn drain(&self, mut dst: Buffer) -> Result<YUVFrameInfo, Error> {
+        Ok(self.drain(dst.bytes_mut())?)
     }
 }

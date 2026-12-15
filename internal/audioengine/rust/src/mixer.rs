@@ -442,19 +442,28 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     arrival_us,
                     gain,
                     packet,
+                    len,
                 } => {
                     if sink.is_some() {
-                        mixer.push_opus(speaker_key, seq, arrival_us, gain, &packet, &shared.stats);
+                        mixer.push_opus(
+                            speaker_key,
+                            seq,
+                            arrival_us,
+                            gain,
+                            &packet[..len],
+                            &shared.stats,
+                        );
                     }
                 }
                 MixerEvent::Pcm {
                     speaker_key,
                     mut samples,
+                    len,
                 } => {
                     if sink.is_some() {
                         let auto_leveling =
                             speaker_key != 0 && shared.auto_leveling.load(Ordering::Relaxed);
-                        mixer.push_pcm(speaker_key, &mut samples, auto_leveling);
+                        mixer.push_pcm(speaker_key, &mut samples[..len], auto_leveling);
                     }
                 }
                 MixerEvent::TargetLufs(target) => mixer.target_lufs = target,
@@ -536,6 +545,26 @@ mod tests {
     use super::*;
     use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
     use std::f32::consts::TAU;
+
+    #[test]
+    fn mixer_preserves_attach_and_packet_order() -> Result<(), crate::error::AudioError> {
+        use ringbuf::traits::Split;
+        let shared = Arc::new(SharedState::new());
+        shared.stats.set_enabled(true);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let (sink, _reader) = ringbuf::HeapRb::new(4096).split();
+        let packet = MixerEvent::opus(1, 1, 0, SpeakerGain::UNITY, &[0xf8, 0xff, 0xfe])?;
+        for event in [MixerEvent::AttachSink(sink), packet, MixerEvent::Shutdown] {
+            assert!(tx.send(event).is_ok());
+        }
+        run_mixer_worker(rx, Arc::clone(&shared));
+        assert_eq!(shared.stats.snapshot().packets_received, 1);
+        assert!(matches!(
+            MixerEvent::opus(1, 2, 0, SpeakerGain::UNITY, &[0; MAX_RECV_OPUS_BYTES + 1]),
+            Err(crate::error::AudioError::InvalidPacket)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn mix_combines_multiple_speakers() {

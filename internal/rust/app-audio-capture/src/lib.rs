@@ -10,7 +10,7 @@ use capture_system_or_process_audio::{
     OutputConverterConfig, PartialReason, ReadError, SampleType, Stop, discover_query, request,
 };
 use ringbuf::HeapProd;
-use ringbuf::traits::Producer;
+use ringbuf::traits::{Observer, Producer};
 
 pub use capture_system_or_process_audio::{Cancellation, CaptureTarget};
 use thiserror::Error;
@@ -111,12 +111,16 @@ pub struct Capture {
 
 impl Capture {
     /// Opens an application audio stream for `app_id` and streams 48kHz stereo PCM into `prod`.
-    pub fn start(app_id: &str, prod: HeapProd<[f32; 2]>) -> Result<Self, CaptureError> {
+    pub fn start(
+        app_id: &str,
+        prod: HeapProd<[f32; 2]>,
+        on_ready: impl Fn() + Send + 'static,
+    ) -> Result<Self, CaptureError> {
         let target = targets(0)?
             .into_iter()
             .find(|target| target.logical_id() == app_id)
             .ok_or_else(|| CaptureError::AppNotFound(app_id.to_owned()))?;
-        Self::start_target(target, prod, Duration::from_millis(50), false)
+        Self::start_target(target, prod, Duration::from_millis(50), false, on_ready)
     }
 
     pub fn start_target(
@@ -124,6 +128,7 @@ impl Capture {
         mut prod: HeapProd<[f32; 2]>,
         timeout: Duration,
         log_drops: bool,
+        on_ready: impl Fn() + Send + 'static,
     ) -> Result<Self, CaptureError> {
         let app_id = target.logical_id().to_owned();
         let stereo_48k = Format::new(
@@ -163,11 +168,12 @@ impl Capture {
                                     .0
                                     .iter()
                                     .map(|pair| pair.map(f32::from_le_bytes));
-                                if log_drops {
-                                    push_stereo(&mut prod, frames, &mut lost);
-                                } else {
-                                    prod.push_iter(frames);
-                                }
+                                push_chunk(
+                                    &mut prod,
+                                    frames,
+                                    log_drops.then_some(&mut lost),
+                                    &on_ready,
+                                );
                             }
                             match result.reason {
                                 PartialReason::Eof | PartialReason::Cancelled => break Ok(()),
@@ -230,6 +236,22 @@ impl Drop for Capture {
     }
 }
 
+fn push_chunk(
+    prod: &mut HeapProd<[f32; 2]>,
+    samples: impl ExactSizeIterator<Item = [f32; 2]>,
+    lost: Option<&mut u64>,
+    on_ready: impl Fn(),
+) {
+    if let Some(lost) = lost {
+        push_stereo(prod, samples, lost);
+    } else {
+        prod.push_iter(samples);
+    }
+    if prod.occupied_len() >= FRAME_SAMPLES {
+        on_ready();
+    }
+}
+
 pub fn push_stereo(
     prod: &mut HeapProd<[f32; 2]>,
     samples: impl ExactSizeIterator<Item = [f32; 2]>,
@@ -253,6 +275,27 @@ mod tests {
         HeapRb,
         traits::{Consumer, Split},
     };
+
+    #[test]
+    fn app_audio_wakes_without_a_microphone_only_after_a_full_frame() {
+        let (mut prod, mut cons) = HeapRb::new(FRAME_SAMPLES * 2).split();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let notify = || {
+            let _ = tx.try_send(());
+        };
+        for _ in 0..3 {
+            push_chunk(
+                &mut prod,
+                std::iter::repeat_n([0.25; 2], FRAME_SAMPLES - 1),
+                None,
+                notify,
+            );
+            assert!(rx.try_recv().is_err());
+            push_chunk(&mut prod, std::iter::once([0.25; 2]), None, notify);
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(cons.skip(FRAME_SAMPLES), FRAME_SAMPLES);
+        }
+    }
 
     #[test]
     fn stereo_ring_keeps_order_and_counts_drops() {

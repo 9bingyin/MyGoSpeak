@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/native"
+
 	"mygospeak/internal/liveengine"
 )
 
@@ -118,6 +120,18 @@ func isCamera(kind string) bool {
 	return kind == "camera" || kind == "v4l2"
 }
 
+func captureNextInto(cap liveengine.VideoCapture, timeoutMs int, buf **native.Buffer) (liveengine.CapturedFrameInfo, error) {
+	if *buf == nil {
+		*buf = native.NewBuffer(1)
+	}
+	info, err := cap.NextFrame(timeoutMs, *buf)
+	if err == nil && !info.Image.HasFrame && info.Image.RequiredBytes > 0 {
+		*buf = growBuffer(*buf, info.Image.RequiredBytes)
+		info, err = cap.NextFrame(0, *buf)
+	}
+	return info, err
+}
+
 func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, stop <-chan struct{}) error {
 	cap, err := openCapture(eng, req.CapKind, req.Target, req.HasExtraFD, req.FPS, req.MaxHeight)
 	if err != nil {
@@ -127,13 +141,14 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 	deadline := time.Now().Add(4 * time.Second)
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.FPS)))
 	defer ticker.Stop()
+	var buf *native.Buffer
 	for {
-		frame, err := cap.NextFrame(80)
+		frame, err := captureNextInto(cap, 80, &buf)
 		if err != nil {
 			return err
 		}
-		if frame != nil {
-			if err = out.sendYUV(frame.Image); err != nil || req.One {
+		if frame.Image.HasFrame {
+			if err = out.sendYUVInfo(frame.Image, buf.Bytes(), 0); err != nil || req.One {
 				return err
 			}
 			deadline = time.Time{}
@@ -156,24 +171,25 @@ func openCapture(eng liveengine.Engine, kind, target string, extra bool, fps, he
 	return platformCapture(eng, liveengine.CaptureConfig{Kind: kind, Target: target, FD: fd, FPS: fps, MaxHeight: height})
 }
 
-type latestFrameSender struct {
-	ch   chan liveengine.YUVFrame
+type latestSlotSender struct {
+	ch   chan *yuvSlot
 	done chan struct{}
 	once sync.Once
 }
 
-func newLatestFrameSender(out *ipcWriter, minInterval time.Duration) *latestFrameSender {
-	s := &latestFrameSender{
-		ch:   make(chan liveengine.YUVFrame, 1),
+func newLatestSlotSender(out *ipcWriter, shm *shmRing, minInterval time.Duration, notifyShm bool) *latestSlotSender {
+	s := &latestSlotSender{
+		ch:   make(chan *yuvSlot, 1),
 		done: make(chan struct{}),
 	}
 	go func() {
 		defer close(s.done)
 		var next time.Time
-		for f := range s.ch {
+		for slot := range s.ch {
 			if minInterval > 0 {
 				now := time.Now()
 				if now.Before(next) {
+					slot.release()
 					continue
 				}
 				if now.Sub(next) >= minInterval {
@@ -181,7 +197,20 @@ func newLatestFrameSender(out *ipcWriter, minInterval time.Duration) *latestFram
 				}
 				next = next.Add(minInterval)
 			}
-			if err := out.sendYUV(f); err != nil {
+			var err error
+			switch {
+			case shm == nil:
+				err = out.sendYUVInfo(slot.info, slot.buf.Bytes(), 0)
+			case !shm.WriteInfo(slot.info, slot.buf.Bytes()):
+				err = out.sendYUVInfo(slot.info, slot.buf.Bytes(), shm.sent.Load())
+			case notifyShm:
+				err = out.send(msgYUVShmNotify)
+			}
+			slot.release()
+			if err != nil {
+				for leftover := range s.ch {
+					leftover.release()
+				}
 				return
 			}
 		}
@@ -189,33 +218,30 @@ func newLatestFrameSender(out *ipcWriter, minInterval time.Duration) *latestFram
 	return s
 }
 
-// A single producer replaces stale frames instead of blocking the capture thread.
-func pushLatest[T any](ch chan T, f T) {
+// pushLatestSlot replaces any unconsumed queued slot, releasing it back to the pool.
+func pushLatestSlot(ch chan *yuvSlot, slot *yuvSlot) {
+	slot.refs.Add(1)
 	select {
-	case ch <- f:
+	case ch <- slot:
 		return
 	default:
 	}
 	select {
-	case <-ch:
+	case old := <-ch:
+		old.release()
 	default:
 	}
-	ch <- f
+	ch <- slot
 }
 
-func (s *latestFrameSender) close() {
+func (s *latestSlotSender) close() {
 	s.once.Do(func() {
 		close(s.ch)
 		<-s.done
 	})
 }
 
-type captureSample struct {
-	*liveengine.CapturedFrame
-	backend string
-}
-
-func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captureSample, stop <-chan struct{}, log func(string, ...any)) error {
+func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool, frames chan *yuvSlot, stop <-chan struct{}, log func(string, ...any)) error {
 	// WinRT capture and teardown must run in the apartment that opened it.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -230,28 +256,41 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, frames chan captu
 	lastCapture := time.Now()
 	lastReport := lastCapture
 	count := 0
-	var current *liveengine.CapturedFrame
+	var current *yuvSlot
+	defer func() { current.release() }()
+	expectedBytes := max(1, req.Settings.Height*16/9*req.Settings.Height*3/2)
 	for {
-		f, err := cap.NextFrame(1)
+		slot := pool.get(expectedBytes)
+		f, err := captureNextInto(cap, 1, &slot.buf)
 		if err != nil {
+			slot.release()
 			return err
 		}
 		now := time.Now()
-		if f != nil {
-			current = f
+		if f.Image.HasFrame {
+			slot.info = f.Image
+			slot.sourceWidth = f.SourceWidth
+			slot.sourceHeight = f.SourceHeight
+			slot.backend, slot.colorInfo = backend, f.ColorInfo
+			expectedBytes = f.Image.YLen + f.Image.ULen + f.Image.VLen
+			current.release()
+			current = slot
 			lastCapture = now
 			count++
-		} else if now.Sub(lastCapture) > 5*time.Second {
-			if current == nil {
-				return ErrNoCapture
-			}
-			if isCamera(req.CapKind) {
-				return ErrCameraTimeout
+		} else {
+			slot.release()
+			if now.Sub(lastCapture) > 5*time.Second {
+				if current == nil {
+					return ErrNoCapture
+				}
+				if isCamera(req.CapKind) {
+					return ErrCameraTimeout
+				}
 			}
 		}
 		// A still desktop still needs a frame when a viewer requests an IDR.
 		if current != nil {
-			pushLatest(frames, captureSample{current, backend})
+			pushLatestSlot(frames, current)
 		}
 		if elapsed := now.Sub(lastReport); elapsed >= 5*time.Second {
 			log("capture backend=%s fresh=%.1ffps target=%d", backend, float64(count)/elapsed.Seconds(), req.Settings.FPS)
@@ -279,6 +318,15 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	if err != nil {
 		out.sendError(err)
 		return
+	}
+
+	var previewShm *shmRing
+	if req.PreviewShm != "" {
+		if ring, err := openShmRing(req.PreviewShm); err != nil {
+			sendLog("preview shm open failed: %v", err)
+		} else {
+			previewShm = ring
+		}
 	}
 
 	var (
@@ -317,26 +365,34 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 		}
 	}()
-	frames := make(chan captureSample, 1)
+	pool := &yuvSlotPool{}
+	frames := make(chan *yuvSlot, 1)
 	var captureWG sync.WaitGroup
-	defer captureWG.Wait()
+	defer func() {
+		captureWG.Wait()
+		select {
+		case stale := <-frames:
+			stale.release()
+		default:
+		}
+	}()
 	defer stopAll()
 	captureWG.Go(func() {
-		if err := captureFrames(eng, req, frames, stopCh, sendLog); err != nil {
+		if err := captureFrames(eng, req, pool, frames, stopCh, sendLog); err != nil {
 			out.sendError(err)
 			stopAll()
 		}
 	})
-	var firstFrame captureSample
+	var firstSlot *yuvSlot
 	select {
 	case <-stopCh:
 		return
-	case firstFrame = <-frames:
+	case firstSlot = <-frames:
 	}
-	backendInfo := firstFrame.backend
-	firstYUV := firstFrame.Image
+	backendInfo := firstSlot.backend
+	firstYUV := firstSlot.info
 	sendLog("capture backend=%s color=%s src=%dx%d out=%dx%d fps=%d kbps=%d",
-		backendInfo, firstFrame.ColorInfo, firstFrame.SourceWidth, firstFrame.SourceHeight,
+		backendInfo, firstSlot.colorInfo, firstSlot.sourceWidth, firstSlot.sourceHeight,
 		firstYUV.Width, firstYUV.Height, req.Settings.FPS, req.Settings.Kbps)
 
 	var liveAudio liveengine.LiveAudio
@@ -357,6 +413,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			BitrateKbps:      req.Settings.AudioKbps,
 		})
 		if err != nil {
+			firstSlot.release()
 			out.sendError(err)
 			return
 		}
@@ -367,47 +424,52 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 
 	if err := out.sendJSON(msgPublishReady, publishReadyResp{
 		BackendInfo: backendInfo,
-		ColorInfo:   firstFrame.ColorInfo,
+		ColorInfo:   firstSlot.colorInfo,
 		Width:       firstYUV.Width,
 		Height:      firstYUV.Height,
 	}); err != nil {
+		firstSlot.release()
 		return
 	}
 
 	preview := os.NewFile(req.PreviewFD, "live-preview")
 	if preview == nil {
+		firstSlot.release()
 		out.sendError(errors.New("invalid preview pipe"))
 		return
 	}
 	defer func() { _ = preview.Close() }()
-	previewSender := newLatestFrameSender(newIPCWriter(preview), time.Second/PreviewFPS)
+	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm, time.Second/PreviewFPS, false)
 	defer previewSender.close()
 
 	if !previewPaused.Load() {
-		pushLatest(previewSender.ch, firstYUV)
+		pushLatestSlot(previewSender.ch, firstSlot)
 	}
+	firstSlot.release()
 
 	var audioWG sync.WaitGroup
 	if liveAudio != nil {
 		audioWG.Go(func() {
+			opusBuf := native.NewBuffer(audioRTPMTU)
 			for {
 				select {
 				case <-stopCh:
 					return
 				default:
 				}
-				pkt, err := liveAudio.NextPacket(100)
+				pkt, err := liveAudio.NextPacket(100, opusBuf)
 				if err != nil {
 					out.sendError(err)
 					stopAll()
 					return
 				}
-				if len(pkt.Data) == 0 {
+				if pkt.Size <= 0 {
 					continue
 				}
-				if err := out.send(msgEncodedAudio, encodeAudioPayload(pkt.Samples, pkt.Data)); err != nil {
+				if err := out.sendAudioPacket(pkt.Samples, opusBuf.Bytes()[:pkt.Size]); err != nil {
 					return
 				}
+				runtime.KeepAlive(opusBuf)
 			}
 		})
 	}
@@ -430,14 +492,14 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	var previous publishStatus
 	var lastStatus time.Time
 	for {
-		var yuv liveengine.YUVFrame
+		var slot *yuvSlot
 		select {
 		case <-stopCh:
 			return
-		case f := <-frames:
-			yuv = f.Image
+		case slot = <-frames:
 		}
-		yuv.PTSUs = time.Since(start).Microseconds()
+		info := slot.info
+		info.PTSUs = time.Since(start).Microseconds()
 		status := publishStatus{Viewers: *viewers.Load()}
 		// Release unused hardware sessions before opening another codec.
 		for i, n := range status.Viewers {
@@ -450,14 +512,16 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 				continue
 			}
 			e := &encoders[i]
-			packets, err := e.encode(yuv, keyframes[i].Swap(false))
+			packets, err := e.encode(info, slot.buf, keyframes[i].Swap(false))
 			if err != nil {
+				slot.release()
 				out.sendError(err)
 				return
 			}
 			status.Encoders[i] = e.name
 			for _, pkt := range packets {
-				if err := out.send(msgEncodedVideo, encodeVideoPayload(byte(i), pkt.Keyframe, pkt.PTSUs, pkt.Data)); err != nil {
+				if err := out.sendVideoPacket(byte(i), pkt.Keyframe, pkt.PTSUs, pkt.Data); err != nil {
+					slot.release()
 					return
 				}
 			}
@@ -465,13 +529,15 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		// With no video packets, progress through the capture loop feeds the watchdog.
 		if status != previous || (status.Viewers == [2]int{} && time.Since(lastStatus) >= 2*time.Second) {
 			if err := out.sendJSON(msgPublishStatus, status); err != nil {
+				slot.release()
 				return
 			}
 			previous, lastStatus = status, time.Now()
 		}
 		if !previewPaused.Load() {
-			pushLatest(previewSender.ch, yuv)
+			pushLatestSlot(previewSender.ch, slot)
 		}
+		slot.release()
 	}
 }
 
@@ -489,6 +555,15 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	if err != nil {
 		out.sendError(err)
 		return
+	}
+
+	var frameShm *shmRing
+	if req.FrameShm != "" {
+		if ring, err := openShmRing(req.FrameShm); err != nil {
+			sendLog("watch shm open failed: %v", err)
+		} else {
+			frameShm = ring
+		}
 	}
 
 	decIdx := 0
@@ -536,8 +611,12 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		return
 	}
 
-	frameSender := newLatestFrameSender(out, 0)
+	pool := &yuvSlotPool{}
+	frameSender := newLatestSlotSender(out, frameShm, 0, true)
 	defer frameSender.close()
+
+	inBuf := native.NewBuffer(256 * 1024)
+	expectedOutBytes := 1280 * 720 * 3 / 2
 
 	for {
 		kind, body, err := in.recv()
@@ -552,6 +631,8 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		if err != nil {
 			continue
 		}
+		inBuf = growBuffer(inBuf, len(pkt.data))
+		copy(inBuf.Bytes(), pkt.data)
 		for {
 			if lastOutput.IsZero() {
 				if !pkt.keyframe {
@@ -559,18 +640,32 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				}
 				lastOutput = time.Now()
 			}
-			frames, err := dec.Decode(pkt.data, pkt.ptsUs)
+			slot := pool.get(expectedOutBytes)
+			info, err := dec.Decode(inBuf, len(pkt.data), pkt.ptsUs, slot.buf)
+			for err == nil {
+				if !info.HasFrame {
+					if info.RequiredBytes <= slot.buf.Len() {
+						break
+					}
+					slot.ensureSize(info.RequiredBytes)
+				} else {
+					lastOutput = time.Now()
+					expectedOutBytes = info.YLen + info.ULen + info.VLen
+					if kind == msgWatchPacket {
+						slot.info = info
+						pushLatestSlot(frameSender.ch, slot)
+						slot.release()
+						slot = pool.get(expectedOutBytes)
+					}
+				}
+				info, err = dec.Drain(slot.buf)
+			}
+			slot.release()
 			if err != nil {
 				failStreak++
 				sendLog("decoder=%s decode: %v", req.Decoders[decIdx-1], err)
 			} else {
 				failStreak = 0
-				for _, f := range frames {
-					lastOutput = time.Now()
-					if kind == msgWatchPacket {
-						pushLatest(frameSender.ch, f)
-					}
-				}
 			}
 			if failStreak < 5 && time.Since(lastOutput) < 2*time.Second {
 				break

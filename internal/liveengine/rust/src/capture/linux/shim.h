@@ -12,7 +12,9 @@ typedef struct LeLinuxCapture LeLinuxCapture;
 
 /* kind: "pipewire", "x11_screen", "x11_window", "v4l2" */
 typedef struct LeCameraConverter {
-    int (*mjpeg)(const uint8_t *, size_t, uint8_t **, int *, int *);
+    void *(*open_mjpeg)(void);
+    int (*mjpeg)(void *, const uint8_t *, size_t, uint8_t **, int *, int *);
+    void (*close_mjpeg)(void *);
     void *(*open_yuyv)(int, int, int, int);
     int (*yuyv)(void *, const uint8_t *, int, int, int, uint8_t **);
     void (*close_yuyv)(void *);
@@ -28,11 +30,14 @@ LeLinuxCapture *le_linux_capture_open(
     size_t err_cap
 );
 
-/* Returns: 1 = frame copied, 0 = timeout, -1 = error */
+/* Returns: 1 = frame available, 0 = timeout, -1 = error.
+ * If *out_owned != 0, the caller must free *out_data via le_capture_free_bytes.
+ * Otherwise *out_data points to a capture-owned buffer valid until the next call or close. */
 int le_linux_capture_next(
     LeLinuxCapture *cap,
     int timeout_ms,
     uint8_t **out_data,
+    int *out_owned,
     int *out_w,
     int *out_h,
     int *out_stride,

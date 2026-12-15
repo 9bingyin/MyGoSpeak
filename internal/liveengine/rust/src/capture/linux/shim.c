@@ -68,7 +68,11 @@ struct LeLinuxCapture {
     char pw_error[256];
     pthread_mutex_t pw_mu;
     pthread_cond_t pw_cv;
-    uint8_t *pw_frame;
+    /* Double-buffered BGRA slots to eliminate per-frame malloc/free. */
+    uint8_t *pw_buf[2];
+    size_t pw_cap[2];
+    int pw_ready;
+    int pw_consumer;
     int pw_w, pw_h, pw_stride;
     int64_t pw_pts_us;
     uint64_t pw_seq;
@@ -83,6 +87,7 @@ struct LeLinuxCapture {
     int v4l_fd;
     int v4l_stride;
     LeCameraConverter converter;
+    void *v4l_mjpeg;
     void *v4l_converter;
     uint32_t v4l_pixfmt;
     int v4l_w, v4l_h;
@@ -153,29 +158,39 @@ static void pw_on_process(void *userdata) {
                 const uint8_t *src = (const uint8_t *)plane->data + offset;
                 int swap_rb = (c->pw_format.format == SPA_VIDEO_FORMAT_RGBA || c->pw_format.format == SPA_VIDEO_FORMAT_RGBx);
                 pthread_mutex_lock(&c->pw_mu);
+                int slot = (c->pw_consumer == 0) ? 1 : 0;
                 size_t needed = row_bytes * (size_t)h;
-                if (c->pw_w != w || c->pw_h != h || !c->pw_frame) {
-                    free(c->pw_frame);
-                    c->pw_frame = (uint8_t *)malloc(needed);
-                    c->pw_w = w;
-                    c->pw_h = h;
-                    c->pw_stride = w * 4;
+                if (needed > c->pw_cap[slot] || !c->pw_buf[slot]) {
+                    uint8_t *next = (uint8_t *)realloc(c->pw_buf[slot], needed);
+                    if (next) {
+                        c->pw_buf[slot] = next;
+                        c->pw_cap[slot] = needed;
+                    }
                 }
-                if (c->pw_frame) {
-                    for (int row = 0; row < h; row++) {
-                        const uint8_t *srow = src + (size_t)row * (size_t)stride;
-                        uint8_t *drow = c->pw_frame + (size_t)row * row_bytes;
-                        if (!swap_rb) {
-                            memcpy(drow, srow, row_bytes);
-                        } else {
-                            for (int x = 0; x < w; x++) {
-                                drow[x * 4 + 0] = srow[x * 4 + 2];
-                                drow[x * 4 + 1] = srow[x * 4 + 1];
-                                drow[x * 4 + 2] = srow[x * 4 + 0];
-                                drow[x * 4 + 3] = 255;
+                if (c->pw_buf[slot] && c->pw_cap[slot] >= needed) {
+                    uint8_t *dst = c->pw_buf[slot];
+                    if (!swap_rb && (size_t)stride == row_bytes) {
+                        memcpy(dst, src, needed);
+                    } else {
+                        for (int row = 0; row < h; row++) {
+                            const uint8_t *srow = src + (size_t)row * (size_t)stride;
+                            uint8_t *drow = dst + (size_t)row * row_bytes;
+                            if (!swap_rb) {
+                                memcpy(drow, srow, row_bytes);
+                            } else {
+                                for (int x = 0; x < w; x++) {
+                                    drow[x * 4 + 0] = srow[x * 4 + 2];
+                                    drow[x * 4 + 1] = srow[x * 4 + 1];
+                                    drow[x * 4 + 2] = srow[x * 4 + 0];
+                                    drow[x * 4 + 3] = 255;
+                                }
                             }
                         }
                     }
+                    c->pw_ready = slot;
+                    c->pw_w = w;
+                    c->pw_h = h;
+                    c->pw_stride = w * 4;
                     c->pw_pts_us = now_us();
                     c->pw_seq++;
                     pthread_cond_broadcast(&c->pw_cv);
@@ -203,6 +218,8 @@ static int open_pipewire(LeLinuxCapture *c, const char *target, int fd, char *er
     }
     pthread_mutex_init(&c->pw_mu, NULL);
     pthread_cond_init(&c->pw_cv, NULL);
+    c->pw_ready = -1;
+    c->pw_consumer = -1;
     uint32_t node_id = (uint32_t)strtoul(target ? target : "0", NULL, 10);
     if (fd < 0 || node_id == 0) {
         set_cap_err(err_buf, err_cap, "invalid PipeWire fd or node id");
@@ -433,7 +450,13 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
     c->v4l_w = (int)fmt.fmt.pix.width;
     c->v4l_h = (int)fmt.fmt.pix.height;
 
-    if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
+    if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
+        c->v4l_mjpeg = c->converter.open_mjpeg();
+        if (!c->v4l_mjpeg) {
+            set_cap_err(err_buf, err_cap, "cannot initialize V4L2 MJPEG decoder");
+            return -1;
+        }
+    } else if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
         unsigned int encoding = fmt.fmt.pix.ycbcr_enc;
         if (!encoding) encoding = V4L2_MAP_YCBCR_ENC_DEFAULT(fmt.fmt.pix.colorspace);
         unsigned int quant = fmt.fmt.pix.quantization;
@@ -515,7 +538,7 @@ static int capture_v4l2_frame(
     int res = -1;
     const uint8_t *raw = (const uint8_t *)c->v4l_bufs[buf.index].start;
     if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
-        if (c->converter.mjpeg(raw, buf.bytesused, out_data, out_w, out_h) == 0) {
+        if (c->converter.mjpeg(c->v4l_mjpeg, raw, buf.bytesused, out_data, out_w, out_h) == 0) {
             *out_stride = (*out_w) * 4;
             *out_pts_us = now_us();
             res = 1;
@@ -531,7 +554,6 @@ static int capture_v4l2_frame(
     }
     if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) {
         set_cap_err(err_buf, err_cap, strerror(errno));
-        free(*out_data);
         *out_data = NULL;
         return -1;
     }
@@ -588,6 +610,7 @@ int le_linux_capture_next(
     LeLinuxCapture *c,
     int timeout_ms,
     uint8_t **out_data,
+    int *out_owned,
     int *out_w,
     int *out_h,
     int *out_stride,
@@ -596,6 +619,7 @@ int le_linux_capture_next(
     size_t err_cap
 ) {
     *out_data = NULL;
+    *out_owned = 0;
     *out_w = 0; *out_h = 0; *out_stride = 0; *out_pts_us = 0;
     if (!c) {
         set_cap_err(err_buf, err_cap, "capture closed");
@@ -603,7 +627,9 @@ int le_linux_capture_next(
     }
 
     if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
-        return capture_x11_frame(c, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
+        int rc = capture_x11_frame(c, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
+        if (rc == 1) *out_owned = 1;
+        return rc;
     }
     if (c->backend == CAP_V4L2) {
         return capture_v4l2_frame(c, timeout_ms, out_data, out_w, out_h, out_stride, out_pts_us, err_buf, err_cap);
@@ -628,13 +654,14 @@ int le_linux_capture_next(
         pthread_mutex_unlock(&c->pw_mu);
         return -1;
     }
-    if (!c->pw_frame || c->pw_seq == c->pw_seen) {
+    if (c->pw_ready < 0 || !c->pw_buf[c->pw_ready] || c->pw_seq == c->pw_seen) {
         pthread_mutex_unlock(&c->pw_mu);
         return 0;
     }
     c->pw_seen = c->pw_seq;
-    *out_data = c->pw_frame;
-    c->pw_frame = NULL;
+    c->pw_consumer = c->pw_ready;
+    *out_data = c->pw_buf[c->pw_consumer];
+    *out_owned = 0;
     *out_w = c->pw_w;
     *out_h = c->pw_h;
     *out_stride = c->pw_stride;
@@ -665,13 +692,15 @@ void le_linux_capture_close(LeLinuxCapture *c) {
         }
         if (c->pw_ctx) pw_context_destroy(c->pw_ctx);
         if (c->pw_loop) pw_thread_loop_destroy(c->pw_loop);
-        free(c->pw_frame);
+        free(c->pw_buf[0]);
+        free(c->pw_buf[1]);
         pthread_cond_destroy(&c->pw_cv);
         pthread_mutex_destroy(&c->pw_mu);
     } else if (c->backend == CAP_X11_SCREEN || c->backend == CAP_X11_WINDOW) {
         if (c->dpy) XCloseDisplay(c->dpy);
     } else if (c->backend == CAP_V4L2) {
-        c->converter.close_yuyv(c->v4l_converter);
+        if (c->v4l_mjpeg) c->converter.close_mjpeg(c->v4l_mjpeg);
+        if (c->v4l_converter) c->converter.close_yuyv(c->v4l_converter);
         if (c->v4l_fd >= 0) {
             enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             ioctl(c->v4l_fd, VIDIOC_STREAMOFF, &type);

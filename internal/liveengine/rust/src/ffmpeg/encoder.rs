@@ -1,7 +1,7 @@
 use super::{scale::valid_plane, sys::*};
 use crate::{
     error::LiveError,
-    mygo::{EncodedPacket, VideoEncoderConfig},
+    mygo::{EncodedBatch, EncodedPacketInfo, VideoEncoderConfig},
 };
 use std::{
     ffi::{CString, c_char, c_int},
@@ -55,28 +55,39 @@ impl Encoder {
     }
 }
 
-fn take_packets(list: &mut LePacketList) -> Vec<EncodedPacket> {
-    let mut packets = Vec::with_capacity(list.count);
-    if !list.items.is_null() && list.count > 0 {
-        // SAFETY: list.items points to list.count initialized LePacketOut entries.
-        let items = unsafe { std::slice::from_raw_parts(list.items, list.count) };
+fn collect_batch(
+    rc: c_int,
+    metas_ptr: *const LePacketMeta,
+    count: usize,
+    required_bytes: usize,
+    err_buf: &[c_char],
+) -> Result<EncodedBatch, LiveError> {
+    if rc < 0 {
+        return Err(LiveError::Backend(c_err_string(err_buf)));
+    }
+    if rc == 1 {
+        return Ok(EncodedBatch {
+            packets: Vec::new(),
+            required_bytes: required_bytes as i64,
+        });
+    }
+    let mut packets = Vec::with_capacity(count);
+    if !metas_ptr.is_null() && count > 0 {
+        // SAFETY: metas_ptr points to count initialized LePacketMeta entries valid under the encoder Mutex.
+        let items = unsafe { std::slice::from_raw_parts(metas_ptr, count) };
         for item in items {
-            let data = if item.data.is_null() || item.size == 0 {
-                Vec::new()
-            } else {
-                // SAFETY: item.data is valid for item.size bytes until le_packet_list_free.
-                unsafe { std::slice::from_raw_parts(item.data, item.size) }.to_vec()
-            };
-            packets.push(EncodedPacket {
-                data,
+            packets.push(EncodedPacketInfo {
+                offset: item.offset as i64,
+                size: item.size as i64,
                 pts_us: item.pts_us,
                 keyframe: item.keyframe != 0,
             });
         }
     }
-    // SAFETY: frees all C-allocated packet buffers and array.
-    unsafe { le_packet_list_free(list) };
-    packets
+    Ok(EncodedBatch {
+        packets,
+        required_bytes: 0,
+    })
 }
 
 impl Encoder {
@@ -89,6 +100,7 @@ impl Encoder {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_bgra(
         &self,
         width: i64,
@@ -97,7 +109,8 @@ impl Encoder {
         data: &[u8],
         pts_us: i64,
         force_keyframe: bool,
-    ) -> Result<Vec<EncodedPacket>, LiveError> {
+        out: &mut [u8],
+    ) -> Result<EncodedBatch, LiveError> {
         if !valid_plane(width.saturating_mul(4), height, stride, data.len()) {
             return Err(LiveError::Invalid("invalid BGRA frame"));
         }
@@ -108,14 +121,13 @@ impl Encoder {
         let Some(raw) = guard.as_ref() else {
             return Err(LiveError::Closed("encoder"));
         };
-        let mut out = LePacketList {
-            items: ptr::null_mut(),
-            count: 0,
-        };
+        let mut metas: *const LePacketMeta = ptr::null();
+        let mut count: usize = 0;
+        let mut required: usize = 0;
         let mut err_buf = [0 as c_char; 256];
         // SAFETY: validated buffer bounds and exclusive access via Mutex.
         let rc = unsafe {
-            le_encoder_encode_bgra(
+            le_encoder_encode_bgra_into(
                 raw.0,
                 width as c_int,
                 height as c_int,
@@ -123,15 +135,16 @@ impl Encoder {
                 data.as_ptr(),
                 pts_us,
                 i32::from(force_keyframe),
-                &mut out,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut metas,
+                &mut count,
+                &mut required,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
         };
-        if rc < 0 {
-            return Err(LiveError::Backend(c_err_string(&err_buf)));
-        }
-        Ok(take_packets(&mut out))
+        collect_batch(rc, metas, count, required, &err_buf)
     }
 
     pub fn encode_i420(
@@ -141,7 +154,8 @@ impl Encoder {
         data: &[u8],
         pts_us: i64,
         force_keyframe: bool,
-    ) -> Result<Vec<EncodedPacket>, LiveError> {
+        out: &mut [u8],
+    ) -> Result<EncodedBatch, LiveError> {
         if !(2..=16384).contains(&width)
             || !(2..=16384).contains(&height)
             || width % 2 != 0
@@ -160,14 +174,13 @@ impl Encoder {
         let Some(raw) = guard.as_ref() else {
             return Err(LiveError::Closed("encoder"));
         };
-        let mut out = LePacketList {
-            items: ptr::null_mut(),
-            count: 0,
-        };
+        let mut metas: *const LePacketMeta = ptr::null();
+        let mut count: usize = 0;
+        let mut required: usize = 0;
         let mut err_buf = [0 as c_char; 256];
         // SAFETY: validated plane bounds and exclusive access via Mutex.
         let rc = unsafe {
-            le_encoder_encode_i420(
+            le_encoder_encode_i420_into(
                 raw.0,
                 width as c_int,
                 height as c_int,
@@ -179,14 +192,43 @@ impl Encoder {
                 (width / 2) as c_int,
                 pts_us,
                 i32::from(force_keyframe),
-                &mut out,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut metas,
+                &mut count,
+                &mut required,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
         };
-        if rc < 0 {
-            return Err(LiveError::Backend(c_err_string(&err_buf)));
-        }
-        Ok(take_packets(&mut out))
+        collect_batch(rc, metas, count, required, &err_buf)
+    }
+
+    pub fn drain(&self, out: &mut [u8]) -> Result<EncodedBatch, LiveError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("encoder"))?;
+        let Some(raw) = guard.as_ref() else {
+            return Err(LiveError::Closed("encoder"));
+        };
+        let mut metas: *const LePacketMeta = ptr::null();
+        let mut count: usize = 0;
+        let mut required: usize = 0;
+        let mut err_buf = [0 as c_char; 256];
+        // SAFETY: exclusive Mutex access and valid output slice.
+        let rc = unsafe {
+            le_encoder_drain_into(
+                raw.0,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut metas,
+                &mut count,
+                &mut required,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        collect_batch(rc, metas, count, required, &err_buf)
     }
 }

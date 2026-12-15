@@ -2,7 +2,8 @@ package live
 
 import (
 	"errors"
-	"runtime"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/native"
@@ -10,28 +11,81 @@ import (
 	"mygospeak/internal/liveengine"
 )
 
-// Captures are tightly packed I420. Reuse the native call buffer across frames.
-type encoderInput struct{ pixels *native.Buffer }
+const initialEncodedBufBytes = 1 << 20 // 1 MiB reusable buffer for encoded access units
 
-func (in *encoderInput) encode(enc liveengine.VideoEncoder, f liveengine.YUVFrame, force bool) ([]liveengine.EncodedPacket, error) {
-	if f.Width != f.YStride || f.UStride*2 != f.Width || f.VStride != f.UStride || len(f.Y) != f.Width*f.Height || len(f.U)*4 != len(f.Y) || len(f.V) != len(f.U) {
-		return nil, errors.New("invalid packed I420 frame")
+// yuvSlot owns a native.Buffer holding packed YUV planes and returns to its pool
+// when all consumers (capture, encoder, preview) release it.
+type yuvSlot struct {
+	pool         *yuvSlotPool
+	buf          *native.Buffer
+	info         liveengine.YUVFrameInfo
+	sourceWidth  int
+	sourceHeight int
+	backend      string
+	colorInfo    string
+	refs         atomic.Int32
+}
+
+func (s *yuvSlot) release() {
+	if s == nil {
+		return
 	}
-	size := len(f.Y) + len(f.U) + len(f.V)
-	if in.pixels.Len() < size {
-		in.pixels = native.NewBuffer(size)
+	if s.refs.Add(-1) == 0 && s.pool != nil {
+		s.pool.put(s)
 	}
-	pixels := in.pixels.Bytes()
-	n := copy(pixels, f.Y)
-	n += copy(pixels[n:], f.U)
-	copy(pixels[n:], f.V)
-	packets, err := enc.EncodeI420(f.Width, f.Height, in.pixels, f.PTSUs, force)
-	runtime.KeepAlive(in.pixels)
-	return packets, err
+}
+
+// Native allocations are reclaimed by GC but don't contribute to the Go
+// heap trigger. Grow geometrically during resize instead of once per frame.
+func growBuffer(buf *native.Buffer, n int) *native.Buffer {
+	if n <= buf.Len() {
+		return buf
+	}
+	return native.NewBuffer(max(n, buf.Len()+buf.Len()/2))
+}
+
+func (s *yuvSlot) ensureSize(n int) {
+	s.buf = growBuffer(s.buf, n)
+}
+
+type yuvSlotPool struct {
+	mu   sync.Mutex
+	free []*yuvSlot
+}
+
+func (p *yuvSlotPool) get(initialBytes int) *yuvSlot {
+	p.mu.Lock()
+	var s *yuvSlot
+	if n := len(p.free); n > 0 {
+		s = p.free[n-1]
+		p.free = p.free[:n-1]
+	}
+	p.mu.Unlock()
+	if s == nil {
+		s = &yuvSlot{pool: p, buf: native.NewBuffer(max(initialBytes, 1))}
+	} else if initialBytes > 0 {
+		s.ensureSize(initialBytes)
+	}
+	s.refs.Store(1)
+	return s
+}
+
+func (p *yuvSlotPool) put(s *yuvSlot) {
+	p.mu.Lock()
+	if len(p.free) < 4 {
+		p.free = append(p.free, s)
+	}
+	p.mu.Unlock()
+}
+
+type encodedPacket struct {
+	Data     []byte
+	PTSUs    int64
+	Keyframe bool
 }
 
 type publishEncoder struct {
-	input                    encoderInput
+	outBuf                   *native.Buffer
 	engine                   liveengine.Engine
 	settings                 Settings
 	candidates               []string
@@ -44,18 +98,34 @@ type publishEncoder struct {
 	lastOutput, keyRequested time.Time
 	lastReport               time.Time
 	frames                   int
+	outScratch               []encodedPacket
 }
 
 func (e *publishEncoder) close() {
 	if e.enc != nil {
 		_ = e.enc.Close()
 		e.enc = nil
-		e.input.pixels = nil
+		e.outBuf = nil
 		e.headers = parameterSets{}
 	}
 }
 
-func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine.EncodedPacket, error) {
+func (e *publishEncoder) encodeBuffer(enc liveengine.VideoEncoder, f liveengine.YUVFrameInfo, pixels *native.Buffer, force bool) (liveengine.EncodedBatch, error) {
+	if !f.HasFrame || f.Width != f.YStride || f.UStride*2 != f.Width || f.VStride != f.UStride || f.YLen != f.Width*f.Height || f.ULen*4 != f.YLen || f.VLen != f.ULen {
+		return liveengine.EncodedBatch{}, errors.New("invalid packed I420 frame")
+	}
+	if e.outBuf == nil {
+		e.outBuf = native.NewBuffer(initialEncodedBufBytes)
+	}
+	batch, err := enc.EncodeI420(f.Width, f.Height, pixels, f.PTSUs, force, e.outBuf)
+	if err == nil && batch.RequiredBytes > 0 {
+		e.outBuf = growBuffer(e.outBuf, batch.RequiredBytes)
+		batch, err = enc.Drain(e.outBuf)
+	}
+	return batch, err
+}
+
+func (e *publishEncoder) encode(f liveengine.YUVFrameInfo, pixels *native.Buffer, force bool) ([]encodedPacket, error) {
 	var err error
 	for {
 		if e.enc == nil {
@@ -91,21 +161,24 @@ func (e *publishEncoder) encode(f liveengine.YUVFrame, force bool) ([]liveengine
 		if force && e.keyRequested.IsZero() {
 			e.keyRequested = now
 		}
-		var packets []liveengine.EncodedPacket
-		packets, err = e.input.encode(e.enc, f, force)
+		var batch liveengine.EncodedBatch
+		batch, err = e.encodeBuffer(e.enc, f, pixels, force)
 		if err == nil {
-			out := packets[:0]
-			for _, pkt := range packets {
-				pkt.Data, pkt.Keyframe = e.headers.prepare(e.settings.Codec, pkt.Data)
-				if pkt.Keyframe {
+			raw := e.outBuf.Bytes()
+			out := e.outScratch[:0]
+			for _, meta := range batch.Packets {
+				data := raw[meta.Offset : meta.Offset+meta.Size]
+				prepared, key := e.headers.prepare(e.settings.Codec, data)
+				if key {
 					e.ready = true
 					e.keyRequested = time.Time{}
 				}
-				if e.ready && len(pkt.Data) > 0 {
-					out = append(out, pkt)
+				if e.ready && len(prepared) > 0 {
+					out = append(out, encodedPacket{Data: prepared, PTSUs: meta.PTSUs, Keyframe: key})
 					e.lastOutput = now
 				}
 			}
+			e.outScratch = out
 			if now.Sub(e.lastOutput) < 2*time.Second && (e.keyRequested.IsZero() || now.Sub(e.keyRequested) < 3*time.Second) {
 				e.frames += len(out)
 				if elapsed := now.Sub(e.lastReport); elapsed >= 5*time.Second {

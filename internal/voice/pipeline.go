@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/native"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
@@ -68,6 +69,8 @@ type Pipeline struct {
 	monitor                         *activeRun
 	closed                          bool
 	sendMu                          sync.Mutex
+	streamOpusMu                    sync.Mutex
+	streamOpusBuf                   *native.Buffer
 	captureRunning, playbackRunning bool
 	captureErrors, playbackErrors   uint64
 	// speakingPubMu serializes speaking callback invocations so updates never reorder.

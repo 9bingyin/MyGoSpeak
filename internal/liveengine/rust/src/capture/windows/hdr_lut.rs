@@ -244,13 +244,17 @@ pub(super) fn read_staging_to_bgra(
     h: usize,
     fmt: DXGI_FORMAT,
     lut: &F16SrgbLut,
-) -> Result<Vec<u8>, LiveError> {
+    bgra: &mut Vec<u8>,
+) -> Result<(), LiveError> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: staging texture was created with D3D11_USAGE_STAGING | D3D11_CPU_ACCESS_READ.
     unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }?;
 
     let pitch = mapped.RowPitch as usize;
-    let mut bgra = vec![0u8; w * h * 4];
+    let total = w * h * 4;
+    if bgra.len() != total {
+        bgra.resize(total, 0);
+    }
 
     if fmt == DXGI_FORMAT_R16G16B16A16_FLOAT {
         // RGBA16F linear (HDR scRGB or Win11 ACM GS_CS_SRGB_16F) -> BGRA8 sRGB via LUT.
@@ -274,15 +278,21 @@ pub(super) fn read_staging_to_bgra(
             }
         }
     } else if fmt == DXGI_FORMAT_B8G8R8A8_UNORM || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
-        for row in 0..h {
-            // SAFETY: pitch >= w * 4 for BGRA8 staging texture.
-            let src_row = unsafe {
-                std::slice::from_raw_parts((mapped.pData as *const u8).add(row * pitch), w * 4)
-            };
-            let dst_row = &mut bgra[row * w * 4..(row + 1) * w * 4];
-            dst_row.copy_from_slice(src_row);
-            for px in dst_row.as_chunks_mut::<4>().0 {
-                px[3] = 255;
+        let row_bytes = w * 4;
+        if pitch == row_bytes {
+            // SAFETY: pitch == w * 4 and mapped covers h rows.
+            let src = unsafe { std::slice::from_raw_parts(mapped.pData as *const u8, total) };
+            bgra.copy_from_slice(src);
+        } else {
+            for row in 0..h {
+                // SAFETY: pitch >= w * 4 for BGRA8 staging texture.
+                let src_row = unsafe {
+                    std::slice::from_raw_parts(
+                        (mapped.pData as *const u8).add(row * pitch),
+                        row_bytes,
+                    )
+                };
+                bgra[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(src_row);
             }
         }
     } else {
@@ -296,7 +306,7 @@ pub(super) fn read_staging_to_bgra(
 
     // SAFETY: paired with Map above.
     unsafe { ctx.Unmap(staging, 0) };
-    Ok(bgra)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -130,7 +130,7 @@ func (w *Window) renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]
 	})
 	stage.Children(func() {
 		source := func() ui.ImageSource { return photo.thumbnail }
-		if photo.original != nil {
+		if photo.hasOriginal() {
 			longest := max(photo.size.X, photo.size.Y)
 			c := ui.Current()
 			bitmap := ui.NewAsync(func() int {
@@ -142,7 +142,14 @@ func (w *Window) renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				return ui.DecodeBitmapScaled(photo.original, side)
+				raw, err := photo.readOriginal()
+				if err != nil {
+					return nil, err
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return ui.DecodeBitmapScaled(raw, side)
 			})
 			source = func() ui.ImageSource { return bitmap.Get() }
 		}

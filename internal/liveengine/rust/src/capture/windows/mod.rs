@@ -161,6 +161,20 @@ impl RawCapture for WindowsCapture {
             .map_err(|_| LiveError::LockPoisoned("capture"))?;
         Ok(g.info.clone())
     }
+
+    fn recycle(&self, data: Vec<u8>) {
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        let Some(active) = g.active.as_mut() else {
+            return;
+        };
+        match &mut active.backend {
+            WinBackend::Dxgi(d) => d.recycle_bgra(data),
+            WinBackend::Wgc(w) => w.recycle_bgra(data),
+            WinBackend::Camera(_) => {}
+        }
+    }
 }
 
 fn recover_screen(

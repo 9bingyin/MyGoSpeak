@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/native"
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
@@ -82,14 +83,16 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	// BGRA=(246, 249, 240, 255) -> RGB=(240, 249, 246). BT.709 limited-range Y should be ~225.
 	bgraPixel := []byte{246, 249, 240, 255}
 	w, h := 321, 181
-	bgra := bytes.Repeat(bgraPixel, w*h)
+	bgraBuf := native.NewBuffer(w * h * 4)
+	copy(bgraBuf.Bytes(), bytes.Repeat(bgraPixel, w*h))
 
-	yuv, err := eng.ConvertBGRAToI420(w, h, w*4, bgra, 0)
+	yuvBuf := native.NewBuffer((w + 1) * (h + 1) * 3 / 2)
+	yuv, err := eng.ConvertBGRAToI420(w, h, w*4, bgraBuf, w*h*4, 0, yuvBuf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if yuv.Width%2 != 0 || yuv.Height%2 != 0 {
-		t.Fatalf("ConvertBGRAToI420 returned odd size %dx%d", yuv.Width, yuv.Height)
+	if !yuv.HasFrame || yuv.Width%2 != 0 || yuv.Height%2 != 0 {
+		t.Fatalf("ConvertBGRAToI420 returned odd/empty size %+v", yuv)
 	}
 
 	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
@@ -116,36 +119,51 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 
 	pktzr := newVideoPacketizer(H264)
 	reasm := newVideoReassembler(H264)
-	var decoded []liveengine.YUVFrame
-	var input encoderInput
+	outEncBuf := native.NewBuffer(initialEncodedBufBytes)
+	inDecBuf := native.NewBuffer(256 * 1024)
+	outDecBuf := native.NewBuffer(yuvBuf.Len())
+	var lastInfo liveengine.YUVFrameInfo
+	var lastY []byte
 	for i := range 5 {
 		yuv.PTSUs = int64(i) * 33333
-		pkts, err := input.encode(enc, yuv, i == 0)
+		batch, err := enc.EncodeI420(yuv.Width, yuv.Height, yuvBuf, yuv.PTSUs, i == 0, outEncBuf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, ep := range pkts {
-			for _, rp := range pktzr.packetize(ep.Data, ep.PTSUs) {
+		rawPkts := outEncBuf.Bytes()
+		for _, ep := range batch.Packets {
+			pktData := rawPkts[ep.Offset : ep.Offset+ep.Size]
+			for _, rp := range pktzr.packetize(pktData, ep.PTSUs) {
 				frames, _ := reasm.push(rp, time.Now())
 				for _, af := range frames {
-					out, err := dec.Decode(af.data, af.ptsUs)
+					if inDecBuf.Len() < len(af.data) {
+						inDecBuf = native.NewBuffer(len(af.data))
+					}
+					copy(inDecBuf.Bytes(), af.data)
+					info, err := dec.Decode(inDecBuf, len(af.data), af.ptsUs, outDecBuf)
 					if err != nil {
 						t.Fatal(err)
 					}
-					decoded = append(decoded, out...)
+					for info.HasFrame {
+						lastInfo = info
+						lastY = append(lastY[:0], outDecBuf.Bytes()[:info.YLen]...)
+						info, err = dec.Drain(outDecBuf)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
 				}
 			}
 		}
 	}
-	if len(decoded) == 0 {
+	if !lastInfo.HasFrame {
 		t.Fatal("no decoded frames received after RTP round-trip")
 	}
-	last := decoded[len(decoded)-1]
-	if last.Width != yuv.Width || last.Height != yuv.Height {
-		t.Fatalf("decoded size %dx%d, want %dx%d", last.Width, last.Height, yuv.Width, yuv.Height)
+	if lastInfo.Width != yuv.Width || lastInfo.Height != yuv.Height {
+		t.Fatalf("decoded size %dx%d, want %dx%d", lastInfo.Width, lastInfo.Height, yuv.Width, yuv.Height)
 	}
 	// Check center pixel Y luma (BT.709 limited range for RGB(240,249,246) is ~228; linear-darkened would be ~212).
-	centerY := last.Y[(last.Height/2)*last.YStride+(last.Width/2)]
+	centerY := lastY[(lastInfo.Height/2)*lastInfo.YStride+(lastInfo.Width/2)]
 	if centerY < 220 || centerY > 235 {
 		t.Fatalf("unexpected decoded luma Y=%d for sRGB(240,249,246), want ~228", centerY)
 	}
@@ -161,7 +179,9 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
-	f, err := eng.ConvertBGRAToI420(320, 180, 320*4, make([]byte, 320*180*4), 0)
+	bgraBuf := native.NewBuffer(320 * 180 * 4)
+	yuvBuf := native.NewBuffer(320 * 180 * 3 / 2)
+	f, err := eng.ConvertBGRAToI420(320, 180, 320*4, bgraBuf, bgraBuf.Len(), 0, yuvBuf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +191,7 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 	}
 	defer enc.close()
 	for range 2 {
-		packets, err := enc.encode(f, false)
+		packets, err := enc.encode(f, yuvBuf, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +228,9 @@ func TestH264KeyframeOnRequest(t *testing.T) {
 	}
 	defer func() { _ = enc.Close() }()
 
-	bgra := make([]byte, 320*180*4)
+	bgraBuf := native.NewBuffer(320 * 180 * 4)
+	bgra := bgraBuf.Bytes()
+	outBuf := native.NewBuffer(initialEncodedBufBytes)
 	keyframes := 0
 	for i := range 10 {
 		// Vary frame brightness slightly so encoder produces non-empty slices.
@@ -219,13 +241,14 @@ func TestH264KeyframeOnRequest(t *testing.T) {
 			bgra[j+3] = 255
 		}
 		force := i == 0 || i == 4
-		pkts, err := enc.EncodeBGRA(320, 180, 320*4, bgra, int64(i)*33333, force)
+		batch, err := enc.EncodeBGRA(320, 180, 320*4, bgraBuf, len(bgra), int64(i)*33333, force, outBuf)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, p := range pkts {
+		raw := outBuf.Bytes()
+		for _, p := range batch.Packets {
 			var sps, pps, idr int
-			for nal := range bytes.SplitSeq(p.Data, []byte{0, 0, 1}) {
+			for nal := range bytes.SplitSeq(raw[p.Offset:p.Offset+p.Size], []byte{0, 0, 1}) {
 				if len(nal) == 0 {
 					continue
 				}
@@ -332,48 +355,83 @@ func TestVideoDynamicResize(t *testing.T) {
 	defer func() { _ = dec.Close() }()
 
 	sizes := [][2]int{{321, 181}, {322, 182}, {321, 182}, {320, 180}, {160, 160}, {240, 320}}
+	outEncBuf := native.NewBuffer(1)
+	inDecBuf := native.NewBuffer(256 * 1024)
+	outDecBuf := native.NewBuffer(1)
 	for idx, sz := range sizes {
-		bgra := bytes.Repeat([]byte{200, 180, 160, 255}, sz[0]*sz[1])
-		f, err := eng.ConvertBGRAToI420(sz[0], sz[1], sz[0]*4, bgra, 0)
+		bgraBuf := native.NewBuffer(sz[0] * sz[1] * 4)
+		copy(bgraBuf.Bytes(), bytes.Repeat([]byte{200, 180, 160, 255}, sz[0]*sz[1]))
+		yuvBuf := native.NewBuffer(1)
+		f, err := eng.ConvertBGRAToI420(sz[0], sz[1], sz[0]*4, bgraBuf, bgraBuf.Len(), 0, yuvBuf)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !f.HasFrame && f.RequiredBytes > 0 {
+			yuvBuf = native.NewBuffer(f.RequiredBytes)
+			f, err = eng.ConvertBGRAToI420(sz[0], sz[1], sz[0]*4, bgraBuf, bgraBuf.Len(), 0, yuvBuf)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		f.PTSUs = int64(idx) * 33333
-		pkts, err := new(encoderInput).encode(enc, f, true)
+		batch, err := enc.EncodeI420(f.Width, f.Height, yuvBuf, f.PTSUs, true, outEncBuf)
 		if err != nil {
 			t.Fatalf("resize %v encode failed: %v", sz, err)
 		}
-		if len(pkts) == 0 {
+		if batch.RequiredBytes > 0 {
+			outEncBuf = growBuffer(outEncBuf, batch.RequiredBytes)
+			batch, err = enc.Drain(outEncBuf)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(batch.Packets) == 0 {
 			t.Fatalf("resize %v produced no packets", sz)
 		}
-		frames, err := dec.Decode(pkts[0].Data, pkts[0].PTSUs)
+		pkt0 := outEncBuf.Bytes()[batch.Packets[0].Offset : batch.Packets[0].Offset+batch.Packets[0].Size]
+		if inDecBuf.Len() < len(pkt0) {
+			inDecBuf = native.NewBuffer(len(pkt0))
+		}
+		copy(inDecBuf.Bytes(), pkt0)
+		decoded, err := dec.Decode(inDecBuf, len(pkt0), batch.Packets[0].PTSUs, outDecBuf)
 		if err != nil {
 			t.Fatalf("resize %v decode failed: %v", sz, err)
 		}
-		if len(frames) == 0 {
+		if !decoded.HasFrame && decoded.RequiredBytes > 0 {
+			outDecBuf = native.NewBuffer(decoded.RequiredBytes)
+			decoded, err = dec.Drain(outDecBuf)
+			if err != nil {
+				t.Fatalf("resize %v drain failed: %v", sz, err)
+			}
+		}
+		if !decoded.HasFrame {
 			t.Fatalf("resize %v produced no decoded frame", sz)
 		}
-		if frames[0].Width != f.Width || frames[0].Height != f.Height || frames[0].Width%2 != 0 || frames[0].Height%2 != 0 {
-			t.Fatalf("resize %v decoded incorrect frame %dx%d", sz, frames[0].Width, frames[0].Height)
+		if decoded.Width != f.Width || decoded.Height != f.Height || decoded.Width%2 != 0 || decoded.Height%2 != 0 {
+			t.Fatalf("resize %v decoded incorrect frame %dx%d", sz, decoded.Width, decoded.Height)
 		}
 	}
 }
 
 func TestYUVBinaryRoundTrip(t *testing.T) {
-	in := liveengine.YUVFrame{
+	in := liveengine.YUVFrameInfo{
+		HasFrame:  true,
 		Format:    "nv12",
 		Width:     4,
 		Height:    2,
-		Y:         []byte{10, 20, 30, 40, 50, 60, 70, 80},
-		U:         []byte{128, 129, 130, 131},
 		YStride:   4,
 		UStride:   4,
+		YLen:      8,
+		ULen:      4,
 		Matrix:    "bt709",
 		FullRange: false,
 		PTSUs:     1234567,
 	}
+	y := []byte{10, 20, 30, 40, 50, 60, 70, 80}
+	u := []byte{128, 129, 130, 131}
+	pixels := append(append([]byte(nil), y...), u...)
 	var buf bytes.Buffer
-	if err := newIPCWriter(&buf).sendYUV(in); err != nil {
+	if err := newIPCWriter(&buf).sendYUVInfo(in, pixels, 0); err != nil {
 		t.Fatal(err)
 	}
 	kind, raw, err := newIPCReader(&buf).recv()
@@ -387,11 +445,11 @@ func TestYUVBinaryRoundTrip(t *testing.T) {
 	if out.Format != "nv12" || out.Matrix != "bt709" || out.FullRange || out.PTSUs != in.PTSUs {
 		t.Fatalf("metadata mismatch: %+v pts=%d", out, out.PTSUs)
 	}
-	if !bytes.Equal(out.Planes[0], in.Y) || !bytes.Equal(out.Planes[1], in.U) {
+	if !bytes.Equal(out.Planes[0], y) || !bytes.Equal(out.Planes[1], u) {
 		t.Fatal("plane bytes mismatch")
 	}
 	in.UStride = 2
-	if err := newIPCWriter(&buf).sendYUV(in); err != nil {
+	if err := newIPCWriter(&buf).sendYUVInfo(in, pixels, 0); err != nil {
 		t.Fatal(err)
 	}
 	_, raw, err = newIPCReader(&buf).recv()
@@ -403,12 +461,171 @@ func TestYUVBinaryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNV12RejectsOddChromaStride(t *testing.T) {
+	var buf bytes.Buffer
+	info := liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2, YStride: 2, UStride: 3, YLen: 4, ULen: 3}
+	if err := newIPCWriter(&buf).sendYUVInfo(info, make([]byte, 7), 0); err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := newIPCReader(&buf).recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = decodeYUVPayload(payload); err == nil {
+		t.Fatal("accepted odd NV12 chroma stride")
+	}
+}
+
+func TestSlotGrowthDuringResize(t *testing.T) {
+	var pool yuvSlotPool
+	var changes, capacity int
+	for w := 1280; w < 1480; w += 2 {
+		slot := pool.get(w * 720 * 3 / 2)
+		if slot.buf.Len() != capacity {
+			changes++
+			capacity = slot.buf.Len()
+		}
+		if capacity < w*720*3/2 {
+			t.Fatal("undersized buffer")
+		}
+		slot.release()
+	}
+	if changes > 3 {
+		t.Fatalf("100 small resizes allocated %d buffers", changes)
+	}
+}
+
+func TestShmTripleBufferRoundTrip(t *testing.T) {
+	reader, err := createShmRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.unlink()
+	writer, err := openShmRing(reader.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Session
+	d.attachShm(reader)
+	info := liveengine.YUVFrameInfo{
+		HasFrame: true, Format: "i420", Matrix: "bt709",
+		Width: 4, Height: 2, YStride: 4, UStride: 2, VStride: 2, YLen: 8, ULen: 2, VLen: 2,
+	}
+	if reader.WriteInfo(info, make([]byte, 12)) || writer.sent.Load() != 0 {
+		t.Fatal("reader must not publish frames or change the producer sequence")
+	}
+	for i := range 5 {
+		pix := []byte{byte(i + 1), 2, 3, 4, 5, 6, 7, 8, 128, 128, 128, 128}
+		if !writer.WriteInfo(info, pix) {
+			t.Fatalf("frame %d write failed", i)
+		}
+		var got byte
+		if !d.ConsumeFrame(func(f *Frame) { got = f.Planes[0][0] }) || got != byte(i+1) {
+			t.Fatalf("frame %d got=%d, want %d", i, got, i+1)
+		}
+		if d.ConsumeFrame(func(*Frame) {}) {
+			t.Fatalf("frame %d consumed twice", i)
+		}
+	}
+	if d.FrameBytes() != 12*shmSlotCount {
+		t.Fatalf("FrameBytes=%d, want %d", d.FrameBytes(), 12*shmSlotCount)
+	}
+	d.detachShm(reader)
+	d.ClearFrames()
+}
+
+func TestSharedAndPipeFramesStayOrdered(t *testing.T) {
+	reader, err := createShmRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.unlink()
+	writer, err := openShmRing(reader.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Session
+	d.attachShm(reader)
+	info := liveengine.YUVFrameInfo{HasFrame: true, Width: 2, Height: 2, YStride: 2, UStride: 1, VStride: 1, YLen: 4, ULen: 1, VLen: 1}
+	pixels := []byte{0, 0, 0, 0, 128, 128}
+	shared := func(n byte) {
+		pixels[0] = n
+		if !writer.WriteInfo(info, pixels) {
+			t.Fatal("shared write failed")
+		}
+	}
+	pipe := func(n byte) []byte {
+		var buf bytes.Buffer
+		pixels[0] = n
+		oversize := liveengine.YUVFrameInfo{HasFrame: true, YLen: shmSlotCap}
+		if writer.WriteInfo(oversize, pixels) {
+			t.Fatal("oversized frame did not fall back")
+		}
+		if err := newIPCWriter(&buf).sendYUVInfo(info, pixels, writer.sent.Load()); err != nil {
+			t.Fatal(err)
+		}
+		_, payload, err := newIPCReader(&buf).recv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	consume := func(want byte) {
+		t.Helper()
+		var got byte
+		ok := d.ConsumeFrame(func(f *Frame) { got = f.Planes[0][0] })
+		if ok != (want != 0) || got != want {
+			t.Errorf("got %d (new=%t), want %d", got, ok, want)
+		}
+	}
+	checkSpare := func(payload []byte) {
+		t.Helper()
+		spare := d.spare.Swap(nil)
+		if spare == nil || len(spare.payload) == 0 || &spare.payload[0] != &payload[0] {
+			t.Error("discarded pipe buffer was not recycled")
+		}
+	}
+	first := pipe(1)
+	if err := d.queueFrame(first); err != nil {
+		t.Fatal(err)
+	}
+	shared(2)
+	consume(2)
+	checkSpare(first)
+	consume(0)
+	shared(3)
+	if err := d.queueFrame(pipe(4)); err != nil {
+		t.Fatal(err)
+	}
+	consume(4)
+	consume(0)
+	delayed := pipe(5)
+	shared(6)
+	consume(6)
+	if err := d.queueFrame(delayed); err != nil {
+		t.Fatal(err)
+	}
+	consume(0)
+	checkSpare(delayed)
+	shared(7)
+	delayed = pipe(8)
+	d.ClearFrames()
+	consume(0)
+	if err := d.queueFrame(delayed); err != nil {
+		t.Fatal(err)
+	}
+	consume(0)
+	shared(9)
+	consume(9)
+}
+
 func TestDisplayReusesOnlyReplacedFrames(t *testing.T) {
 	var wire bytes.Buffer
 	w := newIPCWriter(&wire)
 	for i := range 3 {
-		f := liveengine.YUVFrame{Width: 2, Height: 2, YStride: 2, UStride: 1, VStride: 1, Y: []byte{byte(i), 0, 0, 0}, U: []byte{128}, V: []byte{128}}
-		if err := w.sendYUV(f); err != nil {
+		info := liveengine.YUVFrameInfo{HasFrame: true, Width: 2, Height: 2, YStride: 2, UStride: 1, VStride: 1, YLen: 4, ULen: 1, VLen: 1}
+		pix := []byte{byte(i), 0, 0, 0, 128, 128}
+		if err := w.sendYUVInfo(info, pix, 0); err != nil {
 			t.Fatal(err)
 		}
 	}

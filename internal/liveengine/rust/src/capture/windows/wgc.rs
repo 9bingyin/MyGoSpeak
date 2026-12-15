@@ -30,6 +30,7 @@ use super::{BgraFrame, LiveError};
 
 struct WgcSharedState {
     latest: Option<(usize, usize, Vec<u8>, String)>,
+    spare: Vec<u8>,
 
     closed: bool,
     err: Option<String>,
@@ -127,6 +128,7 @@ impl WgcCapture {
         let state = Arc::new((
             Mutex::new(WgcSharedState {
                 latest: None,
+                spare: Vec::new(),
 
                 closed: false,
                 err: None,
@@ -221,6 +223,12 @@ impl WgcCapture {
                         let dev = wgc.dev.clone();
                         let cw = (content_size.Width as usize).min(desc.Width as usize);
                         let ch = (content_size.Height as usize).min(desc.Height as usize);
+                        let mut bgra = cb_state
+                            .0
+                            .lock()
+                            .ok()
+                            .map(|mut g| std::mem::take(&mut g.spare))
+                            .unwrap_or_default();
                         let result = ensure_staging_texture(
                             &dev,
                             &mut wgc.staging,
@@ -232,19 +240,34 @@ impl WgcCapture {
                             // SAFETY: staging matches the source texture, which is still live;
                             // the mutex gives exclusive access to the immediate context.
                             unsafe { wgc.ctx.CopyResource(&staging, &tex) };
-                            read_staging_to_bgra(&wgc.ctx, &staging, cw, ch, desc.Format, &cb_lut)
+                            read_staging_to_bgra(
+                                &wgc.ctx,
+                                &staging,
+                                cw,
+                                ch,
+                                desc.Format,
+                                &cb_lut,
+                                &mut bgra,
+                            )
                         });
                         if let Ok(mut g) = cb_state.0.lock() {
                             match result {
-                                Ok(bgra) => {
+                                Ok(()) => {
                                     let tag = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                                         format!("wgc-16f-hdr({sdr_white_nits:.0}nits)->srgb")
                                     } else {
                                         "wgc-bgra".to_string()
                                     };
-                                    g.latest = Some((cw, ch, bgra, tag));
+                                    if let Some((_, _, old, _)) =
+                                        g.latest.replace((cw, ch, bgra, tag))
+                                    {
+                                        g.spare = old;
+                                    }
                                 }
-                                Err(err) => g.err = Some(err.to_string()),
+                                Err(err) => {
+                                    g.spare = bgra;
+                                    g.err = Some(err.to_string());
+                                }
                             }
                             cb_state.1.notify_one();
                         }
@@ -288,6 +311,12 @@ impl WgcCapture {
             start: Instant::now(),
             info,
         })
+    }
+
+    pub(super) fn recycle_bgra(&self, buf: Vec<u8>) {
+        if let Ok(mut g) = self.state.0.lock() {
+            g.spare = buf;
+        }
     }
 
     pub(super) fn next_frame(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, LiveError> {

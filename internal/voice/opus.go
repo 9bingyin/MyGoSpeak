@@ -41,6 +41,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 	var hasSession bool
 	var pkt tsclient.VoicePacket
 	var writeFailed bool
+	opusBuf := native.NewBuffer(audioengine.MaxRecvOpusBytes)
 
 	for {
 		if err := rx.Read(ctx, &pkt); err != nil {
@@ -68,7 +69,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 		}
 		trackKey := speakerTrackKey(pkt.ClientID, pkt.Whisper)
 
-		if len(pkt.Data) != 0 && pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
+		if len(pkt.Data) > opusBuf.Len() || len(pkt.Data) != 0 && pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
 			continue
 		}
 		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
@@ -78,7 +79,8 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 				gain = audioengine.SpeakerGain{Volume: 1}
 			}
 			p.mu.Unlock()
-			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, pkt.Data)
+			n := copy(opusBuf.Bytes(), pkt.Data)
+			err := p.engine.WriteSpeakerOpus(trackKey, pkt.Seq, arrivalUs, gain, opusBuf, n)
 			if err != nil && !writeFailed {
 				p.emitError(err)
 			}
@@ -176,7 +178,17 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 // Stream tracks use keys above the TeamSpeak client ID range. Playback shares
 // the output mixer and echo reference, never the microphone encoder.
 func (p *Pipeline) PlayStream(id uint64, seq uint16, arrival int64, gain float64, data []byte) error {
-	return p.engine.WriteSpeakerOpus(id, seq, arrival, audioengine.SpeakerGain{Volume: gain}, data)
+	if len(data) > audioengine.MaxRecvOpusBytes {
+		// Drop a malformed RTP packet without ending the whole stream.
+		return nil
+	}
+	p.streamOpusMu.Lock()
+	defer p.streamOpusMu.Unlock()
+	if p.streamOpusBuf == nil {
+		p.streamOpusBuf = native.NewBuffer(audioengine.MaxRecvOpusBytes)
+	}
+	n := copy(p.streamOpusBuf.Bytes(), data)
+	return p.engine.WriteSpeakerOpus(id, seq, arrival, audioengine.SpeakerGain{Volume: gain}, p.streamOpusBuf, n)
 }
 
 func (p *Pipeline) EndStream(id uint64) { _ = p.engine.RemoveSpeaker(id) }
