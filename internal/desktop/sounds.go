@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/audio"
-	_ "github.com/egoist/mygo/audio/mp3"
+	_ "github.com/egoist/mygo/audio/mp4"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
@@ -20,34 +20,34 @@ import (
 	"mygospeak/locales"
 )
 
-// Discord application sounds from 0b0t-org/discord-application-sounds, fda3dd9.
+// Discord MP3s: https://github.com/0b0t-org/discord-application-sounds/tree/fda3dd9
+// 44.1 kHz stereo 16-bit ALAC, fixed gain to -23 LUFS (EBU R128) then TPDF dither.
+// Pad clips shorter than 400 ms only for measurement.
 //
-//go:embed sounds/*.mp3
+//go:embed sounds/*.m4a
 var soundFiles embed.FS
 
-// Integrated LUFS of the decoded MP3s (EBU R128, padded to at least 400 ms).
 var soundList = []struct {
 	id    string
 	label func() string
-	lufs  float64
 }{
-	{"deafen", locales.Deafen, -17.8},
-	{"undeafen", locales.Undeafen, -16.6},
-	{"mute", locales.MuteMic, -15.4},
-	{"unmute", locales.UnmuteMic, -14.3},
-	{"reconnect", locales.VoiceConnect, -15.8},
-	{"disconnect", locales.VoiceDisconnect, -18.7},
-	{"user_join", locales.MemberJoined, -17.2},
-	{"user_leave", locales.MemberLeft, -17.8},
-	{"user_moved", locales.MoveChannel, -15.7},
-	{"message1", locales.NewMessage, -18.1},
-	{"mention1", locales.PokeReceived, -16.7},
-	{"camera_on", locales.CameraOn, -14.5},
-	{"camera_off", locales.CameraOff, -18.2},
-	{"stream_started", locales.StartStream, -16.0},
-	{"stream_ended", locales.EndStream, -17.0},
-	{"stream_user_joined", locales.ViewerJoined, -17.3},
-	{"stream_user_left", locales.ViewerLeft, -18.4},
+	{"deafen", locales.Deafen},
+	{"undeafen", locales.Undeafen},
+	{"mute", locales.MuteMic},
+	{"unmute", locales.UnmuteMic},
+	{"reconnect", locales.VoiceConnect},
+	{"disconnect", locales.VoiceDisconnect},
+	{"user_join", locales.MemberJoined},
+	{"user_leave", locales.MemberLeft},
+	{"user_moved", locales.MoveChannel},
+	{"message1", locales.NewMessage},
+	{"mention1", locales.PokeReceived},
+	{"camera_on", locales.CameraOn},
+	{"camera_off", locales.CameraOff},
+	{"stream_started", locales.StartStream},
+	{"stream_ended", locales.EndStream},
+	{"stream_user_joined", locales.ViewerJoined},
+	{"stream_user_left", locales.ViewerLeft},
 }
 
 var speechMessages = map[string]func(string) string{
@@ -78,7 +78,6 @@ type soundEffects struct {
 	lastTime       time.Time
 	request        uint64
 	player         *audio.Player
-	gain           float64
 }
 
 func (fx *soundEffects) notify(id string) {
@@ -105,7 +104,7 @@ func (fx *soundEffects) event(id, name string) {
 }
 
 func decodeSound(id string) (*audio.Sound, error) {
-	data, err := soundFiles.ReadFile("sounds/" + id + ".mp3")
+	data, err := soundFiles.ReadFile("sounds/" + id + ".m4a")
 	if err != nil {
 		return nil, err
 	}
@@ -117,7 +116,7 @@ func (fx *soundEffects) updateVolume() {
 		fx.stopSpeech()
 	}
 	if fx.player != nil {
-		fx.player.SetVolume(fx.gain * fx.volume.Peek() / 100)
+		fx.player.SetVolume(fx.volume.Peek() / 100)
 	}
 }
 
@@ -140,13 +139,6 @@ func (w *Window) playSound(id string) {
 			}
 			if fx.player != nil {
 				fx.player.Stop()
-			}
-			fx.gain = 1
-			for _, effect := range soundList {
-				if effect.id == id {
-					fx.gain = linearGain(-23 - effect.lufs)
-					break
-				}
 			}
 			player := sound.NewPlayer()
 			fx.player = player
