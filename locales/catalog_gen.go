@@ -94,13 +94,25 @@ func (msgs Messages) AboutCopyInfo() string {
 	return Catalog.Format(msgs.locale, "aboutCopyInfo", nil)
 }
 
-// AboutLicenses says "开源组件与致谢"
+// AboutCredits says "开源组件与致谢"
+// in the language the app shows.
+func AboutCredits() string {
+	return i18n.Say(func(l string) string { return In(l).AboutCredits() })
+}
+
+// AboutCredits says "开源组件与致谢"
+// in the language of msgs.
+func (msgs Messages) AboutCredits() string {
+	return Catalog.Format(msgs.locale, "aboutCredits", nil)
+}
+
+// AboutLicenses says "开源许可"
 // in the language the app shows.
 func AboutLicenses() string {
 	return i18n.Say(func(l string) string { return In(l).AboutLicenses() })
 }
 
-// AboutLicenses says "开源组件与致谢"
+// AboutLicenses says "开源许可"
 // in the language of msgs.
 func (msgs Messages) AboutLicenses() string {
 	return Catalog.Format(msgs.locale, "aboutLicenses", nil)
@@ -140,6 +152,18 @@ func AboutOpenLogsFailed() string {
 // in the language of msgs.
 func (msgs Messages) AboutOpenLogsFailed() string {
 	return Catalog.Format(msgs.locale, "aboutOpenLogsFailed", nil)
+}
+
+// AboutOverview says "概览"
+// in the language the app shows.
+func AboutOverview() string {
+	return i18n.Say(func(l string) string { return In(l).AboutOverview() })
+}
+
+// AboutOverview says "概览"
+// in the language of msgs.
+func (msgs Messages) AboutOverview() string {
+	return Catalog.Format(msgs.locale, "aboutOverview", nil)
 }
 
 // AboutPlatform says "平台"
@@ -212,6 +236,18 @@ func AboutTagline() string {
 // in the language of msgs.
 func (msgs Messages) AboutTagline() string {
 	return Catalog.Format(msgs.locale, "aboutTagline", nil)
+}
+
+// AboutThirdParty says "第三方许可证"
+// in the language the app shows.
+func AboutThirdParty() string {
+	return i18n.Say(func(l string) string { return In(l).AboutThirdParty() })
+}
+
+// AboutThirdParty says "第三方许可证"
+// in the language of msgs.
+func (msgs Messages) AboutThirdParty() string {
+	return Catalog.Format(msgs.locale, "aboutThirdParty", nil)
 }
 
 // AboutVersion says "版本"

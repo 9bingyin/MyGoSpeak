@@ -1,6 +1,7 @@
 package desktop
 
 import (
+	_ "embed"
 	"fmt"
 	"runtime"
 	"runtime/debug"
@@ -29,9 +30,7 @@ var openSourceCredits = []openSourceCredit{
 	{name: "go-macos/screencapture", url: "https://github.com/go-macos/screencapture"},
 	{name: "Protobuf Go", url: "https://github.com/protocolbuffers/protobuf-go"},
 	{name: "cpal", url: "https://github.com/RustAudio/cpal"},
-	{name: "Opus", url: "https://opus-codec.org"},
 	{name: "opusic-sys", url: "https://github.com/DoumanAsh/opusic-sys"},
-	{name: "DeepFilterNet", url: "https://github.com/Rikorose/DeepFilterNet"},
 	{name: "dfn3_rs", url: "https://github.com/TanixLu/dfn3_rs"},
 	{name: "nnnoiseless", url: "https://github.com/jneem/nnnoiseless"},
 	{name: "sonora", url: "https://github.com/dignifiedquire/sonora"},
@@ -42,7 +41,6 @@ var openSourceCredits = []openSourceCredit{
 	{name: "objc2", url: "https://github.com/madsmtm/objc2"},
 	{name: "capture-system-or-process-audio", url: "https://github.com/s0d3s/capture-system-or-process-audio"},
 	{name: "windows-rs", url: "https://github.com/microsoft/windows-rs"},
-	{name: "FFmpeg", url: "https://ffmpeg.org"},
 	{name: "dav1d", url: "https://code.videolan.org/videolan/dav1d"},
 	{name: "SVT-AV1", url: "https://gitlab.com/AOMediaCodec/SVT-AV1"},
 	{name: "OpenH264", url: "https://github.com/cisco/openh264"},
@@ -128,8 +126,21 @@ func (w *Window) openLogsFolder() {
 }
 
 func (w *Window) renderAboutTab() {
+	section := ui.NewSignal(0)
+	ui.Row().Style(s.Padding(16, 24, 0, 24), s.NoShrink(true)).Children(func() {
+		ui.Segmented(section, locales.AboutOverview(), locales.AboutLicenses())
+	})
+	ui.DynamicOn(section.Get, func(index int) {
+		if index == 0 {
+			settingsPage(w.renderAboutOverview)
+		} else {
+			settingsPage(renderLicenses)
+		}
+	})
+}
+
+func (w *Window) renderAboutOverview() {
 	version := formatVersion(mygo.App.Version())
-	creditsOpen := ui.NewSignal(false)
 
 	// Brand hero card
 	ui.Column().Style(
@@ -217,27 +228,50 @@ func (w *Window) renderAboutTab() {
 		})
 	})
 
-	// Project links & open-source credits
 	settingsCard(locales.AboutLinks(), func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Wrap(true), s.Gap(18)).Children(func() {
 			ui.Link(locales.AboutRepository(), repoURL).Style(s.FontSize(13))
 			ui.Link(locales.AboutReportIssue(), repoIssuesURL).Style(s.FontSize(13))
 		})
+	})
+}
 
-		ui.Divider()
+var (
+	//go:embed licenses/DeepFilterNet-LICENSE.txt
+	deepFilterLicense string
+	//go:embed licenses/Opus-LICENSE.txt
+	opusLicense string
+	//go:embed licenses/COPYING.GPLv3
+	gpl3 string
+	//go:embed licenses/COPYING.LGPLv2.1
+	lgpl21 string
+)
 
-		ui.Collapsible(locales.AboutLicenses(), creditsOpen, func() {
-			ui.Box().Style(
-				s.Width(s.Fill),
-				s.Columns(s.Repeat(2, s.Fr(1))),
-				s.Gap(10),
-				s.Padding(6, 0, 2, 0),
-			).Children(func() {
-				for _, credit := range openSourceCredits {
-					ui.Link(credit.name, credit.url).Style(s.FontSize(13), s.FontWeight(s.Medium))
-				}
-			})
+func renderLicenses() {
+	settingsCard(locales.AboutThirdParty(), func() {
+		ui.Accordion(func() {
+			licenseItem("DeepFilterNet · MIT", "https://github.com/Rikorose/DeepFilterNet", deepFilterLicense)
+			licenseItem("Opus · BSD-3-Clause", "https://opus-codec.org", opusLicense)
+			if runtime.GOOS == "linux" {
+				licenseItem("FFmpeg · GPLv3", "https://ffmpeg.org", gpl3)
+			} else {
+				licenseItem("FFmpeg · LGPLv2.1", "https://ffmpeg.org", lgpl21)
+			}
 		}).Style(s.Width(s.Fill))
+	})
+	settingsCard(locales.AboutCredits(), func() {
+		ui.Box().Style(s.Width(s.Fill), s.Columns(s.Repeat(2, s.Fr(1))), s.Gap(10)).Children(func() {
+			for _, credit := range openSourceCredits {
+				ui.Link(credit.name, credit.url).Style(s.FontSize(13), s.FontWeight(s.Medium))
+			}
+		})
+	})
+}
+
+func licenseItem(title, url, text string) {
+	ui.AccordionItem(title, ui.NewSignal(false), func() {
+		ui.Link(url, url).Style(s.FontSize(13))
+		ui.Text(text).Selectable().Style(s.Width(s.Fill), s.FontSize(13), s.LineHeight(1.45))
 	})
 }
 

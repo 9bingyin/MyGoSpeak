@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -557,16 +558,43 @@ func TestWindowAboutPage(t *testing.T) {
 		t.Fatalf("unexpected opened URLs: %v", urls)
 	}
 
-	// Open-source credits collapsible starts collapsed and expands on click
-	if tester.HasText("DeepFilterNet") {
-		t.Fatal("expected open-source credits to start collapsed")
-	}
-	if err := tester.Click("开源组件与致谢"); err != nil {
+	if err := tester.Click("开源许可"); err != nil {
 		t.Fatal(err)
 	}
 	flush()
-	if !tester.HasText("DeepFilterNet") || !tester.HasText("teamspeak-go") || !tester.HasText("FFmpeg") {
-		t.Fatal("expected open-source credits to expand on click")
+	if !tester.HasText("teamspeak-go") || tester.HasText("复制信息") {
+		t.Fatal("expected credits to replace the overview")
+	}
+	ffmpeg, license := "FFmpeg · LGPLv2.1", lgpl21
+	if runtime.GOOS == "linux" {
+		ffmpeg, license = "FFmpeg · GPLv3", gpl3
+	}
+	for _, item := range []struct{ title, text string }{
+		{"DeepFilterNet · MIT", deepFilterLicense},
+		{"Opus · BSD-3-Clause", opusLicense},
+		{ffmpeg, license},
+	} {
+		if err := tester.Click(item.title); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+		if !tester.HasExactText(item.text) {
+			t.Fatalf("missing full license for %s", item.title)
+		}
+		if err := tester.Click(item.title); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+	}
+	if len(tester.OpenedURLs()) != len(urls) {
+		t.Fatal("reading licenses should not open a browser")
+	}
+	if err := tester.Click("概览"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !tester.HasText("复制信息") {
+		t.Fatal("expected to return to the overview")
 	}
 	if untracked := tester.Untracked(); len(untracked) > 0 {
 		t.Fatalf("unexpected untracked signal reads on about tab: %v", untracked)

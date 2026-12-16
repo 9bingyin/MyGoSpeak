@@ -11,6 +11,7 @@
 let
   inherit (stdenv.hostPlatform) isLinux isWindows isDarwin;
   linux = callPackage ./linux-compat.nix { };
+  licenseFile = if isLinux then "COPYING.GPLv3" else "COPYING.LGPLv2.1";
   libs =
     (ffmpeg-headless.override (
       lib.optionalAttrs isLinux {
@@ -114,10 +115,10 @@ symlinkJoin {
   nativeBuildInputs = lib.optional isLinux patchelf ++ lib.optional isDarwin buildPackages.cctools;
   dontFixup = true;
   postBuild = ''
+    # The client displays the bundled FFmpeg license in About.
+    cmp ${libs.src}/${licenseFile} ${../internal/desktop/licenses + "/${licenseFile}"}
     dest="$out/share/mygospeak"
-    install -Dm644 ${libs.src}/COPYING.${
-      if isLinux then "GPLv3" else "LGPLv2.1"
-    } "$dest/FFmpeg-LICENSE.txt"
+    mkdir -p "$dest"
   ''
   + lib.optionalString isWindows ''
     install -m755 "$out"/bin/*.dll "$dest/"

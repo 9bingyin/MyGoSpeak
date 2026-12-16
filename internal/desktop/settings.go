@@ -268,34 +268,40 @@ func (w *Window) renderSettingsContent() {
 				w.renderDebugTab()
 				return
 			}
-			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(22, 24, 30, 24)).Children(func() {
-					ui.Column().Style(s.Width(s.Fill), s.MaxWidth(700), s.Gap(18)).Children(func() {
-						switch tab {
-						case settingsTabAccount:
-							w.renderAccountTab()
-						case settingsTabIdentity:
-							w.renderIdentityTab()
-						case settingsTabPrivacy:
-							renderSettingsSwitchRow(locales.ShareVersion(),
-								locales.ShareVersionHint(),
-								w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
-						case settingsTabLive:
-							w.renderLiveSettings()
-						case settingsTabSounds:
-							w.sounds.renderSettings()
-						case settingsTabAppearance:
-							w.renderSettingsAppearanceTab()
-						case settingsTabUpdates:
-							w.renderUpdatesTab()
-						case settingsTabAbout:
-							w.renderAboutTab()
-						default:
-							w.renderSettingsVoiceTab()
-						}
-					})
-				})
+			if tab == settingsTabAbout {
+				w.renderAboutTab()
+				return
+			}
+			settingsPage(func() {
+				switch tab {
+				case settingsTabAccount:
+					w.renderAccountTab()
+				case settingsTabIdentity:
+					w.renderIdentityTab()
+				case settingsTabPrivacy:
+					renderSettingsSwitchRow(locales.ShareVersion(),
+						locales.ShareVersionHint(),
+						w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
+				case settingsTabLive:
+					w.renderLiveSettings()
+				case settingsTabSounds:
+					w.sounds.renderSettings()
+				case settingsTabAppearance:
+					w.renderSettingsAppearanceTab()
+				case settingsTabUpdates:
+					w.renderUpdatesTab()
+				default:
+					w.renderSettingsVoiceTab()
+				}
 			})
+		})
+	})
+}
+
+func settingsPage(content func()) {
+	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(22, 24, 30, 24)).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(700), s.Gap(18)).Children(content)
 		})
 	})
 }
