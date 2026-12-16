@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -304,7 +306,7 @@ mod tests {
     fn windows_app_identity_survives_session_changes() -> Result<(), CaptureError> {
         let identity = ProcessIdentity {
             pid: 200,
-            generation: 134408381239876543,
+            generation: 134_408_381_239_876_543,
         };
         let app = CaptureTarget::application(
             identity,

@@ -63,11 +63,20 @@ pub struct Capture {
 }
 
 impl Capture {
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "gpu_store is only moved into Self on Windows"
+        )
+    )]
     pub fn open(
         cfg: CaptureConfig,
-        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_store: Arc<
-            GpuFrameStore,
-        >,
+        #[cfg_attr(
+            not(target_os = "windows"),
+            expect(unused_variables, reason = "gpu_store is only used on Windows")
+        )]
+        gpu_store: Arc<GpuFrameStore>,
     ) -> Result<Self, LiveError> {
         let max_height = cfg.max_height;
         let scaler = ffmpeg::Scaler::new()?;
@@ -89,7 +98,10 @@ impl Capture {
 impl VideoCapture for Capture {
     fn close(&self) -> Result<(), Error> {
         // Linux frames borrow storage from raw until conversion finishes.
-        let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *pending = None;
         Ok(self.raw.close()?)
     }

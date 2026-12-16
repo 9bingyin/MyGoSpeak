@@ -54,7 +54,10 @@ pub(super) struct Voice {
     events: Sender<Command>,
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "AVSpeechSynthesizer Objective-C bindings require unsafe"
+)]
 impl Voice {
     pub fn new(events: Sender<Command>) -> Self {
         // SAFETY: only the speech worker creates, uses and releases the synthesizer.
@@ -94,6 +97,7 @@ impl Voice {
         Ok(())
     }
 
+    #[expect(clippy::unnecessary_wraps, reason = "matches platform Voice interface")]
     pub fn start(&mut self, id: u64, text: &str, volume: f64) -> Result<(), Error> {
         autoreleasepool(|_| {
             let delegate = Delegate::alloc().set_ivars(Completion {

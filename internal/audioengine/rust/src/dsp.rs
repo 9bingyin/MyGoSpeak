@@ -82,7 +82,7 @@ mod tests {
         }
 
         // After silence, limiter gain recovers smoothly toward unity.
-        let mut quiet = [0.0f32; FRAME_SAMPLES * 20];
+        let mut quiet = vec![0.0f32; FRAME_SAMPLES * 20];
         limiter.process_in_place(&mut quiet);
         assert!(
             limiter.gain > 0.99,

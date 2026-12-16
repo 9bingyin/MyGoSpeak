@@ -56,10 +56,10 @@ pub enum Command {
 
 /// Runs the single-owner audio device controller thread managing CPAL streams.
 pub fn run_controller(
-    cmd_rx: Receiver<Command>,
-    mixer: SyncSender<MixerEvent>,
-    shared: Arc<SharedState>,
-    capture: Arc<Mutex<CapturePipeline>>,
+    cmd_rx: &Receiver<Command>,
+    mixer: &SyncSender<MixerEvent>,
+    shared: &Arc<SharedState>,
+    capture: &Mutex<CapturePipeline>,
 ) -> Result<(), AudioError> {
     let host = cpal::default_host();
     let mut playback_stream: Option<Stream> = None;
@@ -85,7 +85,7 @@ pub fn run_controller(
                 // Open the replacement stream before dropping the existing one so a bad device
                 // never kills an active working stream.
                 let res =
-                    open_playback_stream(&host, &device_id, Arc::clone(&shared), cons, ref_prod)
+                    open_playback_stream(&host, &device_id, Arc::clone(shared), cons, ref_prod)
                         .and_then(|new_stream| {
                             let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
                             mixer
@@ -99,7 +99,7 @@ pub fn run_controller(
             }
             Command::StopPlayback(reply) => {
                 drop(playback_stream.take());
-                let detach = cleanup_capture(&capture, |cap| {
+                let detach = cleanup_capture(capture, |cap| {
                     cap.detach_render_ref();
                     Ok(())
                 });
@@ -111,7 +111,7 @@ pub fn run_controller(
             Command::StartCapture { device_id, reply } => {
                 let rb = HeapRb::<f32>::new(CAPTURE_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let res = open_capture_stream(&host, &device_id, Arc::clone(&shared), prod)
+                let res = open_capture_stream(&host, &device_id, Arc::clone(shared), prod)
                     .and_then(|new_stream| {
                         let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
                         cap.attach_consumer(cons)?;
@@ -122,7 +122,7 @@ pub fn run_controller(
             }
             Command::StopCapture(reply) => {
                 drop(capture_stream.take());
-                let _ = reply.send(cleanup_capture(&capture, |cap| {
+                let _ = reply.send(cleanup_capture(capture, |cap| {
                     cap.detach_consumer();
                     Ok(())
                 }));
@@ -140,7 +140,7 @@ pub fn run_controller(
                 // preserves any active working capture without desynchronizing state.
                 let rb = HeapRb::new(APP_AUDIO_RING_SAMPLES);
                 let (prod, cons) = rb.split();
-                let wake = Arc::clone(&shared);
+                let wake = Arc::clone(shared);
                 let res = AppAudioCapture::start(&app_id, prod, move || {
                     if !wake.input_muted.load(Ordering::Relaxed) {
                         wake.notify_capture_ready();
@@ -160,15 +160,17 @@ pub fn run_controller(
                 let _ = reply.send(res);
             }
             Command::StopAppAudio(reply) => {
-                let _ = reply.send(stop_app_audio(&mut app_capture, &capture, &shared));
+                let _ = reply.send(stop_app_audio(&mut app_capture, capture, shared));
             }
         }
     }
 
-    let stop = stop_app_audio(&mut app_capture, &capture, &shared);
+    let stop = stop_app_audio(&mut app_capture, capture, shared);
     drop(capture_stream);
     drop(playback_stream);
-    let mut cap = capture.lock().unwrap_or_else(|err| err.into_inner());
+    let mut cap = capture
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     cap.detach_consumer();
     cap.detach_render_ref();
     stop
@@ -207,8 +209,7 @@ fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Option<Device>
     let id = dev.id().ok()?.to_string();
     let name = dev
         .description()
-        .map(|d| d.name().to_string())
-        .unwrap_or_else(|_| id.clone());
+        .map_or_else(|_| id.clone(), |d| d.name().to_string());
     let is_default = default_id.is_some_and(|def| def == id);
     Some(Device {
         id,
@@ -400,7 +401,7 @@ where
             frame[1] = T::from_sample(right);
             frame[2..].fill(T::from_sample(0.0));
         } else {
-            frame.fill(T::from_sample((left + right) * 0.5));
+            frame.fill(T::from_sample(f32::midpoint(left, right)));
         }
     };
     Ok(device.build_output_stream(

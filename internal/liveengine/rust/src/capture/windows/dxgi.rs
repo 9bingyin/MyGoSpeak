@@ -98,9 +98,9 @@ impl DxgiScreenCapture {
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
-                Some(&mut device),
+                Some(&raw mut device),
                 None,
-                Some(&mut ctx),
+                Some(&raw mut ctx),
             )?;
             let device = device.ok_or(LiveError::Invalid("D3D11 device is None"))?;
             let ctx = ctx.ok_or(LiveError::Invalid("D3D11 context is None"))?;
@@ -172,7 +172,7 @@ impl DxgiScreenCapture {
         // SAFETY: valid out pointers; ReleaseFrame paired on success.
         let hr = unsafe {
             self.dupl
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                .AcquireNextFrame(timeout_ms, &raw mut frame_info, &raw mut resource)
         };
 
         match hr {
@@ -184,7 +184,7 @@ impl DxgiScreenCapture {
                     let tex: ID3D11Texture2D = res.cast()?;
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     // SAFETY: valid texture.
-                    unsafe { tex.GetDesc(&mut desc) };
+                    unsafe { tex.GetDesc(&raw mut desc) };
                     if let Some(gpu_proc) = self.gpu_proc.as_mut() {
                         match gpu_proc.process(
                             &tex,

@@ -170,6 +170,11 @@ mod tests {
             Self(events)
         }
 
+        #[expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "matches platform Voice interface"
+        )]
         pub fn set_language(&mut self, _: &str) -> Result<(), Error> {
             Ok(())
         }
@@ -190,6 +195,11 @@ mod tests {
             }
         }
 
+        #[expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "matches platform Voice interface"
+        )]
         pub fn close(self) -> Result<(), Error> {
             Ok(())
         }

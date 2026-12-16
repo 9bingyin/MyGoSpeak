@@ -10,7 +10,7 @@ use crate::error::AudioError;
 
 const _: () = {
     assert!(app_audio_capture::SAMPLE_RATE == opus_codec::SAMPLE_RATE);
-    assert!(app_audio_capture::FRAME_SAMPLES == opus_codec::FRAME_SAMPLES);
+    assert!(app_audio_capture::FRAME_SAMPLES == FRAME_SAMPLES);
 };
 
 pub(crate) const APP_HANGOVER_FRAMES: usize = 5; // 5 * 20ms = 100ms tail to absorb app-capture jitter

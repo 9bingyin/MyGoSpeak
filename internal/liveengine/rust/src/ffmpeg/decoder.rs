@@ -1,4 +1,10 @@
-use super::{scale::yuv_frame_info, sys::*};
+use super::{
+    scale::yuv_frame_info,
+    sys::{
+        LeDecoder, LeYuvFrameMeta, c_err_string, le_decoder_close, le_decoder_decode_into,
+        le_decoder_drain_into, le_decoder_open,
+    },
+};
 use crate::{
     error::LiveError,
     mygo::{VideoDecoderConfig, YUVFrameInfo},
@@ -83,7 +89,7 @@ impl Decoder {
                 pts_us,
                 dst.as_mut_ptr(),
                 dst.len(),
-                &mut out,
+                &raw mut out,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -110,7 +116,7 @@ impl Decoder {
                 raw.0,
                 dst.as_mut_ptr(),
                 dst.len(),
-                &mut out,
+                &raw mut out,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )

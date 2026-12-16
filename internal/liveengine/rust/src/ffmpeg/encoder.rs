@@ -1,4 +1,12 @@
-use super::{scale::valid_plane, sys::*};
+#[cfg(target_os = "windows")]
+use super::sys::le_encoder_encode_d3d11_into;
+use super::{
+    scale::valid_plane,
+    sys::{
+        LeEncoder, LePacketMeta, c_err_string, le_encoder_close, le_encoder_drain_into,
+        le_encoder_encode_bgra_into, le_encoder_encode_yuv_into, le_encoder_open,
+    },
+};
 use crate::{
     PackedYuv,
     error::LiveError,
@@ -32,11 +40,20 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(
+            clippy::needless_pass_by_value,
+            reason = "gpu_store is only moved into Self on Windows"
+        )
+    )]
     pub fn open(
         cfg: VideoEncoderConfig,
-        #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] gpu_store: Arc<
-            GpuFrameStore,
-        >,
+        #[cfg_attr(
+            not(target_os = "windows"),
+            expect(unused_variables, reason = "gpu_store is only used on Windows")
+        )]
+        gpu_store: Arc<GpuFrameStore>,
     ) -> Result<Self, LiveError> {
         let codec = CString::new(cfg.codec).map_err(|_| LiveError::Invalid("invalid codec"))?;
         let backend =
@@ -117,7 +134,10 @@ impl Encoder {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors FFI frame encoding parameters"
+    )]
     pub fn encode_bgra(
         &self,
         width: i64,
@@ -154,9 +174,9 @@ impl Encoder {
                 i32::from(force_keyframe),
                 out.as_mut_ptr(),
                 out.len(),
-                &mut metas,
-                &mut count,
-                &mut required,
+                &raw mut metas,
+                &raw mut count,
+                &raw mut required,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -220,9 +240,9 @@ impl Encoder {
                 i32::from(force_keyframe),
                 out.as_mut_ptr(),
                 out.len(),
-                &mut metas,
-                &mut count,
-                &mut required,
+                &raw mut metas,
+                &raw mut count,
+                &raw mut required,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -230,7 +250,15 @@ impl Encoder {
         collect_batch(rc, metas, count, required, &err_buf)
     }
 
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    #[cfg_attr(
+        not(target_os = "windows"),
+        expect(
+            unused_variables,
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "Windows GPU encoding path uses self and returns errors"
+        )
+    )]
     pub fn encode_gpu(
         &self,
         gpu_frame_id: i64,
@@ -265,9 +293,9 @@ impl Encoder {
                     i32::from(force_keyframe),
                     out.as_mut_ptr(),
                     out.len(),
-                    &mut metas,
-                    &mut count,
-                    &mut required,
+                    &raw mut metas,
+                    &raw mut count,
+                    &raw mut required,
                     err_buf.as_mut_ptr(),
                     err_buf.len(),
                 )
@@ -301,9 +329,9 @@ impl Encoder {
                 raw.0,
                 out.as_mut_ptr(),
                 out.len(),
-                &mut metas,
-                &mut count,
-                &mut required,
+                &raw mut metas,
+                &raw mut count,
+                &raw mut required,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )

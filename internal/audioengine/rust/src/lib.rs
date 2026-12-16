@@ -1,12 +1,16 @@
+#![deny(unsafe_code)]
+
 #[allow(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
-    clippy::undocumented_unsafe_blocks,
-    clippy::redundant_clone,
     unreachable_patterns,
+    unused_lifetimes,
+    unused_qualifications,
+    nonstandard_style,
     clippy::all,
-    clippy::unwrap_used,
-    clippy::expect_used
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction
 )]
 mod mygo;
 
@@ -52,11 +56,11 @@ pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
 
 impl From<AudioError> for Error {
     fn from(err: AudioError) -> Self {
-        Error::other(err.to_string())
+        Self::other(err.to_string())
     }
 }
 
-impl From<device::Device> for mygo::Device {
+impl From<device::Device> for Device {
     fn from(src: device::Device) -> Self {
         Self {
             id: src.id,
@@ -65,7 +69,7 @@ impl From<device::Device> for mygo::Device {
         }
     }
 }
-impl From<app_audio_capture::AudioApp> for mygo::AudioApp {
+impl From<app_audio_capture::AudioApp> for AudioApp {
     fn from(src: app_audio_capture::AudioApp) -> Self {
         Self {
             pid: src.pid,
@@ -75,16 +79,16 @@ impl From<app_audio_capture::AudioApp> for mygo::AudioApp {
         }
     }
 }
-impl From<mygo::SpeakerGain> for state::SpeakerGain {
-    fn from(src: mygo::SpeakerGain) -> Self {
+impl From<SpeakerGain> for state::SpeakerGain {
+    fn from(src: SpeakerGain) -> Self {
         Self {
             volume: src.volume,
             level_key: src.level_key,
         }
     }
 }
-impl From<mygo::SpeakerLevel> for state::SpeakerLevel {
-    fn from(src: mygo::SpeakerLevel) -> Self {
+impl From<SpeakerLevel> for state::SpeakerLevel {
+    fn from(src: SpeakerLevel) -> Self {
         Self {
             level_key: src.level_key,
             gain_db: src.gain_db,
@@ -92,7 +96,7 @@ impl From<mygo::SpeakerLevel> for state::SpeakerLevel {
         }
     }
 }
-impl From<state::SpeakerLevel> for mygo::SpeakerLevel {
+impl From<state::SpeakerLevel> for SpeakerLevel {
     fn from(src: state::SpeakerLevel) -> Self {
         Self {
             level_key: src.level_key,
@@ -101,7 +105,7 @@ impl From<state::SpeakerLevel> for mygo::SpeakerLevel {
         }
     }
 }
-impl From<stats::Stats> for mygo::Stats {
+impl From<stats::Stats> for Stats {
     fn from(src: stats::Stats) -> Self {
         Self {
             rust_heap_bytes: src.rust_heap_bytes,
@@ -152,7 +156,7 @@ impl AudioEngine {
         let mix_shared = Arc::clone(&shared);
         let mix_handle = thread::Builder::new()
             .name("audioengine-mix".to_string())
-            .spawn(move || run_mixer_worker(mixer_rx, mix_shared))
+            .spawn(move || run_mixer_worker(&mixer_rx, &mix_shared))
             .map_err(AudioError::from)?;
 
         let ctl_shared = Arc::clone(&shared);
@@ -160,7 +164,7 @@ impl AudioEngine {
         let ctl_mixer = mixer.clone();
         let ctl_handle = thread::Builder::new()
             .name("audioengine-ctl".to_string())
-            .spawn(move || run_controller(cmd_rx, ctl_mixer, ctl_shared, ctl_capture))
+            .spawn(move || run_controller(&cmd_rx, &ctl_mixer, &ctl_shared, &ctl_capture))
             .map_err(AudioError::from)?;
 
         Ok(Self {
@@ -584,7 +588,7 @@ mod latency_tests {
     }
 
     fn summarize_us(name: &str, mut samples_us: Vec<f64>) {
-        samples_us.sort_by(|a, b| a.total_cmp(b));
+        samples_us.sort_by(f64::total_cmp);
         let n = samples_us.len();
         let p50 = samples_us[n * 50 / 100];
         let p95 = samples_us[n * 95 / 100];

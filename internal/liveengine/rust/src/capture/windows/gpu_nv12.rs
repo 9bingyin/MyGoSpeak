@@ -30,7 +30,7 @@ use crate::{error::LiveError, gpu::GpuFrame};
 const NV12_POOL_SIZE: usize = 8;
 
 // Separable Lanczos-3 for downscaling, edge padding at native size, BT.709 limited-range NV12.
-const GPU_NV12_HLSL: &str = r#"
+const GPU_NV12_HLSL: &str = r"
 Texture2D<float4> srcTex : register(t0);
 
 cbuffer Params : register(b0) {
@@ -199,7 +199,7 @@ float4 ps_chroma(float4 pos : SV_Position) : SV_Target {
     float cr = (128.0 + 224.0 * ((rgb.r - y) / 1.5748)) / 255.0;
     return float4(saturate(cb), saturate(cr), 0.0, 1.0);
 }
-"#;
+";
 
 #[repr(C)]
 struct ShaderParams {
@@ -272,26 +272,27 @@ fn compile_hlsl(
             PCSTR(target.as_ptr().cast()),
             OPT_L3,
             0,
-            &mut code_raw,
-            &mut err_raw,
+            &raw mut code_raw,
+            &raw mut err_raw,
         )
     };
-    // SAFETY: take ownership of returned COM ID3DBlob pointers when non-null.
-    let err_blob = if !err_raw.is_null() {
-        Some(unsafe { ID3DBlob::from_raw(err_raw) })
-    } else {
+    let err_blob = if err_raw.is_null() {
         None
+    } else {
+        // SAFETY: take ownership of returned COM ID3DBlob pointer when non-null.
+        Some(unsafe { ID3DBlob::from_raw(err_raw) })
     };
     if hr.is_err() || code_raw.is_null() {
-        let msg = err_blob
-            .map(|b| {
+        let msg = err_blob.map_or_else(
+            || format!("D3DCompile failed: 0x{:08x}", hr.0 as u32),
+            |b| {
                 // SAFETY: ID3DBlob buffer is valid for GetBufferSize bytes.
                 let slice = unsafe {
                     std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
                 };
                 String::from_utf8_lossy(slice).into_owned()
-            })
-            .unwrap_or_else(|| format!("D3DCompile failed: 0x{:08x}", hr.0 as u32));
+            },
+        );
         return Err(LiveError::Backend(msg));
     }
     // SAFETY: code_raw is a valid non-null ID3DBlob owned by us.
@@ -366,10 +367,10 @@ impl SourceCopy {
                 let mut tex = None;
                 let mut srv = None;
                 // SAFETY: the typed single-mip copy supports a default shader view.
-                unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+                unsafe { device.CreateTexture2D(&raw const desc, None, Some(&raw mut tex)) }?;
                 let tex = tex.ok_or(LiveError::Invalid("CreateTexture2D src copy is None"))?;
                 // SAFETY: tex belongs to device and has shader-resource binding.
-                unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv)) }?;
+                unsafe { device.CreateShaderResourceView(&tex, None, Some(&raw mut srv)) }?;
                 let srv = srv.ok_or(LiveError::Invalid("CreateShaderResourceView is None"))?;
                 Self {
                     width,
@@ -431,7 +432,7 @@ impl GpuNv12Processor {
         let mt = ctx.cast::<ID3D11Multithread>()?;
         // SAFETY: no callback or encoder shares this immediate context yet.
         unsafe {
-            mt.SetMultithreadProtected(true);
+            let _ = mt.SetMultithreadProtected(true);
             if !mt.GetMultithreadProtected().as_bool() {
                 return Err(LiveError::Invalid(
                     "D3D11 multithread protection unavailable",
@@ -458,10 +459,10 @@ impl GpuNv12Processor {
         let mut ps_chroma = None;
         // SAFETY: valid compiled DXBC bytecodes.
         unsafe {
-            device.CreateVertexShader(vs_bc, None, Some(&mut vs))?;
-            device.CreatePixelShader(ps_horiz_bc, None, Some(&mut ps_horiz))?;
-            device.CreatePixelShader(ps_luma_bc, None, Some(&mut ps_luma))?;
-            device.CreatePixelShader(ps_chroma_bc, None, Some(&mut ps_chroma))?;
+            device.CreateVertexShader(vs_bc, None, Some(&raw mut vs))?;
+            device.CreatePixelShader(ps_horiz_bc, None, Some(&raw mut ps_horiz))?;
+            device.CreatePixelShader(ps_luma_bc, None, Some(&raw mut ps_luma))?;
+            device.CreatePixelShader(ps_chroma_bc, None, Some(&raw mut ps_chroma))?;
         }
         let vs = vs.ok_or(LiveError::Invalid("CreateVertexShader returned None"))?;
         let ps_horiz =
@@ -471,7 +472,7 @@ impl GpuNv12Processor {
             ps_chroma.ok_or(LiveError::Invalid("CreatePixelShader chroma returned None"))?;
 
         let buf_desc = D3D11_BUFFER_DESC {
-            ByteWidth: std::mem::size_of::<ShaderParams>() as u32,
+            ByteWidth: size_of::<ShaderParams>() as u32,
             Usage: D3D11_USAGE_DYNAMIC,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -480,7 +481,7 @@ impl GpuNv12Processor {
         };
         let mut cbuf = None;
         // SAFETY: process writes all constants with WRITE_DISCARD before drawing.
-        unsafe { device.CreateBuffer(&buf_desc, None, Some(&mut cbuf)) }?;
+        unsafe { device.CreateBuffer(&raw const buf_desc, None, Some(&raw mut cbuf)) }?;
         let cbuf = cbuf.ok_or(LiveError::Invalid("CreateBuffer returned None"))?;
 
         static NEXT_DEVICE_ID: AtomicI64 = AtomicI64::new(1);
@@ -520,16 +521,19 @@ impl GpuNv12Processor {
             );
             let mut tex = None;
             // SAFETY: valid intermediate RGBA8 texture descriptor.
-            unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
+            }?;
             let tex = tex.ok_or(LiveError::Invalid("CreateTexture2D horiz temp is None"))?;
             let mut rtv = None;
             let mut srv = None;
             // SAFETY: valid RGBA8 texture supporting both RTV and SRV bindings.
             unsafe {
                 self.device
-                    .CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+                    .CreateRenderTargetView(&tex, None, Some(&raw mut rtv))?;
                 self.device
-                    .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+                    .CreateShaderResourceView(&tex, None, Some(&raw mut srv))?;
             }
             let rtv = rtv.ok_or(LiveError::Invalid("CreateRenderTargetView horiz is None"))?;
             let srv = srv.ok_or(LiveError::Invalid("CreateShaderResourceView horiz is None"))?;
@@ -585,16 +589,25 @@ impl GpuNv12Processor {
 
         let mut tex = None;
         // SAFETY: valid NV12 texture descriptor.
-        unsafe { self.device.CreateTexture2D(&tex_desc, None, Some(&mut tex)) }?;
+        unsafe {
+            self.device
+                .CreateTexture2D(&raw const tex_desc, None, Some(&raw mut tex))
+        }?;
         let tex = tex.ok_or(LiveError::Invalid("CreateTexture2D NV12 target is None"))?;
         let mut y_rtv = None;
         let mut uv_rtv = None;
         // SAFETY: valid R8_UNORM and R8G8_UNORM RTVs on DXGI_FORMAT_NV12 texture.
         unsafe {
-            self.device
-                .CreateRenderTargetView(&tex, Some(&y_rtv_desc), Some(&mut y_rtv))?;
-            self.device
-                .CreateRenderTargetView(&tex, Some(&uv_rtv_desc), Some(&mut uv_rtv))?;
+            self.device.CreateRenderTargetView(
+                &tex,
+                Some(&raw const y_rtv_desc),
+                Some(&raw mut y_rtv),
+            )?;
+            self.device.CreateRenderTargetView(
+                &tex,
+                Some(&raw const uv_rtv_desc),
+                Some(&raw mut uv_rtv),
+            )?;
         }
         let y_rtv = y_rtv.ok_or(LiveError::Invalid("CreateRenderTargetView Y is None"))?;
         let uv_rtv = uv_rtv.ok_or(LiveError::Invalid("CreateRenderTargetView UV is None"))?;
@@ -606,7 +619,10 @@ impl GpuNv12Processor {
         Ok(Some(self.pool.len() - 1))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "GPU conversion requires texture, HDR, and frame timing parameters"
+    )]
     pub(super) fn process(
         &mut self,
         src_tex: &ID3D11Texture2D,
@@ -620,7 +636,7 @@ impl GpuNv12Processor {
     ) -> Result<Option<GpuFrame>, LiveError> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid source texture.
-        unsafe { src_tex.GetDesc(&mut desc) };
+        unsafe { src_tex.GetDesc(&raw mut desc) };
         if !matches!(
             desc.Format,
             DXGI_FORMAT_B8G8R8A8_UNORM
@@ -682,9 +698,14 @@ impl GpuNv12Processor {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: dynamic constant buffer mapped with WRITE_DISCARD.
         unsafe {
-            self.ctx
-                .Map(&self.cbuf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            ptr::copy_nonoverlapping(&params, mapped.pData.cast::<ShaderParams>(), 1);
+            self.ctx.Map(
+                &self.cbuf,
+                0,
+                D3D11_MAP_WRITE_DISCARD,
+                0,
+                Some(&raw mut mapped),
+            )?;
+            ptr::copy_nonoverlapping(&raw const params, mapped.pData.cast::<ShaderParams>(), 1);
             self.ctx.Unmap(&self.cbuf, 0);
         }
 

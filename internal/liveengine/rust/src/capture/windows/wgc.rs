@@ -94,9 +94,9 @@ impl WgcCapture {
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 Some(&feature_levels),
                 D3D11_SDK_VERSION,
-                Some(&mut device),
+                Some(&raw mut device),
                 None,
-                Some(&mut ctx),
+                Some(&raw mut ctx),
             )
         }?;
         let device = device.ok_or(LiveError::Invalid("WGC D3D11 device is None"))?;
@@ -217,7 +217,7 @@ impl WgcCapture {
 
                     let mut desc = D3D11_TEXTURE2D_DESC::default();
                     // SAFETY: valid texture.
-                    unsafe { tex.GetDesc(&mut desc) };
+                    unsafe { tex.GetDesc(&raw mut desc) };
 
                     if let Ok(mut wgc) = cb_wgc.lock() {
                         if wgc.size.Width != content_size.Width
@@ -398,7 +398,7 @@ impl WgcCapture {
         let (mu, cv) = &*self.state;
         let g = mu.lock().map_err(|_| LiveError::LockPoisoned("WGC"))?;
         let (mut g, _) = cv
-            .wait_timeout_while(g, Duration::from_millis(timeout_ms as u64), |g| {
+            .wait_timeout_while(g, Duration::from_millis(u64::from(timeout_ms)), |g| {
                 g.latest_gpu.is_none() && g.latest.is_none() && g.err.is_none() && !g.closed
             })
             .map_err(|_| LiveError::LockPoisoned("WGC"))?;

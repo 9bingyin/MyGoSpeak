@@ -1,4 +1,4 @@
-use super::sys::*;
+use super::sys::{le_has_decoder, le_has_encoder, le_has_hw_type, le_probe_vaapi_available};
 use crate::mygo::CodecInventory;
 use std::ffi::CString;
 

@@ -47,7 +47,7 @@ impl MfCameraCapture {
             let mf = MediaFoundation;
 
             let mut attr: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attr, 1)?;
+            MFCreateAttributes(&raw mut attr, 1)?;
             let attr = attr.ok_or(LiveError::Invalid("MFCreateAttributes returned None"))?;
             attr.SetGUID(
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
@@ -56,7 +56,7 @@ impl MfCameraCapture {
 
             let mut devices = std::ptr::null_mut();
             let mut count = 0u32;
-            MFEnumDeviceSources(&attr, &mut devices, &mut count)?;
+            MFEnumDeviceSources(&attr, &raw mut devices, &raw mut count)?;
             if devices.is_null() {
                 return Err(LiveError::Invalid("no available camera device"));
             }
@@ -70,7 +70,7 @@ impl MfCameraCapture {
             let source: IMFMediaSource = activate.ActivateObject()?;
 
             let mut reader_attr: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut reader_attr, 1)?;
+            MFCreateAttributes(&raw mut reader_attr, 1)?;
             let reader_attr = reader_attr.ok_or(LiveError::Invalid("reader attr None"))?;
             reader_attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
 
@@ -100,7 +100,7 @@ impl MfCameraCapture {
                 width,
                 height,
                 start: Instant::now(),
-                info: format!("win-mf-camera {}x{}", width, height),
+                info: format!("win-mf-camera {width}x{height}"),
                 stride,
                 _mf: mf,
             })
@@ -118,9 +118,9 @@ impl MfCameraCapture {
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 0,
                 None,
-                Some(&mut flags),
+                Some(&raw mut flags),
                 None,
-                Some(&mut sample),
+                Some(&raw mut sample),
             )?;
             if flags
                 & (MF_SOURCE_READERF_ENDOFSTREAM.0
@@ -138,7 +138,7 @@ impl MfCameraCapture {
             let buf = sample.ConvertToContiguousBuffer()?;
             let mut ptr = std::ptr::null_mut();
             let mut cur_len = 0u32;
-            buf.Lock(&mut ptr, None, Some(&mut cur_len))?;
+            buf.Lock(&raw mut ptr, None, Some(&raw mut cur_len))?;
             let row_bytes = self.width * 4;
             let stride = self.stride.unsigned_abs() as usize;
             let valid = !ptr.is_null()

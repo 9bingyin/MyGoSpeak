@@ -69,6 +69,10 @@ struct WindowsCapture {
     inner: Mutex<CaptureState>,
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "matches platform open_capture signature"
+)]
 pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, LiveError> {
     // SAFETY: initialize WinRT on this thread; the guard below balances a successful call.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }?;

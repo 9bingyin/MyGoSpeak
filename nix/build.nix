@@ -47,12 +47,11 @@ let
       !cc.isClang
     ) "-L native=${targetPkgs.windows.pthreads}/lib -L native=${targetPkgs.windows.mcfgthreads}/lib "
     + "-C link-arg=-static";
-in
-writeShellApplication {
-  name = "build-${target}";
+
   runtimeInputs = [
     go
     cargo
+    targetPkgs.buildPackages.rustc
     cmake
     gnumake
     coreutils
@@ -75,8 +74,6 @@ writeShellApplication {
   ];
   runtimeEnv = {
     CGO_ENABLED = "0";
-    # MyGo's native cache key does not include the selected toolchain or FFmpeg build.
-    MYGO_NATIVE_CACHE = "off";
     RUSTC = lib.getExe targetPkgs.buildPackages.rustc;
     LIVEENGINE_FFMPEG_DIR = "${media}";
   }
@@ -120,6 +117,18 @@ writeShellApplication {
     CXX = "/usr/bin/clang++";
     "CARGO_TARGET_${cargoTarget}_LINKER" = "/usr/bin/clang";
   };
+
+  # MyGo does not key its native cache on FFmpeg or target-specific compiler flags.
+  nativeKey = builtins.hashString "sha256" (
+    builtins.toJSON {
+      inherit runtimeEnv;
+      tools = lib.makeBinPath runtimeInputs;
+    }
+  );
+in
+writeShellApplication {
+  name = "build-${target}";
+  inherit runtimeInputs runtimeEnv;
   text =
     lib.optionalString isLinux ''
       export ZIG_GLOBAL_CACHE_DIR="''${XDG_CACHE_HOME:-$HOME/.cache}/mygospeak/zig"
@@ -129,8 +138,16 @@ writeShellApplication {
       unset DEVELOPER_DIR SDKROOT
       SDKROOT=$(/usr/bin/xcrun --show-sdk-path)
       export SDKROOT
+      sdkKey=$({ /usr/bin/xcrun --show-sdk-build-version; /usr/bin/clang --version; } | sha256sum)
     ''
     + ''
+      cache="''${MYGO_NATIVE_CACHE:-''${XDG_CACHE_HOME:-$HOME/.cache}/mygospeak/native}"
+      if [[ "$cache" == /* ]]; then
+        export MYGO_NATIVE_CACHE="$cache/${nativeKey}${lib.optionalString isDarwin "-\${sdkKey%% *}"}"
+        # MyGo's local installation stamps omit the cache directory. Reinstall on a hit.
+        rm -f .mygo/native/${target}/.mygo-*.key
+      fi
+
       res="$PWD/resources/${target}"
       mkdir -p "$res"
       copied=()

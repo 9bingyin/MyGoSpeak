@@ -1,26 +1,26 @@
 [package]
 name = "liveengine"
-version = "0.1.0"
-edition = "2021"
-rust-version = "1.88"
-publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-app-audio-capture = { path = "../../rust/app-audio-capture" }
-opus-codec = { path = "../../rust/opus-codec" }
-ringbuf = "0.4"
-thiserror = "2"
+app-audio-capture.workspace = true
+opus-codec.workspace = true
+ringbuf.workspace = true
+thiserror.workspace = true
 
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
-windows = { version = "0.62", features = [
+windows = { workspace = true, features = [
     "Foundation",
     "Graphics_Capture",
     "Graphics_DirectX",
@@ -45,17 +45,5 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
 ] }
 
-[lints.rust]
-unsafe_code = "allow"
-unsafe_op_in_unsafe_fn = "deny"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
-unwrap_used = "deny"
-expect_used = "deny"
-redundant_clone = "deny"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
+[lints]
+workspace = true

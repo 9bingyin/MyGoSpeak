@@ -26,7 +26,10 @@ impl From<windows::core::Error> for Error {
 
 pub(super) struct Apartment(PhantomData<Rc<()>>);
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "WinRT apartment initialization requires unsafe FFI"
+)]
 impl Apartment {
     pub fn enter() -> Result<Self, Error> {
         // SAFETY: the worker owns this initialization until exit.
@@ -35,7 +38,7 @@ impl Apartment {
     }
 }
 
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "WinRT apartment teardown requires unsafe FFI")]
 impl Drop for Apartment {
     fn drop(&mut self) {
         // SAFETY: this guard cannot leave the thread that successfully initialized WinRT.

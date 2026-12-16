@@ -33,7 +33,7 @@ fn start_system_loopback(_exclude_pid: u32) -> Result<Source, LiveError> {
 
 const _: () = {
     assert!(app_audio_capture::SAMPLE_RATE == opus_codec::SAMPLE_RATE);
-    assert!(app_audio_capture::FRAME_SAMPLES == opus_codec::FRAME_SAMPLES);
+    assert!(FRAME_SAMPLES == opus_codec::FRAME_SAMPLES);
 };
 const PERIOD: Duration =
     Duration::from_millis(FRAME_SAMPLES as u64 * 1000 / opus_codec::SAMPLE_RATE as u64);

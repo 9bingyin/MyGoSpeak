@@ -1,4 +1,7 @@
-use super::sys::*;
+use super::sys::{
+    LeScaler, LeYuvFrameMeta, c_err_string, le_scaler_bgra_to_i420_into, le_scaler_close,
+    le_scaler_open,
+};
 use crate::{error::LiveError, mygo::YUVFrameInfo};
 use std::{
     ffi::{c_char, c_int},
@@ -17,11 +20,11 @@ pub(super) fn yuv_frame_info(f: &LeYuvFrameMeta) -> YUVFrameInfo {
         has_frame: f.has_frame != 0,
         required_bytes: f.required_bytes as i64,
         format: if f.is_nv12 != 0 { "nv12" } else { "i420" }.to_string(),
-        width: f.width as i64,
-        height: f.height as i64,
-        y_stride: f.y_stride as i64,
-        u_stride: f.u_stride as i64,
-        v_stride: f.v_stride as i64,
+        width: i64::from(f.width),
+        height: i64::from(f.height),
+        y_stride: i64::from(f.y_stride),
+        u_stride: i64::from(f.u_stride),
+        v_stride: i64::from(f.v_stride),
         y_len: f.y_len as i64,
         u_len: f.u_len as i64,
         v_len: f.v_len as i64,
@@ -99,7 +102,7 @@ impl Scaler {
                 target_height as c_int,
                 dst.as_mut_ptr(),
                 dst.len(),
-                &mut out,
+                &raw mut out,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -145,7 +148,7 @@ mod tests {
     #[test]
     fn odd_window_keeps_pixel_aligned_text_edges() -> Result<(), LiveError> {
         let scaler = Scaler::new()?;
-        let mut src = [0; 321 * 17 * 4];
+        let mut src = vec![0; 321 * 17 * 4];
         for (i, pixel) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             pixel.fill(if (i % 321 + i / 321) % 2 == 0 { 255 } else { 0 });
         }

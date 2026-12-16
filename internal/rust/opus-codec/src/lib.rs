@@ -111,7 +111,12 @@ impl Encoder {
         let mut err = 0;
         // SAFETY: err is writable and libopus returns an owned encoder or null on failure.
         let state = unsafe {
-            ffi::opus_encoder_create(SAMPLE_RATE as i32, channels as i32, application, &mut err)
+            ffi::opus_encoder_create(
+                SAMPLE_RATE as i32,
+                channels as i32,
+                application,
+                &raw mut err,
+            )
         };
         Ok(Self {
             state: NonNull::new(state).ok_or(Error::Libopus(err))?,
@@ -195,7 +200,7 @@ impl Decoder {
         let mut err = 0;
         // SAFETY: err is writable and libopus returns an owned decoder or null on failure.
         let state =
-            unsafe { ffi::opus_decoder_create(SAMPLE_RATE as i32, channels as i32, &mut err) };
+            unsafe { ffi::opus_decoder_create(SAMPLE_RATE as i32, channels as i32, &raw mut err) };
         Ok(Self {
             state: NonNull::new(state).ok_or(Error::Libopus(err))?,
             channels,
@@ -257,7 +262,7 @@ impl Decoder {
                 len,
                 self.scratch.as_mut_ptr(),
                 samples as i32,
-                fec as i32,
+                i32::from(fec),
             )
         })?;
         Ok(n * self.channels as usize)
@@ -279,7 +284,7 @@ pub fn soft_clip_stereo(samples: &mut [[f32; 2]; FRAME_SAMPLES], memory: &mut [f
             FRAME_SAMPLES as i32,
             2,
             memory.as_mut_ptr(),
-        )
+        );
     }
 }
 

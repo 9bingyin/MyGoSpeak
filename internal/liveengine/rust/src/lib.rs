@@ -1,12 +1,14 @@
 #[allow(
     unsafe_code,
     unsafe_op_in_unsafe_fn,
-    clippy::undocumented_unsafe_blocks,
-    clippy::redundant_clone,
     unreachable_patterns,
+    unused_lifetimes,
+    unused_qualifications,
+    nonstandard_style,
     clippy::all,
-    clippy::unwrap_used,
-    clippy::expect_used
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::restriction
 )]
 mod mygo;
 
@@ -147,7 +149,7 @@ impl Engine for LiveEngine {
 
 impl From<LiveError> for Error {
     fn from(err: LiveError) -> Self {
-        Error::other(err)
+        Self::other(err)
     }
 }
 
@@ -160,6 +162,7 @@ impl LiveAudio for audio::Session {
     }
 }
 
+#[derive(Clone, Copy)]
 enum PackedYuv<'a> {
     I420(&'a [u8]),
     Nv12(&'a [u8]),

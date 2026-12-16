@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;

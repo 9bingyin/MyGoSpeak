@@ -67,7 +67,7 @@ impl AtomicStats {
         *self
             .last_decoder_error
             .lock()
-            .unwrap_or_else(|err| err.into_inner()) = error;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = error;
     }
 
     pub fn inc_playback_stream_error(&self) {
@@ -131,7 +131,7 @@ impl AtomicStats {
             last_decoder_error: self
                 .last_decoder_error
                 .lock()
-                .unwrap_or_else(|err| err.into_inner())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
                 .map(ToString::to_string)
                 .unwrap_or_default(),

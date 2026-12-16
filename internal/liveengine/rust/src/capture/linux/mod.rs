@@ -126,12 +126,12 @@ impl RawCapture for LinuxCapture {
             le_linux_capture_next(
                 raw.0,
                 timeout_ms as c_int,
-                &mut data_ptr,
-                &mut owned,
-                &mut w,
-                &mut h,
-                &mut stride,
-                &mut pts_us,
+                &raw mut data_ptr,
+                &raw mut owned,
+                &raw mut w,
+                &raw mut h,
+                &raw mut stride,
+                &raw mut pts_us,
                 err_buf.as_mut_ptr(),
                 err_buf.len(),
             )
@@ -180,7 +180,7 @@ fn bgra_len(width: c_int, height: c_int, stride: c_int) -> Option<usize> {
     }
     stride
         .checked_mul(height)
-        .filter(|&len| len <= isize::MAX as usize)
+        .filter(|&len| isize::try_from(len).is_ok())
 }
 
 pub(super) struct BgraData {

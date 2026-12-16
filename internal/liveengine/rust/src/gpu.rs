@@ -2,7 +2,7 @@ use crate::{error::LiveError, mygo::YUVFrameInfo};
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::*;
+    use super::{LiveError, YUVFrameInfo};
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::{
@@ -159,7 +159,11 @@ mod imp {
                 };
                 let mut tex = None;
                 // SAFETY: valid device and texture descriptor.
-                unsafe { frame.device.CreateTexture2D(&desc, None, Some(&mut tex)) }?;
+                unsafe {
+                    frame
+                        .device
+                        .CreateTexture2D(&raw const desc, None, Some(&raw mut tex))
+                }?;
                 let tex = tex.ok_or(LiveError::Invalid("CreateTexture2D NV12 staging is None"))?;
                 *staging_guard = Some(StagingCache {
                     device_id: frame.device_id,
@@ -182,7 +186,7 @@ mod imp {
             unsafe {
                 frame
                     .ctx
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&raw mut mapped))
             }?;
 
             let pitch = mapped.RowPitch as usize;
@@ -209,7 +213,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::*;
+    use super::{LiveError, YUVFrameInfo};
 
     pub struct GpuFrameStore;
 
@@ -218,10 +222,19 @@ mod imp {
             Self
         }
 
+        #[expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "stub matching Windows GpuFrameStore interface"
+        )]
         pub fn release(&self, _id: i64) -> Result<(), LiveError> {
             Ok(())
         }
 
+        #[expect(
+            clippy::unused_self,
+            reason = "stub matching Windows GpuFrameStore interface"
+        )]
         pub fn read_nv12(&self, _id: i64, _dst: &mut [u8]) -> Result<YUVFrameInfo, LiveError> {
             Err(LiveError::Invalid(
                 "GPU frames are unsupported on this platform",

@@ -13,7 +13,6 @@ use ringbuf::{
     traits::{Observer, Producer},
 };
 use std::sync::{
-    Arc,
     atomic::Ordering,
     mpsc::{Receiver, RecvTimeoutError},
 };
@@ -127,7 +126,7 @@ impl SpeakerTrack {
     }
 }
 
-const GAIN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const GAIN_TTL: Duration = Duration::from_hours(7 * 24);
 const MAX_REMEMBERED_GAINS: usize = 256;
 
 impl SpeakerLevel {
@@ -442,7 +441,7 @@ impl SpeakerMixer {
 
 /// Runs the dedicated non-RT playback DSP worker thread that owns `SpeakerMixer` exclusively
 /// and feeds the CPAL playback callback through a lock-free SPSC ring buffer.
-pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
+pub fn run_mixer_worker(rx: &Receiver<MixerEvent>, shared: &SharedState) {
     let mut mixer = SpeakerMixer::new();
     let mut sink: Option<HeapProd<[f32; 2]>> = None;
     let mut mix_buf = [[0.0; 2]; PLAYBACK_CHUNK_SAMPLES];
@@ -567,7 +566,7 @@ mod tests {
     #[test]
     fn mixer_preserves_attach_and_packet_order() -> Result<(), crate::error::AudioError> {
         use ringbuf::traits::Split;
-        let shared = Arc::new(SharedState::new());
+        let shared = SharedState::new();
         shared.stats.set_enabled(true);
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         let (sink, _reader) = ringbuf::HeapRb::new(4096).split();
@@ -575,7 +574,7 @@ mod tests {
         for event in [MixerEvent::AttachSink(sink), packet, MixerEvent::Shutdown] {
             assert!(tx.send(event).is_ok());
         }
-        run_mixer_worker(rx, Arc::clone(&shared));
+        run_mixer_worker(&rx, &shared);
         assert_eq!(shared.stats.snapshot().packets_received, 1);
         assert!(matches!(
             MixerEvent::opus(1, 2, 0, SpeakerGain::UNITY, &[0; MAX_RECV_OPUS_BYTES + 1]),
@@ -721,15 +720,15 @@ mod tests {
         assert!(feed(&mut mixer, 3, 42, 15) > 8.0);
         let mut saved = mixer.speaker_levels();
         assert_eq!(saved.len(), 1);
-        saved[0].learned_at -= Duration::from_secs(6 * 24 * 60 * 60);
+        saved[0].learned_at -= Duration::from_hours(6 * 24);
         let mut restarted = SpeakerMixer::new();
         restarted.restore_speaker_levels(saved.clone());
         assert!(feed(&mut restarted, 4, 42, 15) > 8.0);
         assert_eq!(restarted.speaker_levels(), saved);
-        saved[0].learned_at -= Duration::from_secs(24 * 60 * 60);
+        saved[0].learned_at -= Duration::from_hours(24);
         restarted.clear();
         restarted.restore_speaker_levels(saved);
-        assert!(restarted.speaker_levels().is_empty());
+        assert_eq!(restarted.speaker_levels(), Vec::new());
         assert!(feed(&mut restarted, 5, 42, 15) < 2.0);
         Ok(())
     }
