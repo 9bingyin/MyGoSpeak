@@ -32,7 +32,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 
-	opts, err := d.manager.ProbeContext(ctx, c.Settings)
+	opts, err := d.manager.ProbeContext(ctx, c.SoftwareOnly)
 	if err != nil {
 		return err
 	}

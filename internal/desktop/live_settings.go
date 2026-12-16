@@ -35,7 +35,6 @@ func backendName(name string) string {
 		{"_vaapi", "VA-API"},
 		{"_d3d11va", "Direct3D 11"},
 		{"_dxva2", "DXVA2"},
-		{"libopenh264", "Cisco OpenH264"},
 		{"libdav1d", locales.Dav1d()},
 		{"libsvtav1", locales.Svt()},
 		{"libx264", locales.X264()},
@@ -62,23 +61,19 @@ func loadLiveOptions[T any](pending string, fetch func(context.Context) (T, erro
 func (w *Window) renderLiveSettings() {
 	settings := w.live.settings
 	hardware := ui.NewSignal(!settings.Peek().SoftwareOnly)
-	openH264 := ui.NewSignal(!settings.Peek().DisableOpenH264)
-	apply := func() {
+	ui.Text(locales.Acceleration()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
+	renderSettingsSwitchRow(locales.UseAcceleration(), locales.AccelerationHint(), hardware, locales.UseAcceleration(), func() {
 		v := settings.Peek()
 		v.SoftwareOnly = !hardware.Peek()
-		v.DisableOpenH264 = !openH264.Peek()
 		settings.Set(v)
-	}
-	ui.Text(locales.Acceleration()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
-	renderSettingsSwitchRow(locales.UseAcceleration(), locales.AccelerationHint(), hardware, locales.UseAcceleration(), apply)
-	renderSettingsSwitchRow(locales.UseOpenH264(), locales.OpenH264Hint(), openH264, locales.UseOpenH264(), apply)
+	})
 	ui.Divider()
 	ui.Text(locales.VideoCodecs()).Style(s.FontSize(16), s.FontWeight(s.Semibold))
-	ui.DynamicOn(func() [2]bool { return [2]bool{hardware.Get(), openH264.Get()} }, func(_ [2]bool) {
-		v := settings.Peek()
+	ui.DynamicOn(hardware.Get, func(enabled bool) {
 		loadLiveOptions(locales.CheckingCodecs(), func(ctx context.Context) ([3]live.Options, error) {
-			return w.live.manager.ProbeContext(ctx, v)
+			return w.live.manager.ProbeContext(ctx, !enabled)
 		}, func(opts [3]live.Options) {
+			v := settings.Peek()
 			for i, codec := range live.Codecs {
 				label := codecLabel(codec)
 				ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {

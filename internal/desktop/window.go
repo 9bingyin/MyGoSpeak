@@ -886,8 +886,7 @@ func liveFromConfig(c storage.LiveConfig) live.Settings {
 		codec = live.AV1
 	}
 	return live.Settings{
-		SoftwareOnly:    c.SoftwareOnly,
-		DisableOpenH264: c.DisableOpenH264,
+		SoftwareOnly: c.SoftwareOnly,
 		Backends: [3]struct{ Encoder, Decoder string }{
 			{Encoder: c.Backends.H264.Encoder, Decoder: c.Backends.H264.Decoder},
 			{Encoder: c.Backends.H265.Encoder, Decoder: c.Backends.H265.Decoder},
@@ -919,7 +918,6 @@ func liveToConfig(s live.Settings) storage.LiveConfig {
 		AudioBitrateKbps: s.AudioKbps,
 		ViewerLimit:      s.Limit,
 		SoftwareOnly:     s.SoftwareOnly,
-		DisableOpenH264:  s.DisableOpenH264,
 		Backends: storage.LiveBackends{
 			H264: storage.CodecBackend{Encoder: s.Backends[0].Encoder, Decoder: s.Backends[0].Decoder},
 			H265: storage.CodecBackend{Encoder: s.Backends[1].Encoder, Decoder: s.Backends[1].Decoder},

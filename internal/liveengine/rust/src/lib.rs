@@ -74,12 +74,8 @@ impl Engine for LiveEngine {
         Ok(())
     }
 
-    fn probe_codecs(
-        &self,
-        software_only: bool,
-        disable_openh264: bool,
-    ) -> Result<CodecInventory, Error> {
-        Ok(ffmpeg::probe_codecs(software_only, disable_openh264))
+    fn probe_codecs(&self, software_only: bool) -> Result<CodecInventory, Error> {
+        Ok(ffmpeg::probe_codecs(software_only))
     }
 
     fn audio_apps(&self, exclude_pid: u32) -> Result<Vec<AudioApp>, Error> {

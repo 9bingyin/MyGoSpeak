@@ -226,6 +226,18 @@ func (msgs Messages) AboutSearch() string {
 	return Catalog.Format(msgs.locale, "aboutSearch", nil)
 }
 
+// AboutSources says "媒体组件源码与补丁（所有平台）"
+// in the language the app shows.
+func AboutSources() string {
+	return i18n.Say(func(l string) string { return In(l).AboutSources() })
+}
+
+// AboutSources says "媒体组件源码与补丁（所有平台）"
+// in the language of msgs.
+func (msgs Messages) AboutSources() string {
+	return Catalog.Format(msgs.locale, "aboutSources", nil)
+}
+
 // AboutTagline says "轻量原生的 TeamSpeak 客户端"
 // in the language the app shows.
 func AboutTagline() string {
@@ -5302,18 +5314,6 @@ func (msgs Messages) OpenAccountFailed() string {
 	return Catalog.Format(msgs.locale, "openAccountFailed", nil)
 }
 
-// OpenH264Hint says "允许 OpenH264 使用 CPU 处理视频"
-// in the language the app shows.
-func OpenH264Hint() string {
-	return i18n.Say(func(l string) string { return In(l).OpenH264Hint() })
-}
-
-// OpenH264Hint says "允许 OpenH264 使用 CPU 处理视频"
-// in the language of msgs.
-func (msgs Messages) OpenH264Hint() string {
-	return Catalog.Format(msgs.locale, "openH264Hint", nil)
-}
-
 // OpenProfileFailed says "无法打开本地资料"
 // in the language the app shows.
 func OpenProfileFailed() string {
@@ -8240,18 +8240,6 @@ func UseNickname() string {
 // in the language of msgs.
 func (msgs Messages) UseNickname() string {
 	return Catalog.Format(msgs.locale, "useNickname", nil)
-}
-
-// UseOpenH264 says "使用 Cisco OpenH264"
-// in the language the app shows.
-func UseOpenH264() string {
-	return i18n.Say(func(l string) string { return In(l).UseOpenH264() })
-}
-
-// UseOpenH264 says "使用 Cisco OpenH264"
-// in the language of msgs.
-func (msgs Messages) UseOpenH264() string {
-	return Catalog.Format(msgs.locale, "useOpenH264", nil)
 }
 
 // User says "用户"

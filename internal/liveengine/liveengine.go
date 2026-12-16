@@ -166,7 +166,7 @@ type LiveAudio interface {
 //mygo:native
 type Engine interface {
 	io.Closer
-	ProbeCodecs(softwareOnly bool, disableOpenH264 bool) (CodecInventory, error)
+	ProbeCodecs(softwareOnly bool) (CodecInventory, error)
 	AudioApps(excludePID uint32) ([]AudioApp, error)
 	OpenVideoEncoder(cfg VideoEncoderConfig) (VideoEncoder, error)
 	OpenVideoDecoder(cfg VideoDecoderConfig) (VideoDecoder, error)

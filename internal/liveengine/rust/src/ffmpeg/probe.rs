@@ -26,7 +26,7 @@ fn has_hw_type(name: &str) -> bool {
     unsafe { le_has_hw_type(c.as_ptr()) != 0 }
 }
 
-pub fn probe_codecs(software_only: bool, disable_openh264: bool) -> CodecInventory {
+pub fn probe_codecs(software_only: bool) -> CodecInventory {
     let vaapi_ok = if cfg!(target_os = "linux") && !software_only {
         // SAFETY: stateless probe into libavutil hwdevice.
         unsafe { le_probe_vaapi_available() != 0 }
@@ -88,15 +88,9 @@ pub fn probe_codecs(software_only: bool, disable_openh264: bool) -> CodecInvento
             ],
         );
     }
-    if !disable_openh264 {
-        push_enc(&mut inv.h264_encoders, &["libopenh264"]);
-    }
     push_enc(&mut inv.h264_encoders, &["libx264"]);
 
     push_hw_dec(&mut inv.h264_decoders, "h264", "h264");
-    if !disable_openh264 && has_decoder("libopenh264") {
-        inv.h264_decoders.push("libopenh264".to_string());
-    }
     if has_decoder("h264") {
         inv.h264_decoders.push("h264".to_string());
     }

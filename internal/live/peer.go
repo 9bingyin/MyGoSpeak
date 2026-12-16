@@ -301,7 +301,7 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 		d.pending.Store(nil)
 		log.failure("watch", result)
 	}()
-	opts, err := d.manager.ProbeContext(ctx, settings)
+	opts, err := d.manager.ProbeContext(ctx, settings.SoftwareOnly)
 	if err != nil {
 		return err
 	}

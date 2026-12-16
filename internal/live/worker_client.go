@@ -180,8 +180,8 @@ func (w *workerProc) close() {
 	})
 }
 
-func (m *Manager) ProbeContext(ctx context.Context, s Settings) ([3]Options, error) {
-	key := probeReq{SoftwareOnly: s.SoftwareOnly, DisableOpenH264: s.DisableOpenH264}
+func (m *Manager) ProbeContext(ctx context.Context, softwareOnly bool) ([3]Options, error) {
+	key := probeReq{SoftwareOnly: softwareOnly}
 	m.probeCache.Lock()
 	if opts, ok := m.probeCache.items[key]; ok {
 		m.probeCache.Unlock()

@@ -31,7 +31,6 @@ var (
 
 type Settings struct {
 	SoftwareOnly                        bool
-	DisableOpenH264                     bool
 	Backends                            [3]struct{ Encoder, Decoder string }
 	Codec                               string
 	Height, FPS, Kbps, AudioKbps, Limit int

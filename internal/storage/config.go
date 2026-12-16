@@ -104,7 +104,6 @@ type LiveConfig struct {
 	AudioBitrateKbps int          `json:"audio_bitrate_kbps"`
 	ViewerLimit      int          `json:"viewer_limit"`
 	SoftwareOnly     bool         `json:"software_only"`
-	DisableOpenH264  bool         `json:"disable_openh264"`
 	Backends         LiveBackends `json:"backends"`
 }
 

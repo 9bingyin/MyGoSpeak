@@ -44,9 +44,7 @@ let
 in
 {
   stdenv = compat;
-  x264 = (build x264).overrideAttrs (prev: {
-    configureFlags = prev.configureFlags ++ [ "--disable-cli" ];
-  });
+  x264 = build x264;
   # Liveengine feeds the encoder 8-bit I420 or NV12 frames.
   x265 =
     (build (
@@ -54,11 +52,19 @@ in
         multibitdepthSupport = false;
         numaSupport = false;
         cliSupport = false;
+        unittestsSupport = false;
       }
     )).overrideAttrs
       (
         prev:
-        lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
+        {
+          # nixpkgs sets ENABLE_SHARED in preConfigure and removes the static archive on install.
+          preConfigure = prev.preConfigure + ''
+            cmakeFlagsArray+=("-DENABLE_SHARED=OFF" "-DENABLE_PIC=ON")
+          '';
+          postInstall = "";
+        }
+        // lib.optionalAttrs stdenv.hostPlatform.isAarch64 {
           # Zig's cc driver rejects GCC-style -march=armv8*/armv9* flags on aarch64.
           postPatch = (prev.postPatch or "") + ''
             substituteInPlace CMakeLists.txt \
@@ -75,6 +81,8 @@ in
     prev:
     {
       cmakeFlags = [
+        "-DBUILD_SHARED_LIBS=OFF"
+        "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
         "-DSVT_AV1_LTO=OFF"
         "-DBUILD_APPS=OFF"
         "-DREPRODUCIBLE_BUILDS=ON"

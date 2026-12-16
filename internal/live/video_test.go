@@ -46,7 +46,7 @@ func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	// Clear cache to force a real subprocess probe.
 	m := new(Manager)
 
-	opts, err := m.ProbeContext(ctx, Settings{SoftwareOnly: true}.Normalized())
+	opts, err := m.ProbeContext(ctx, true)
 	if err != nil {
 		t.Fatalf("subprocess probe failed: %v", err)
 	}
@@ -68,11 +68,30 @@ func TestWorkerErrorPreservesMacCaptureSentinel(t *testing.T) {
 	}
 }
 
-func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
-	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
-	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
-		t.Skipf("H.264 encoder/decoder unavailable: %v", err)
+func TestSoftwareVideoRoundTrip(t *testing.T) {
+	forEachSoftwareCodec(t, testVideoRoundTrip)
+}
+
+func forEachSoftwareCodec(t *testing.T, test func(*testing.T, string, Options)) {
+	t.Helper()
+	opts, err := probeDirect(true)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for i, codec := range Codecs {
+		t.Run(codec, func(t *testing.T) {
+			if len(opts[i].Encoders) == 0 {
+				t.Skip("no software encoder")
+			}
+			if len(opts[i].Decoders) == 0 {
+				t.Fatal("no software decoder")
+			}
+			test(t, codec, opts[i])
+		})
+	}
+}
+
+func testVideoRoundTrip(t *testing.T, codec string, opts Options) {
 	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
@@ -96,8 +115,8 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	}
 
 	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
-		Codec:   H264,
-		Backend: opts[0].Encoders[0],
+		Codec:   codec,
+		Backend: opts.Encoders[0],
 		Width:   yuv.Width,
 		Height:  yuv.Height,
 		FPS:     30,
@@ -109,16 +128,16 @@ func TestH264EncodeRTPReassembleDecodeAndColor(t *testing.T) {
 	defer func() { _ = enc.Close() }()
 
 	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
-		Codec:   H264,
-		Backend: opts[0].Decoders[0],
+		Codec:   codec,
+		Backend: opts.Decoders[0],
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = dec.Close() }()
 
-	pktzr := newVideoPacketizer(H264)
-	reasm := newVideoReassembler(H264)
+	pktzr := newVideoPacketizer(codec)
+	reasm := newVideoReassembler(codec)
 	outEncBuf := native.NewBuffer(initialEncodedBufBytes)
 	inDecBuf := native.NewBuffer(256 * 1024)
 	outDecBuf := native.NewBuffer(yuvBuf.Len())
@@ -300,7 +319,7 @@ func TestReadbackFailureKeepsEncoderForCPURecovery(t *testing.T) {
 }
 
 func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
-	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
+	opts, err := probeDirect(true)
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
@@ -367,7 +386,7 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 }
 
 func TestH264KeyframeOnRequest(t *testing.T) {
-	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
+	opts, err := probeDirect(true)
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
@@ -485,18 +504,18 @@ func TestVideoDropsUnterminatedFrame(t *testing.T) {
 }
 
 func TestVideoDynamicResize(t *testing.T) {
-	opts, err := probeDirect(Settings{SoftwareOnly: true}.Normalized())
-	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
-		t.Skip("H.264 encoder/decoder unavailable")
-	}
+	forEachSoftwareCodec(t, testVideoDynamicResize)
+}
+
+func testVideoDynamicResize(t *testing.T, codec string, opts Options) {
 	eng, err := liveengine.NewEngine()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 	enc, err := eng.OpenVideoEncoder(liveengine.VideoEncoderConfig{
-		Codec:   H264,
-		Backend: opts[0].Encoders[0],
+		Codec:   codec,
+		Backend: opts.Encoders[0],
 		Width:   322, Height: 182,
 		FPS:  30,
 		Kbps: 1500,
@@ -507,8 +526,8 @@ func TestVideoDynamicResize(t *testing.T) {
 	defer func() { _ = enc.Close() }()
 
 	dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
-		Codec:   H264,
-		Backend: opts[0].Decoders[0],
+		Codec:   codec,
+		Backend: opts.Decoders[0],
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -899,7 +918,7 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 			settings := Settings{Codec: tc.codec}.Normalized()
 			var h264Enc []string
 			if tc.codec == HEVC {
-				h264Enc = []string{"libopenh264"}
+				h264Enc = []string{"libx264"}
 			}
 			video, err := newVideoTrack(settings, h264Enc)
 			if err != nil {

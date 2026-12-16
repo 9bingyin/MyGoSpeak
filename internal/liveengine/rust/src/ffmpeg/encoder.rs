@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn encode_nv12_produces_keyframe_and_rejects_invalid_inputs() -> Result<(), LiveError> {
-        let inv = probe_codecs(true, false);
+        let inv = probe_codecs(true);
         let Some(backend) = inv.h264_encoders.first() else {
             return Ok(());
         };

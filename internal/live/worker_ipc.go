@@ -291,8 +291,7 @@ func decodeWatchPacketPayload(buf []byte) (assembledFrame, error) {
 }
 
 type probeReq struct {
-	SoftwareOnly    bool `json:"software_only"`
-	DisableOpenH264 bool `json:"disable_openh264"`
+	SoftwareOnly bool `json:"software_only"`
 }
 
 type probeResp struct {

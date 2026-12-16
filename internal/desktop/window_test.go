@@ -565,9 +565,34 @@ func TestWindowAboutPage(t *testing.T) {
 	if !tester.HasText("teamspeak-go") || tester.HasText("复制信息") {
 		t.Fatal("expected credits to replace the overview")
 	}
+	if err := tester.Click("媒体组件源码与补丁（所有平台）"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if err := tester.Click("FFmpeg"); err != nil {
+		t.Fatal(err)
+	}
+	urls = tester.OpenedURLs()
+	if len(urls) != 3 || !strings.HasPrefix(urls[2], "https://github.com/FFmpeg/FFmpeg/") {
+		t.Fatalf("unexpected FFmpeg source URL: %v", urls)
+	}
+	if err := tester.Click("媒体组件源码与补丁（所有平台）"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
 	ffmpeg, license := "FFmpeg · LGPLv2.1", lgpl21
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
 		ffmpeg, license = "FFmpeg · GPLv3", gpl3
+	}
+	for title, included := range map[string]bool{
+		"x264 · GPLv3":                       runtime.GOOS != "darwin",
+		"dav1d · BSD-2-Clause":               runtime.GOOS != "darwin",
+		"x265 · GPLv3":                       runtime.GOOS == "linux",
+		"SVT-AV1 · BSD-3-Clause-Clear / AOM": runtime.GOOS == "linux",
+	} {
+		if tester.HasExactText(title) != included {
+			t.Fatalf("unexpected license visibility for %s on %s", title, runtime.GOOS)
+		}
 	}
 	for _, item := range []struct{ title, text string }{
 		{"DeepFilterNet · MIT", deepFilterLicense},

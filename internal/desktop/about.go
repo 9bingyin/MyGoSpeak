@@ -41,11 +41,6 @@ var openSourceCredits = []openSourceCredit{
 	{name: "objc2", url: "https://github.com/madsmtm/objc2"},
 	{name: "capture-system-or-process-audio", url: "https://github.com/s0d3s/capture-system-or-process-audio"},
 	{name: "windows-rs", url: "https://github.com/microsoft/windows-rs"},
-	{name: "dav1d", url: "https://code.videolan.org/videolan/dav1d"},
-	{name: "SVT-AV1", url: "https://gitlab.com/AOMediaCodec/SVT-AV1"},
-	{name: "OpenH264", url: "https://github.com/cisco/openh264"},
-	{name: "x264", url: "https://www.videolan.org/developers/x264.html"},
-	{name: "x265", url: "https://www.videolan.org/developers/x265.html"},
 	{name: "Catppuccin", url: "https://github.com/catppuccin/palette"},
 }
 
@@ -237,10 +232,16 @@ func (w *Window) renderAboutOverview() {
 }
 
 var (
+	//go:embed licenses/SOURCES
+	mediaSources string
 	//go:embed licenses/DeepFilterNet-LICENSE.txt
 	deepFilterLicense string
 	//go:embed licenses/Opus-LICENSE.txt
 	opusLicense string
+	//go:embed licenses/dav1d-LICENSE.txt
+	dav1dLicense string
+	//go:embed licenses/SVT-AV1-LICENSE.txt
+	svtAV1License string
 	//go:embed licenses/COPYING.GPLv3
 	gpl3 string
 	//go:embed licenses/COPYING.LGPLv2.1
@@ -250,12 +251,24 @@ var (
 func renderLicenses() {
 	settingsCard(locales.AboutThirdParty(), func() {
 		ui.Accordion(func() {
+			ui.AccordionItem(locales.AboutSources(), ui.NewSignal(false), func() {
+				for line := range strings.Lines(mediaSources) {
+					name, url, _ := strings.Cut(strings.TrimSpace(line), " ")
+					ui.Link(name, url).Style(s.FontSize(13))
+				}
+			})
 			licenseItem("DeepFilterNet · MIT", "https://github.com/Rikorose/DeepFilterNet", deepFilterLicense)
 			licenseItem("Opus · BSD-3-Clause", "https://opus-codec.org", opusLicense)
-			if runtime.GOOS == "linux" {
-				licenseItem("FFmpeg · GPLv3", "https://ffmpeg.org", gpl3)
-			} else {
+			if runtime.GOOS == "darwin" {
 				licenseItem("FFmpeg · LGPLv2.1", "https://ffmpeg.org", lgpl21)
+				return
+			}
+			licenseItem("FFmpeg · GPLv3", "https://ffmpeg.org", gpl3)
+			licenseItem("x264 · GPLv3", "https://www.videolan.org/developers/x264.html", "Copyright (C) 2003-2025 x264 project\n\n"+gpl3)
+			licenseItem("dav1d · BSD-2-Clause", "https://code.videolan.org/videolan/dav1d", dav1dLicense)
+			if runtime.GOOS == "linux" {
+				licenseItem("x265 · GPLv3", "https://www.videolan.org/developers/x265.html", "Copyright (C) 2013-2020 MulticoreWare, Inc\n\n"+gpl3)
+				licenseItem("SVT-AV1 · BSD-3-Clause-Clear / AOM", "https://gitlab.com/AOMediaCodec/SVT-AV1", svtAV1License)
 			}
 		}).Style(s.Width(s.Fill))
 	})

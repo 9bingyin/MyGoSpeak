@@ -1,0 +1,8 @@
+FFmpeg https://github.com/FFmpeg/FFmpeg/tree/n9.0.2
+x264 https://github.com/mirror/x264/tree/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
+x265 https://github.com/Multicorewareinc/x265/tree/4.3
+dav1d https://github.com/videolan/dav1d/tree/1.5.3
+SVT-AV1 https://github.com/AOMediaCodec/SVT-AV1/tree/v4.1.0
+FFmpeg-patches https://github.com/NixOS/nixpkgs/tree/0239e8531fa85b5e6c75eb4bac462c20a9aae230/pkgs/development/libraries/ffmpeg
+x264-patches https://github.com/NixOS/nixpkgs/tree/0239e8531fa85b5e6c75eb4bac462c20a9aae230/pkgs/by-name/x2/x264
+x265-patches https://github.com/NixOS/nixpkgs/tree/0239e8531fa85b5e6c75eb4bac462c20a9aae230/pkgs/by-name/x2/x265

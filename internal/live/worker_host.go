@@ -48,7 +48,7 @@ func runWorkerProbe(payload []byte, out *ipcWriter) {
 		_ = out.sendJSON(msgProbeResp, probeResp{Err: err.Error()})
 		return
 	}
-	opts, err := probeDirect(Settings{SoftwareOnly: req.SoftwareOnly, DisableOpenH264: req.DisableOpenH264})
+	opts, err := probeDirect(req.SoftwareOnly)
 	resp := probeResp{Options: opts}
 	if err != nil {
 		resp.Err = err.Error()
@@ -719,13 +719,13 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 }
 
-func probeDirect(s Settings) ([3]Options, error) {
+func probeDirect(softwareOnly bool) ([3]Options, error) {
 	eng, err := liveengine.NewEngine()
 	if err != nil {
 		return [3]Options{}, err
 	}
 	defer func() { _ = eng.Close() }()
-	inv, err := eng.ProbeCodecs(s.SoftwareOnly, s.DisableOpenH264)
+	inv, err := eng.ProbeCodecs(softwareOnly)
 	if err != nil {
 		return [3]Options{}, err
 	}

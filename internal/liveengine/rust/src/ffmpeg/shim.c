@@ -293,7 +293,25 @@ static int init_packet_filter(LeEncoder *enc) {
     return ret < 0 ? ret : av_bsf_init(enc->filter);
 }
 
+static int encoder_discard_packets(LeEncoder *enc) {
+    int ret;
+    do {
+        ret = avcodec_receive_packet(enc->ctx, enc->pkt);
+    } while (ret == 0);
+    return ret;
+}
+
 static void encoder_destroy_ctx(LeEncoder *enc) {
+    // SVT-AV1 requires EOS after the first frame, even when discarding output on resize or close.
+    if (enc->ctx && enc->pkt && enc->ctx->frame_num > 0 && !strcmp(enc->backend, "libsvtav1")) {
+        int ret = avcodec_send_frame(enc->ctx, NULL);
+        if (ret == AVERROR(EAGAIN)) {
+            ret = encoder_discard_packets(enc);
+            if (ret == AVERROR(EAGAIN)) ret = avcodec_send_frame(enc->ctx, NULL);
+        }
+        if (ret == 0) ret = encoder_discard_packets(enc);
+        if (ret != AVERROR_EOF) av_log(enc->ctx, AV_LOG_ERROR, "SVT-AV1 flush: %s\n", av_err2str(ret));
+    }
     if (enc->sws) {
         sws_freeContext(enc->sws);
         enc->sws = NULL;
@@ -514,8 +532,6 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
     } else if (strstr(enc->backend, "_vaapi")) {
         av_opt_set(enc->ctx->priv_data, "rc_mode", "CBR", 0);
         av_opt_set_int(enc->ctx->priv_data, "async_depth", 1, 0);
-    } else if (strcmp(enc->backend, "libopenh264") == 0) {
-        av_opt_set_int(enc->ctx->priv_data, "allow_skip_frames", 0, 0);
     } else if (!strcmp(enc->backend, "libx264") || !strcmp(enc->backend, "libx265")) {
         int x264 = !strcmp(enc->backend, "libx264");
         av_opt_set(enc->ctx->priv_data, "preset", x264 ? "veryfast" : "ultrafast", 0);
