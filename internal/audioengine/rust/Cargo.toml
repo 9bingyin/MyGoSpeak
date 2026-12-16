@@ -14,16 +14,29 @@ cpal = "0.18"
 dfn3_rs = "0.1.2"
 nnnoiseless = { version = "0.5", default-features = false }
 opus-codec = { path = "../../rust/opus-codec" }
+oxilangtag = "0.1"
 ringbuf = "0.4"
 rubato = { version = "0.16", default-features = false }
 sonora = "0.3"
 stats_alloc = "0.1.10"
 thiserror = "2"
-# Use the SSIP backend so Linux does not require libspeechd to load the audio engine.
-tts = { git = "https://github.com/ndarilek/tts-rs", rev = "8fbcb720cb86c5166a9ed46272e3777f742da18e" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
+ssip-client-async = "0.19"
+
+[target.'cfg(windows)'.dependencies]
+windows-future = "0.3"
+windows = { version = "0.62", features = [
+    "Foundation", "Foundation_Collections", "Media_Core", "Media_Playback",
+    "Media_SpeechSynthesis", "Storage_Streams", "Win32_System_WinRT",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-avf-audio = { version = "0.3", default-features = false, features = ["std", "AVSpeechSynthesis"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSString"] }
+
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

@@ -92,7 +92,8 @@ const (
 type Speech interface {
 	io.Closer
 	SetLanguage(language string) error
-	Speak(text string, volume float64, interrupt bool) error
+	// Speak waits for this utterance to finish. Close interrupts an active call.
+	Speak(text string, volume float64) error
 }
 
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.

@@ -25,6 +25,7 @@ const (
 	NoiseWebRTC         = "webrtc"
 	NoiseOff            = "off"
 
+	MaxSoundVolume    = 150
 	MuteGainDB        = -61
 	MaxGainDB         = 20
 	DefaultTargetLUFS = -18
@@ -219,7 +220,7 @@ func (c Config) Normalized() Config {
 	if math.IsNaN(c.Sounds.Volume) || math.IsInf(c.Sounds.Volume, 0) {
 		c.Sounds.Volume = 100
 	} else {
-		c.Sounds.Volume = max(0, min(150, c.Sounds.Volume))
+		c.Sounds.Volume = max(0, min(MaxSoundVolume, c.Sounds.Volume))
 	}
 	c.Sounds.Disabled = slices.Clone(c.Sounds.Disabled)
 	slices.Sort(c.Sounds.Disabled)

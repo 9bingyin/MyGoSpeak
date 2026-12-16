@@ -15,6 +15,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
+	"mygospeak/internal/storage"
 	"mygospeak/internal/teamspeak"
 	"mygospeak/locales"
 )
@@ -64,18 +65,20 @@ var speechMessages = map[string]func(string) string{
 }
 
 type soundEffects struct {
-	volume       *ui.Signal[float64]
-	disabled     *ui.Set[string]
-	spoken       *ui.Set[string]
-	play         func(string)
-	speak        func(id, text string, preview bool)
-	speech       chan speechRequest
-	cancelSpeech context.CancelFunc
-	lastID       string
-	lastTime     time.Time
-	request      uint64
-	player       *audio.Player
-	gain         float64
+	volume         *ui.Signal[float64]
+	disabled       *ui.Set[string]
+	spoken         *ui.Set[string]
+	play           func(string)
+	speak          func(id, text string, preview bool)
+	speech         chan speechRequest
+	cancelSpeech   context.CancelFunc
+	speechSlot     chan struct{}
+	speechLanguage string
+	lastID         string
+	lastTime       time.Time
+	request        uint64
+	player         *audio.Player
+	gain           float64
 }
 
 func (fx *soundEffects) notify(id string) {
@@ -263,7 +266,7 @@ func (fx *soundEffects) renderSettings() {
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12), s.Padding(12, 0)).Children(func() {
 			ui.Text(locales.MasterVolume()).Style(s.FontSize(14), s.FontWeight(s.Medium))
-			ui.StepSlider(fx.volume, 0, 150, 1).Label(locales.SoundVolume()).OnChange(fx.updateVolume).Style(s.Grow(1))
+			ui.StepSlider(fx.volume, 0, storage.MaxSoundVolume, 1).Label(locales.SoundVolume()).OnChange(fx.updateVolume).Style(s.Grow(1))
 			ui.Text(func() string { return fmt.Sprintf("%.0f%%", fx.volume.Get()) }).Style(s.Width(42), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 		})
 		const common = 4

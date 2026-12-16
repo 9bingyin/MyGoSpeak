@@ -2,19 +2,21 @@ package desktop
 
 import (
 	"context"
+	"errors"
+	"log"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/egoist/mygo/i18n"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/storage"
 	"mygospeak/locales"
 )
 
 type speechRequest struct {
-	id, text, language string
-	volume             float64
-	preview            bool
+	id, text string
+	volume   float64
 }
 
 func (fx *soundEffects) stopSpeech() {
@@ -31,83 +33,113 @@ func (w *Window) speakSound(id, text string, preview bool) {
 	if volume == 0 {
 		return
 	}
-	if fx.speech == nil {
-		ctx, cancel := context.WithCancel(w.ctx)
-		fx.cancelSpeech = cancel
-		fx.speech = make(chan speechRequest, 8)
-		go w.runSpeech(ctx, fx.speech)
-	}
 	_, tag, _ := locales.Catalog.Message(i18n.Locale(), "spokenNotification")
 	language, _, _ := strings.Cut(tag, "-")
+	if preview || fx.speechLanguage != language {
+		fx.stopSpeech()
+	}
+	if fx.speech == nil {
+		ctx, cancel := context.WithCancel(w.ctx)
+		// Keep only a short burst of channel changes; overflow uses the sound effect.
+		requests := make(chan speechRequest, 3)
+		fx.cancelSpeech, fx.speech, fx.speechLanguage = cancel, requests, language
+		if fx.speechSlot == nil {
+			fx.speechSlot = make(chan struct{}, 1)
+		}
+		slot := fx.speechSlot
+		go func() {
+			// Wait for the previous voice to close, unless a newer preview replaces us.
+			select {
+			case <-ctx.Done():
+				return
+			case slot <- struct{}{}:
+				defer func() { <-slot }()
+			}
+			runSpeech(ctx, requests, language, audioengine.NewSpeech, func(id string, err error) {
+				w.dispatch(func() {
+					if ctx.Err() == nil {
+						w.notifyError(locales.SpeechFailed(), err)
+						fx.notify(id)
+					}
+				})
+			})
+		}()
+	}
 	select {
-	case fx.speech <- speechRequest{id, text, language, volume / 150, preview}:
+	case fx.speech <- speechRequest{id, text, volume / storage.MaxSoundVolume}:
 	default:
 		fx.notify(id)
 	}
 }
 
-func (w *Window) runSpeech(ctx context.Context, requests <-chan speechRequest) {
+func runSpeech(ctx context.Context, requests <-chan speechRequest, language string, open func() (audioengine.Speech, error), fallback func(string, error)) {
 	var voice audioengine.Speech
-	var language string
-	closeVoice := func() {
+	var closeVoice func() error
+	defer func() {
 		if voice != nil {
-			w.notifyError(locales.SpeechFailed(), voice.Close())
-			voice = nil
-			language = ""
+			if err := closeVoice(); err != nil {
+				log.Printf("close speech: %v", err)
+			}
 		}
-	}
-	defer closeVoice()
+	}()
 	speak := func(req speechRequest) error {
 		if voice == nil {
-			var err error
-			voice, err = audioengine.NewSpeech()
+			v, err := open()
 			if err != nil {
 				return err
 			}
-		}
-		if language != req.language {
-			if err := voice.SetLanguage(req.language); err != nil {
+			voice = v
+			// Close interrupts Speak. Wait for the same close before starting a new run.
+			closeOnce := sync.OnceValue(v.Close)
+			stop := context.AfterFunc(ctx, func() { _ = closeOnce() })
+			closeVoice = func() error {
+				stop()
+				return closeOnce()
+			}
+			if err := v.SetLanguage(language); err != nil {
 				return err
 			}
-			language = req.language
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		return voice.Speak(req.text, req.volume, req.preview)
+		return voice.Speak(req.text, req.volume)
 	}
-	var idle <-chan time.Time
+
 	failed := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-idle:
-			// Speech Dispatcher polls its socket even when nothing is playing.
-			closeVoice()
-			idle = nil
-		case req := <-requests:
-			if ctx.Err() != nil {
+		case req, ok := <-requests:
+			if !ok || ctx.Err() != nil {
 				return
 			}
 			err := speak(req)
+			if ctx.Err() != nil {
+				return
+			}
+			if errors.Is(err, context.Canceled) {
+				continue
+			}
 			if err == nil {
-				idle = time.After(time.Minute)
 				failed = false
 				continue
 			}
-			closeVoice()
-			showError := !failed || req.preview
+			if voice != nil {
+				if cleanup := closeVoice(); cleanup != nil {
+					err = errors.Join(err, cleanup)
+				}
+				voice = nil
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if failed {
+				err = nil
+			}
 			failed = true
-			w.dispatch(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				if showError {
-					w.notifyError(locales.SpeechFailed(), err)
-				}
-				w.sounds.notify(req.id)
-			})
+			fallback(req.id, err)
 		}
 	}
 }
