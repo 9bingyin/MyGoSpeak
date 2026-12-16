@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.3) - 2026-12-16
+
+### Added
+
+- Read the DeepFilterNet, Opus and FFmpeg licenses offline under Settings → About → Open-Source Licenses. The installer no longer places separate license files next to the app.
+
+### Changed
+
+- Raise quiet voices faster and remember each speaker's original loudness instead of the applied gain. The client relearns automatic levels after the upgrade and keeps manual volume settings.
+- Share one Cargo workspace across the Rust modules and keep native build caches separate for each build environment.
+
+### Fixed
+
+- Keep member volume and mute settings tied to the correct connection when reconnecting or switching servers.
+- Handle unaligned pixel data when capturing HDR screens on Windows.
+
 ## [0.1.0-alpha.2](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.2) - 2026-12-16
 
 ### Changed
