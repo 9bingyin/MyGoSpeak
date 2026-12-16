@@ -701,6 +701,37 @@ func TestWindowLanguage(t *testing.T) {
 	}
 }
 
+func TestWindowLanguagePersistsAcrossRemount(t *testing.T) {
+	stores := newTestStores(t.TempDir())
+	w, tt, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), stores)
+	tt.SetLocale("zh-Hans")
+	w.setLocale = tt.SetLocale
+	w.showSettings(settingsTabAppearance)
+	flush()
+
+	for _, step := range []struct{ menu, choice, want string }{
+		{"语言", "English", "en"},
+		{"Language", "简体中文", "zh-Hans"},
+		{"语言", "English", "en"},
+		{"Language", "System", storage.LanguageSystem},
+	} {
+		if err := tt.Click(step.menu); err != nil {
+			t.Fatal(err)
+		}
+		if err := tt.Click(step.choice); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+		cfg, err := stores.Config.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Language != step.want {
+			t.Fatalf("after choosing %q: saved %q, want %q", step.choice, cfg.Language, step.want)
+		}
+	}
+}
+
 func TestWindowThemeFollowsSystem(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("choose", func(t *testing.T) {

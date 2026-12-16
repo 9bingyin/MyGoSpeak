@@ -198,8 +198,9 @@ func (w *Window) renderSettingsAppearanceTab() {
 			}
 			return cmp.Or(i18n.Autonym(tag), tag)
 		}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() {
-			if mygo.App.IsReady() {
-				mygo.App.SetLocale(w.language.Peek())
+			if w.setLocale != nil {
+				// SetLocale can remount the view. Let the config watcher save this edit first.
+				w.dispatch(func() { w.setLocale(w.language.Peek()) })
 			}
 		})
 	})

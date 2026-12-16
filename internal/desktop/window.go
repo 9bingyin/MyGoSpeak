@@ -200,6 +200,7 @@ type Window struct {
 	quickNickname     *ui.Signal[string]
 
 	language              *ui.Signal[string]
+	setLocale             func(string)
 	themeMode             *ui.Signal[int]
 	lightTheme, darkTheme *ui.Signal[int]
 	themeAccent           *ui.Signal[int]
@@ -252,10 +253,6 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 	ctx, cancel := context.WithCancel(context.Background())
 
 	defaults := storage.DefaultAudioConfig()
-	initialLang := ""
-	if mygo.App.IsReady() {
-		initialLang = configLanguageToTag(mygo.App.ChosenLocale())
-	}
 	w := &Window{
 		service:      service,
 		store:        stores.Profiles,
@@ -277,7 +274,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		quickAddress:      ui.NewSignal(""),
 		quickNickname:     ui.NewSignal("TeamSpeakUser"),
 
-		language:        ui.NewSignal(initialLang),
+		language:        ui.NewSignal(""),
 		themeMode:       ui.NewSignal(0),
 		lightTheme:      ui.NewSignal(0),
 		darkTheme:       ui.NewSignal(0),
@@ -338,6 +335,10 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		},
 	}
 
+	if mygo.App.IsReady() {
+		w.language.Set(configLanguageToTag(mygo.App.ChosenLocale()))
+		w.setLocale = mygo.App.SetLocale
+	}
 	w.account = newAccountController(w, stores.Secrets)
 	w.audio = newAudioController(&w.settings, w.dispatch, w.notifyError, w.snapshot.Peek)
 	w.live = newLiveController(w)
