@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.5](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.5) - 2026-12-17
+
+### Added
+
+- Find codec licenses, source code and patches under Settings → About → Open-Source Licenses.
+- Run MyGoSpeak on Linux with `nix run`. Use `nix build .#dist` to build packages for the Linux host and both Windows architectures.
+
+### Changed
+
+- Windows now uses x264 instead of OpenH264 for H.264 software encoding. The OpenH264 toggle has been removed.
+- Windows and Linux ship fewer shared libraries by bundling codecs into FFmpeg. Linux retains software encoding for H.264, H.265 and AV1.
+- Nix builds can reuse the native audio and video engines from the MyGoSpeak Cachix cache.
+
+### Fixed
+
+- Flush the SVT-AV1 encoder when a stream stops or changes resolution so it shuts down cleanly even with queued frames.
+
 ## [0.1.0-alpha.4](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.4) - 2026-12-17
 
 ### Fixed
