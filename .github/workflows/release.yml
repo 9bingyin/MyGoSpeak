@@ -34,8 +34,7 @@ jobs:
         uses: cachix/install-nix-action@v32
         with:
           extra_nix_config: |
-            extra-substituters = https://mygospeak.cachix.org
-            extra-trusted-public-keys = mygospeak.cachix.org-1:wUNQngU+rbvD6jJA1uIUCtTaaRJS0o2d0xoq7nxaPA4=
+            accept-flake-config = true
       - name: Cachix
         uses: cachix/cachix-action@v18
         with:
@@ -48,7 +47,7 @@ jobs:
           MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65 }}
         run: |
           : "${MYGO_UPDATER_PRIVATE_KEY:?}" "${MYGO_UPDATER_PRIVATE_KEY_ML_DSA_65:?}"
-          nix run .#${{ matrix.app }}
+          nix run .#${{ matrix.app }} -- "$PWD/release"
       - name: Collect
         env:
           TARGET: ${{ matrix.target }}
@@ -56,7 +55,6 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           archive="mygospeak-$version-$TARGET.tar.gz"
           manifest="update-$TARGET.json"
-          mkdir release
           cd "build/$TARGET"
           jq -e --arg version "$version" --arg archive "$archive" '
             .version == $version and (.url | endswith("/" + $archive)) and
@@ -65,14 +63,7 @@ jobs:
               any(.signatures[]?; .algorithm == "ml-dsa-65" and (.signature | length > 0)))
           ' "$manifest"
           shopt -s nullglob
-          files=("$archive" "$manifest" ./*.delta)
-          case "$TARGET" in
-            windows-amd64) files+=("mygospeak-setup-$version-amd64.exe" "../mygospeak-$version-$TARGET.zip" install.ps1) ;;
-            windows-arm64) files+=("mygospeak-setup-$version-arm64.exe" "../mygospeak-$version-$TARGET.zip") ;;
-            darwin-arm64) files+=("mygospeak-$version-arm64.dmg") ;;
-            linux-amd64) files+=(install.sh) ;;
-          esac
-          cp "${files[@]}" ../../release/
+          cp "$archive" "$manifest" ./*.delta ../../release/
       - name: Upload
         uses: actions/upload-artifact@v7
         with:
@@ -102,13 +93,41 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag=$GITHUB_REF_NAME
-          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
-            if [ "$draft" != true ]; then
+          version=${tag#v}
+          repo="https://github.com/$GH_REPO"
+          download="$repo/releases/download/$tag"
+          app="$download/mygospeak-$version"
+          setup="$download/mygospeak-setup-$version"
+          # MyGo extracts this version's Markdown from CHANGELOG.md when signing updates.
+          changes=$(jq -er '.notes | strings | select(length > 0)' release/update-linux-amd64.json)
+          cat > notes.md <<EOF
+          ## Downloads
+
+          | Platform | x64 | ARM64 |
+          | --- | --- | --- |
+          | Windows | [Installer]($setup-amd64.exe) · [Portable]($app-windows-amd64.zip) | [Installer]($setup-arm64.exe) · [Portable]($app-windows-arm64.zip) |
+          | macOS | — | [DMG]($app-arm64.dmg) |
+          | Linux | [TAR.GZ]($app-linux-amd64.tar.gz) | [TAR.GZ]($app-linux-arm64.tar.gz) |
+
+          ## What's Changed
+
+          $changes
+
+          [Full Changelog]($repo/blob/$tag/CHANGELOG.md) · [Checksums]($download/SHA256SUMS) · [Third-party sources]($repo/blob/$tag/internal/desktop/licenses/SOURCES) · [Build configuration]($repo/tree/$tag/nix)
+          EOF
+
+          if draft=$(gh release view "$tag" --json isDraft,body); then
+            if ! jq -e .isDraft <<< "$draft" > /dev/null; then
               echo "Refusing to replace assets of a published release: $tag" >&2
               exit 1
             fi
+            body=$(jq -r '.body // ""' <<< "$draft")
+            if [[ "$body" != *"$setup-amd64.exe"* ]]; then
+              printf '\n%s\n' "$body" >> notes.md
+              gh release edit "$tag" --notes-file notes.md
+            fi
           else
-            gh release create "$tag" --draft --verify-tag --generate-notes --title "$tag"
+            gh release create "$tag" --draft --verify-tag --title "$tag" --notes-file notes.md
           fi
           gh release upload "$tag" --clobber release/*
           gh release edit "$tag" --verify-tag --draft=false --prerelease=${{ contains(github.ref_name, '-') }}

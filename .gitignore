@@ -1,6 +1,8 @@
 .direnv/
 /go.work
 /go.work.sum
+/result
+/result-*
 .mygo/
 build/
 dist/

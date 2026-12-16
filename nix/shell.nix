@@ -1,90 +1,67 @@
+{ inputs, lib, ... }:
 {
-  lib,
-  stdenv,
-  apple-sdk_15 ? null,
-  mkShell,
-  pkg-config,
-  bun,
-  cargo,
-  clippy,
-  cmake,
-  delve,
-  go,
-  golangci-lint,
-  gopls,
-  rust-analyzer,
-  rustc,
-  rustfmt,
-  alsa-lib,
-  cairo,
-  ffmpeg,
-  fontconfig,
-  gdk-pixbuf,
-  glib,
-  gtk4,
-  harfbuzz,
-  libepoxy,
-  libglvnd,
-  libpulseaudio,
-  libsecret,
-  libva,
-  libx11,
-  pango,
-  pipewire,
-  vulkan-loader,
-}:
-let
-  inherit (stdenv.hostPlatform) isLinux isDarwin;
-in
-mkShell {
-  env.CGO_ENABLED = "0";
+  imports = [ inputs.treefmt-nix.flakeModule ];
 
-  buildInputs =
-    lib.optionals isLinux [
-      alsa-lib
-      ffmpeg.dev
-      libva
-      libx11
-      pipewire.dev
-    ]
-    ++ lib.optional isDarwin apple-sdk_15;
+  perSystem =
+    { pkgs, config, ... }:
+    let
+      inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      inherit (config.packages) mygo;
+      runtimeLibs = config.packages.mygospeak.runtimeLibs or [ ];
+    in
+    {
+      treefmt = {
+        projectRootFile = "flake.nix";
+        settings.global.excludes = [
+          ".agents/**"
+          "**/mygo.rs"
+          "**/*_native.go"
+          "**/target/**"
+        ];
+        programs = {
+          gofmt.enable = true;
+          nixfmt.enable = true;
+          prettier.enable = true;
+          rustfmt.enable = true;
+        };
+      };
 
-  packages = [
-    bun
-    cargo
-    clippy
-    cmake
-    delve
-    go
-    golangci-lint
-    gopls
-    rust-analyzer
-    rustc
-    rustfmt
-  ]
-  ++ lib.optional isLinux pkg-config;
+      devShells.default = pkgs.mkShell {
+        env.CGO_ENABLED = "0";
+        buildInputs =
+          with pkgs;
+          lib.optionals isLinux [
+            alsa-lib
+            ffmpeg.dev
+            libva
+            libx11
+            pipewire.dev
+          ]
+          ++ lib.optional isDarwin apple-sdk_15;
 
-  shellHook = lib.optionalString isLinux ''
-    export LD_LIBRARY_PATH="${
-      lib.makeLibraryPath [
-        alsa-lib
-        cairo
-        ffmpeg
-        fontconfig
-        gdk-pixbuf
-        glib
-        gtk4
-        harfbuzz
-        libepoxy
-        libglvnd
-        libpulseaudio
-        libsecret
-        libva
-        libx11
-        pango
-        pipewire
-        vulkan-loader
-      ]
-    }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  '';
+        packages =
+          with pkgs;
+          [
+            mygo
+            bun
+            cargo
+            clippy
+            cmake
+            delve
+            go
+            golangci-lint
+            gopls
+            rust-analyzer
+            rustc
+            rustfmt
+          ]
+          ++ lib.optional isLinux pkg-config;
+
+        shellHook = lib.optionalString isLinux ''
+          export LD_LIBRARY_PATH="${
+            lib.makeLibraryPath ([ pkgs.ffmpeg ] ++ runtimeLibs)
+          }''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        '';
+      };
+    };
 }
