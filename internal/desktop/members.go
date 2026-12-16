@@ -36,7 +36,10 @@ func memberLevelKey(serverUID, uid string) uint64 {
 
 func (w *Window) watchMemberGains() {
 	server := ui.NewMemo(func() string { return w.snapshot.Get().ServerUID })
-	session := ui.NewMemo(func() uint64 { return w.snapshot.Get().ConnectionID })
+	connection := ui.NewMemo(func() [2]uint64 {
+		snap := w.snapshot.Get()
+		return [2]uint64{snap.SessionGen, snap.ConnectionID}
+	})
 	members := ui.NewMemoFunc(func() map[ts.ClientID]string {
 		byID := make(map[ts.ClientID]string)
 		for _, member := range w.serverView.Get().Clients() {
@@ -59,7 +62,7 @@ func (w *Window) watchMemberGains() {
 		return result
 	}, maps.Equal)
 	ui.Effect(func() {
-		volumes, conn := w.memberVolumes.Get(), session.Get()
+		volumes, conn := w.memberVolumes.Get(), connection.Get()
 		if w.audio.service == nil {
 			return
 		}
@@ -73,7 +76,7 @@ func (w *Window) watchMemberGains() {
 			}
 			gains[id] = gain
 		}
-		w.audio.service.SetMemberGains(conn, gains)
+		w.audio.service.SetMemberGains(conn[0], conn[1], gains)
 	})
 }
 

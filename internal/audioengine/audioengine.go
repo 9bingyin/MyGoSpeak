@@ -37,9 +37,9 @@ type SpeakerGain struct {
 }
 
 type SpeakerLevel struct {
-	LevelKey  uint64    `json:"key"`
-	GainDB    float64   `json:"gain_db"`
-	LearnedAt time.Time `json:"learned_at"`
+	LevelKey   uint64    `json:"key"`
+	SpeechLUFS float64   `json:"speech_lufs"`
+	LearnedAt  time.Time `json:"learned_at"`
 }
 
 // Stats combines engine counters with readings from the current audio frames.

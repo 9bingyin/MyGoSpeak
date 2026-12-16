@@ -6,7 +6,9 @@ use opus_codec::{Channels, Decoder, packet_channels};
 use crate::dsp::PLAYBACK_TARGET_RING_SAMPLES;
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::jitter::{AdaptiveJitterBuffer, MAX_RECV_OPUS_BYTES, PopAction, PushOutcome};
-use crate::leveler::{DEFAULT_TARGET_LUFS, FrameKind, MAX_GAIN_DB, MIN_GAIN_DB, SpeakerLeveler};
+use crate::leveler::{
+    DEFAULT_TARGET_LUFS, FrameKind, MAX_SPEECH_LUFS, MIN_SPEECH_LUFS, SpeakerLeveler,
+};
 use crate::state::{MixerEvent, SharedState, SpeakerGain, SpeakerLevel};
 use ringbuf::{
     HeapProd,
@@ -127,12 +129,14 @@ impl SpeakerTrack {
 }
 
 const GAIN_TTL: Duration = Duration::from_hours(7 * 24);
+const LEVEL_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+const LEVEL_CHANGE_THRESHOLD_DB: f64 = 0.25;
 const MAX_REMEMBERED_GAINS: usize = 256;
 
 impl SpeakerLevel {
     fn valid_at(&self, now: SystemTime) -> bool {
         self.level_key != 0
-            && (MIN_GAIN_DB..=MAX_GAIN_DB).contains(&self.gain_db)
+            && (MIN_SPEECH_LUFS..=MAX_SPEECH_LUFS).contains(&self.speech_lufs)
             && now
                 .duration_since(self.learned_at)
                 .is_ok_and(|age| age < GAIN_TTL)
@@ -172,24 +176,34 @@ impl SpeakerLevels {
                     .remembered
                     .get(&level_key)
                     .filter(|level| level.valid_at(SystemTime::now()))
-                    .map(|level| level.gain_db);
-                slot.insert_entry((level_key, SpeakerLeveler::new(previous)))
+                    .map(|level| level.speech_lufs);
+                slot.insert_entry((level_key, SpeakerLeveler::new(previous, lufs)))
                     .into_mut()
             }
         };
-        leveler.process_in_place(samples, kind, lufs);
-        if level_key == 0 || kind != FrameKind::Normal {
+        let learned_lufs = leveler.process_in_place(samples, kind, lufs);
+        if level_key == 0 {
             return;
         }
-        let Some(gain) = leveler.learned_gain_db() else {
+        let Some(speech_lufs) = learned_lufs else {
             return;
         };
+        let now = SystemTime::now();
+        let should_update = self.remembered.get(&level_key).is_none_or(|prev| {
+            (prev.speech_lufs - speech_lufs).abs() >= LEVEL_CHANGE_THRESHOLD_DB
+                || now
+                    .duration_since(prev.learned_at)
+                    .is_ok_and(|age| age >= LEVEL_REFRESH_INTERVAL)
+        });
+        if !should_update {
+            return;
+        }
         self.remembered.insert(
             level_key,
             SpeakerLevel {
                 level_key,
-                gain_db: gain,
-                learned_at: SystemTime::now(),
+                speech_lufs,
+                learned_at: now,
             },
         );
         if self.remembered.len() > MAX_REMEMBERED_GAINS {
@@ -710,27 +724,79 @@ mod tests {
         };
         let learned = feed(&mut mixer, 1, 42, 100);
         mixer.remove_speaker(1);
-        let resumed = feed(&mut mixer, 2, 42, 15);
+        let resumed = feed(&mut mixer, 2, 42, 8);
         assert!(
-            resumed > 8.0 && resumed <= learned + 2.0,
-            "{learned} -> {resumed}"
+            (resumed - learned).abs() < 2.0,
+            "expected fast speech-confirmed restore: {learned:.2} -> {resumed:.2}"
         );
-        assert!(feed(&mut mixer, 2, 43, 15) < 2.0);
+        // An unremembered speaker has barely started ramping after 8 frames (~160 ms).
+        assert!(feed(&mut mixer, 2, 43, 8) < 5.0);
         mixer.clear();
-        assert!(feed(&mut mixer, 3, 42, 15) > 8.0);
+        assert!(feed(&mut mixer, 3, 42, 8) > learned - 2.0);
         let mut saved = mixer.speaker_levels();
         assert_eq!(saved.len(), 1);
         saved[0].learned_at -= Duration::from_hours(6 * 24);
         let mut restarted = SpeakerMixer::new();
         restarted.restore_speaker_levels(saved.clone());
-        assert!(feed(&mut restarted, 4, 42, 15) > 8.0);
+        // Adapting target LUFS automatically recomputes the restored gain from stored speech_lufs.
+        restarted.target_lufs = DEFAULT_TARGET_LUFS + 4.0;
+        let resumed_louder = feed(&mut restarted, 4, 42, 8);
+        assert!(
+            resumed_louder > resumed + 3.0,
+            "expected higher target to apply higher gain: {resumed:.2} -> {resumed_louder:.2}"
+        );
+        // Short utterance (< 1.5s) does not overwrite the remembered record.
         assert_eq!(restarted.speaker_levels(), saved);
+        // Legacy records without speech_lufs (deserialized as 0.0) are ignored automatically.
+        restarted.restore_speaker_levels(vec![SpeakerLevel {
+            level_key: 99,
+            speech_lufs: 0.0,
+            learned_at: SystemTime::now(),
+        }]);
+        assert_eq!(restarted.speaker_levels(), Vec::new());
         saved[0].learned_at -= Duration::from_hours(24);
         restarted.clear();
         restarted.restore_speaker_levels(saved);
         assert_eq!(restarted.speaker_levels(), Vec::new());
-        assert!(feed(&mut restarted, 5, 42, 15) < 2.0);
+        assert!(feed(&mut restarted, 5, 42, 8) < 5.0);
         Ok(())
+    }
+
+    #[test]
+    fn silence_frame_does_not_refresh_or_overwrite_shared_member_history() {
+        let mut levels = SpeakerLevels::default();
+        let target = Some(DEFAULT_TARGET_LUFS);
+        // Normal speech track (key 2) learns quiet speech.
+        for idx in 0..90 {
+            let mut pcm = quiet_speech(idx);
+            levels.apply(2, 42, &mut pcm, Channels::Mono, FrameKind::Normal, target);
+        }
+        // Whisper track (key 3) sharing the same level_key learns louder speech.
+        for idx in 0..90 {
+            let mut pcm: Vec<f32> = quiet_speech(idx).into_iter().map(|s| s * 8.0).collect();
+            levels.apply(3, 42, &mut pcm, Channels::Mono, FrameKind::Normal, target);
+        }
+        let Some(before) = levels.remembered.get_mut(&42) else {
+            panic!("missing remembered level")
+        };
+        let louder_lufs = before.speech_lufs;
+        before.learned_at -= Duration::from_secs(600);
+        let aged_at = before.learned_at;
+
+        // A single silence frame on the old normal track must neither refresh learned_at
+        // nor overwrite the newer whisper estimate.
+        let mut silence = [0.0f32; FRAME_SAMPLES];
+        levels.apply(
+            2,
+            42,
+            &mut silence,
+            Channels::Mono,
+            FrameKind::Normal,
+            target,
+        );
+        let after = &levels.remembered[&42];
+        assert!((after.speech_lufs - louder_lufs).abs() < 1e-9);
+        assert_eq!(after.learned_at, aged_at);
     }
 
     #[test]

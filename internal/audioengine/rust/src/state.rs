@@ -16,7 +16,7 @@ pub struct SpeakerGain {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerLevel {
     pub level_key: u64,
-    pub gain_db: f64,
+    pub speech_lufs: f64,
     pub learned_at: SystemTime,
 }
 impl SpeakerGain {

@@ -103,7 +103,7 @@ func (f *fakeSessionService) MemberConnection(context.Context, teamspeak.MemberT
 func (f *fakeSessionService) ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error {
 	return nil
 }
-func (f *fakeAudioService) SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain) {}
+func (f *fakeAudioService) SetMemberGains(uint64, uint64, map[ts.ClientID]audioengine.SpeakerGain) {}
 
 type fakeSessionService struct {
 	mu           sync.Mutex

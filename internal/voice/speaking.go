@@ -13,7 +13,7 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 	defer ticker.Stop()
 	retry := time.NewTicker(deviceRetryInterval)
 	defer retry.Stop()
-	save := time.NewTicker(time.Minute)
+	save := time.NewTicker(15 * time.Second)
 	defer save.Stop()
 
 	for {

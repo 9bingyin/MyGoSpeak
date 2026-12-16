@@ -97,7 +97,7 @@ type SessionService interface {
 // AudioService exposes live audio device enumeration, DSP settings, diagnostics, and app audio capture.
 type AudioService interface {
 	live.Playback
-	SetMemberGains(uint64, map[ts.ClientID]audioengine.SpeakerGain)
+	SetMemberGains(gen, session uint64, gains map[ts.ClientID]audioengine.SpeakerGain)
 	InputDevices() ([]audioengine.Device, error)
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioConfig

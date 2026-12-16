@@ -409,7 +409,7 @@ func TestResolveAppDirsXDG(t *testing.T) {
 	if err := stateStore.Save(State{SidebarWidth: 380}); err != nil {
 		t.Fatalf("Save state: %v", err)
 	}
-	if err := stateStore.SaveSpeakerLevels([]SpeakerLevel{{LevelKey: 1, GainDB: 2}}); err != nil {
+	if err := stateStore.SaveSpeakerLevels([]SpeakerLevel{{LevelKey: 1, SpeechLUFS: -24}}); err != nil {
 		t.Fatalf("SaveSpeakerLevels: %v", err)
 	}
 

@@ -393,7 +393,7 @@ func TestSpeakerLevelsSurviveRestart(t *testing.T) {
 	eng := newFakeAudioEngine()
 	p := NewPipeline(eng, storage.NewStateStore(dir))
 	p.Attach(newFakeTransport(42))
-	want := audioengine.SpeakerLevel{LevelKey: 1<<63 + 7, GainDB: 6.25, LearnedAt: time.Now().UTC()}
+	want := audioengine.SpeakerLevel{LevelKey: 1<<63 + 7, SpeechLUFS: -24.25, LearnedAt: time.Now().UTC()}
 	eng.levels = []audioengine.SpeakerLevel{want}
 	p.Detach()
 	restarted := newFakeAudioEngine()
@@ -443,7 +443,7 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	defer p.Detach()
 
 	gain := audioengine.SpeakerGain{Volume: 0.5, LevelKey: 123}
-	p.SetMemberGains(1, map[ts.ClientID]audioengine.SpeakerGain{7: gain, 8: gain})
+	p.SetMemberGains(0, 1, map[ts.ClientID]audioengine.SpeakerGain{7: gain, 8: gain})
 	t0 := time.Now()
 	tr.rxCh <- tsclient.VoicePacket{
 		Session:    1,
@@ -717,4 +717,83 @@ func TestPipelineDetectsTargetAppExitAndNotifiesCallback(t *testing.T) {
 	if eng.appAudioStopCnt != 1 || eng.appAudioID != "" {
 		t.Fatalf("capture still held after target exit: id=%q stops=%d", eng.appAudioID, eng.appAudioStopCnt)
 	}
+}
+
+func TestMemberGainsIsolatedAcrossReusedSessionIDs(t *testing.T) {
+	eng := newFakeAudioEngine()
+	p := NewPipeline(eng, nil)
+
+	waitWrite := func() audioengine.SpeakerGain {
+		t.Helper()
+		select {
+		case rec := <-eng.opusWriteCh:
+			return rec.gain
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for opus write")
+			return audioengine.SpeakerGain{}
+		}
+	}
+
+	pkt := func(session uint64, seq uint16) tsclient.VoicePacket {
+		return tsclient.VoicePacket{
+			Session:  session,
+			ClientID: 7,
+			Seq:      seq,
+			Codec:    ts.CodecOpusVoice,
+			Data:     []byte{0xf8, 0xff, 0xfe},
+		}
+	}
+
+	// Same generation, next session published before old run detaches must not be wiped.
+	tr1 := newFakeTransport(42)
+	p.attachWithOwner(1, 1, tr1, tr1, nil)
+	p.SetMemberGains(1, 1, map[ts.ClientID]audioengine.SpeakerGain{
+		7: {Volume: 0, LevelKey: 123},
+	})
+	reconnectedGain := audioengine.SpeakerGain{Volume: 0.5, LevelKey: 321}
+	p.SetMemberGains(1, 2, map[ts.ClientID]audioengine.SpeakerGain{7: reconnectedGain})
+	p.Detach()
+
+	p.attachWithOwner(1, 2, tr1, tr1, nil)
+	tr1.rxCh <- pkt(2, 1)
+	if got := waitWrite(); got != reconnectedGain {
+		t.Fatalf("expected same-gen next-session gain %+v, got %+v", reconnectedGain, got)
+	}
+
+	// Next generation's gains published before the old connection detaches must not be wiped.
+	nextGain := audioengine.SpeakerGain{Volume: 0.75, LevelKey: 456}
+	p.SetMemberGains(2, 1, map[ts.ClientID]audioengine.SpeakerGain{7: nextGain})
+	p.Detach()
+
+	tr2 := newFakeTransport(42)
+	p.attachWithOwner(2, 1, tr2, tr2, nil)
+	tr2.rxCh <- pkt(1, 2)
+	if got := waitWrite(); got != nextGain {
+		t.Fatalf("expected gen=2 gain %+v, got %+v", nextGain, got)
+	}
+
+	// Switching directly to a new connection reusing Session=1 must never inherit gen=2 gains.
+	tr3 := newFakeTransport(42)
+	p.attachWithOwner(3, 1, tr3, tr3, nil)
+	tr3.rxCh <- pkt(1, 3)
+	if got, want := waitWrite(), (audioengine.SpeakerGain{Volume: 1}); got != want {
+		t.Fatalf("new connection inherited stale gain %+v, want %+v", got, want)
+	}
+	p.Detach()
+
+	// Two Attach() owners reusing Session=1 must also stay isolated after Detach.
+	tr4 := newFakeTransport(42)
+	p.Attach(tr4)
+	p.SetMemberGains(0, 1, map[ts.ClientID]audioengine.SpeakerGain{
+		7: {Volume: 0, LevelKey: 789},
+	})
+	p.Detach()
+
+	tr5 := newFakeTransport(42)
+	p.Attach(tr5)
+	tr5.rxCh <- pkt(1, 4)
+	if got, want := waitWrite(), (audioengine.SpeakerGain{Volume: 1}); got != want {
+		t.Fatalf("new Attach owner inherited stale gain %+v, want %+v", got, want)
+	}
+	p.Detach()
 }

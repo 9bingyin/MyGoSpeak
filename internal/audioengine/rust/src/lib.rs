@@ -91,7 +91,7 @@ impl From<SpeakerLevel> for state::SpeakerLevel {
     fn from(src: SpeakerLevel) -> Self {
         Self {
             level_key: src.level_key,
-            gain_db: src.gain_db,
+            speech_lufs: src.speech_lufs,
             learned_at: src.learned_at,
         }
     }
@@ -100,7 +100,7 @@ impl From<state::SpeakerLevel> for SpeakerLevel {
     fn from(src: state::SpeakerLevel) -> Self {
         Self {
             level_key: src.level_key,
-            gain_db: src.gain_db,
+            speech_lufs: src.speech_lufs,
             learned_at: src.learned_at,
         }
     }
@@ -643,7 +643,7 @@ mod latency_tests {
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
         let mut pkt = [0u8; MAX_RECV_OPUS_BYTES];
-        let mut lvl = SpeakerLeveler::new(None);
+        let mut lvl = SpeakerLeveler::new(None, crate::leveler::DEFAULT_TARGET_LUFS);
         let mut lvl_times = Vec::with_capacity(ITERS);
 
         for i in 0..(WARMUP + ITERS) {

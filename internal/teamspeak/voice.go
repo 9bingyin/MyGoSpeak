@@ -9,7 +9,7 @@ import (
 
 // VoiceController bridges a live teamspeak-go client with the local audio pipeline.
 type VoiceController interface {
-	AttachClient(cli *tsclient.Client, speechLoss func(context.Context) (*float64, error))
+	AttachClient(gen, session uint64, cli *tsclient.Client, speechLoss func(context.Context) (*float64, error))
 	// DetachClient stops voice only if cli is still the attached client (or cli == nil).
 	DetachClient(cli *tsclient.Client)
 	SetMicrophoneMuted(muted bool)
@@ -19,9 +19,10 @@ type VoiceController interface {
 
 type noopVoiceController struct{}
 
-func (noopVoiceController) AttachClient(*tsclient.Client, func(context.Context) (*float64, error)) {}
-func (noopVoiceController) DetachClient(*tsclient.Client)                                          {}
-func (noopVoiceController) SetMicrophoneMuted(bool)                                                {}
-func (noopVoiceController) SetSpeakerMuted(bool)                                                   {}
+func (noopVoiceController) AttachClient(uint64, uint64, *tsclient.Client, func(context.Context) (*float64, error)) {
+}
+func (noopVoiceController) DetachClient(*tsclient.Client) {}
+func (noopVoiceController) SetMicrophoneMuted(bool)       {}
+func (noopVoiceController) SetSpeakerMuted(bool)          {}
 func (noopVoiceController) SetCallbacks(func(map[ts.ClientID]bool), func(error)) {
 }

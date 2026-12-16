@@ -26,13 +26,13 @@ func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
 	return key
 }
 
-func (p *Pipeline) SetMemberGains(session uint64, gains map[ts.ClientID]audioengine.SpeakerGain) {
+func (p *Pipeline) SetMemberGains(gen, session uint64, gains map[ts.ClientID]audioengine.SpeakerGain) {
 	p.mu.Lock()
-	p.gainSession, p.memberGains = session, gains
+	p.gainGen, p.gainSession, p.memberGains = gen, session, gains
 	p.mu.Unlock()
 }
 
-func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
+func (p *Pipeline) runPlayback(ctx context.Context, runGen uint64, transport Transport) {
 	rx, err := transport.OpenVoiceReceiver(tsclient.VoiceReceiverOptions{})
 	if err != nil {
 		p.emitError(err)
@@ -79,7 +79,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, transport Transport) {
 		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
 			p.mu.Lock()
 			gain, ok := p.memberGains[pkt.ClientID]
-			if !ok || p.gainSession != pkt.Session {
+			if !ok || p.gainGen != runGen || p.gainSession != pkt.Session {
 				gain = audioengine.SpeakerGain{Volume: 1}
 			}
 			p.mu.Unlock()

@@ -43,6 +43,8 @@ func (c clientTransport) OpenVoiceReceiver(opts tsclient.VoiceReceiverOptions) (
 }
 
 type activeRun struct {
+	gen         uint64
+	session     uint64
 	owner       any
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -84,6 +86,7 @@ type Pipeline struct {
 	onSpeaking       func(map[ts.ClientID]bool)
 	onError          func(error)
 	onAppAudioChange func(string)
+	gainGen          uint64
 	gainSession      uint64
 	memberGains      map[ts.ClientID]audioengine.SpeakerGain
 	speakingLastAt   map[ts.ClientID]time.Time
@@ -170,12 +173,12 @@ func (p *Pipeline) SetSpeakerMuted(muted bool) {
 }
 
 // AttachClient implements teamspeak.VoiceController for a live teamspeak-go client.
-func (p *Pipeline) AttachClient(cli *tsclient.Client, speechLoss func(context.Context) (*float64, error)) {
+func (p *Pipeline) AttachClient(gen, session uint64, cli *tsclient.Client, speechLoss func(context.Context) (*float64, error)) {
 	if cli == nil {
 		p.Detach()
 		return
 	}
-	p.attachWithOwner(cli, clientTransport{cli}, speechLoss)
+	p.attachWithOwner(gen, session, cli, clientTransport{cli}, speechLoss)
 }
 
 // DetachClient implements teamspeak.VoiceController. It detaches only if cli is still active (or cli == nil).
@@ -195,10 +198,10 @@ func (p *Pipeline) Attach(transport Transport) {
 		p.Detach()
 		return
 	}
-	p.attachWithOwner(transport, transport, nil)
+	p.attachWithOwner(0, 0, transport, transport, nil)
 }
 
-func (p *Pipeline) attachWithOwner(owner any, transport Transport, speechLoss func(context.Context) (*float64, error)) {
+func (p *Pipeline) attachWithOwner(gen, session uint64, owner any, transport Transport, speechLoss func(context.Context) (*float64, error)) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
@@ -207,9 +210,11 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport, speechLoss fu
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	run := &activeRun{
-		owner:  owner,
-		cancel: cancel,
-		done:   done,
+		gen:     gen,
+		session: session,
+		owner:   owner,
+		cancel:  cancel,
+		done:    done,
 	}
 
 	p.mu.Lock()
@@ -240,7 +245,9 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport, speechLoss fu
 			defer p.opMu.Unlock()
 			if p.run == run {
 				p.mu.Lock()
-				delete(p.memberGains, ev.ClientID)
+				if p.matchesGainRunLocked(run) {
+					delete(p.memberGains, ev.ClientID)
+				}
 				p.mu.Unlock()
 				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, false)))
 				p.emitError(p.engine.RemoveSpeaker(speakerTrackKey(ev.ClientID, true)))
@@ -255,7 +262,7 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport, speechLoss fu
 	p.captureErrors, p.playbackErrors = stats.CaptureStreamErrors, stats.PlaybackStreamErrors
 	p.captureRunning, p.playbackRunning = false, false
 	p.startMissingDevicesLocked(settings, true)
-	wg.Go(func() { p.runPlayback(ctx, transport) })
+	wg.Go(func() { p.runPlayback(ctx, gen, transport) })
 	wg.Go(func() { p.runCapture(ctx, transport, &sent) })
 	wg.Go(func() { p.runSpeakerExpiry(ctx) })
 	go func() {
@@ -282,7 +289,9 @@ func (p *Pipeline) detachLocked(expectedOwner any) error {
 	}
 	p.mu.Lock()
 	p.run = nil
-	p.memberGains = nil
+	if p.matchesGainRunLocked(run) {
+		p.memberGains = nil
+	}
 	p.mu.Unlock()
 
 	if run.unsubscribe != nil {
@@ -313,6 +322,10 @@ func (p *Pipeline) detachLocked(expectedOwner any) error {
 		p.speakingPubMu.Unlock()
 	}
 	return err
+}
+
+func (p *Pipeline) matchesGainRunLocked(run *activeRun) bool {
+	return p.gainGen == run.gen && (run.session == 0 || p.gainSession == run.session)
 }
 
 func (p *Pipeline) emitError(err error) {

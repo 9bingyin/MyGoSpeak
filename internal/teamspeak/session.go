@@ -995,7 +995,7 @@ func (s *Session) startVoiceSession(ctx context.Context, cli *tsclient.Client, g
 	s.mu.Unlock()
 
 	s.syncVoiceMuteState()
-	s.voice.AttachClient(cli, func(ctx context.Context) (*float64, error) {
+	s.voice.AttachClient(gen, version.session, cli, func(ctx context.Context) (*float64, error) {
 		info, err := s.selfConnectionInfo(ctx, cli, version.session)
 		return info.outgoingSpeechLoss, err
 	})

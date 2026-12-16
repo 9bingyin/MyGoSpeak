@@ -19,9 +19,9 @@ type MemberVolume struct {
 }
 
 type SpeakerLevel struct {
-	LevelKey  uint64    `json:"key"`
-	GainDB    float64   `json:"gain_db"`
-	LearnedAt time.Time `json:"learned_at"`
+	LevelKey   uint64    `json:"key"`
+	SpeechLUFS float64   `json:"speech_lufs"`
+	LearnedAt  time.Time `json:"learned_at"`
 }
 
 // State holds mutable runtime UI and session state stored under $XDG_STATE_HOME/mygospeak.

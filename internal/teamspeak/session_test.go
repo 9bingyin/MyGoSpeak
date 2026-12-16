@@ -194,7 +194,7 @@ func (f *fakeVoiceController) record(ev string) {
 	f.mu.Unlock()
 }
 
-func (f *fakeVoiceController) AttachClient(*tsclient.Client, func(context.Context) (*float64, error)) {
+func (f *fakeVoiceController) AttachClient(uint64, uint64, *tsclient.Client, func(context.Context) (*float64, error)) {
 }
 func (f *fakeVoiceController) DetachClient(*tsclient.Client) {
 	if f.onDetach != nil {
