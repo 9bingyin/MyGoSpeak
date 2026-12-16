@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.4) - 2026-12-17
+
+### Fixed
+
+- Keep the selected interface language after restarting the app, including when switching back to the system language.
+
 ## [0.1.0-alpha.3](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.3) - 2026-12-16
 
 ### Added
