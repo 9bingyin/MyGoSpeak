@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.2) - 2026-12-16
+
+### Changed
+
+- Bundle libopus in the voice and streaming engines. Voice encoding now adjusts forward error correction based on uplink packet loss reported by the server.
+- Use system speech synthesis for notifications on Linux, Windows and macOS. Limit queued notifications and interrupt playback when previewing a voice.
+- Switch notification sounds to 16-bit ALAC and normalize their loudness to −23 LUFS.
+
 ## [0.1.0-alpha.1](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.1) - 2026-12-16
 
 ### Added
