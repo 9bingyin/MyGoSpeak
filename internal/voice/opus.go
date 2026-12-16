@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/native"
@@ -12,6 +15,7 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/teamspeak"
 )
 
 func speakerTrackKey(id ts.ClientID, whisper bool) uint64 {
@@ -104,11 +108,41 @@ func readCapture(ctx context.Context, poll func(*native.Buffer) (int, error), bu
 	return 0, ctx.Err()
 }
 
-func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
+func (p *Pipeline) runVoiceLoss(ctx context.Context, sent *atomic.Bool, query func(context.Context) (*float64, error), retry bool) {
+	var applied, desired int32
+	failed := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(teamspeak.ConnectionInfoInterval):
+		}
+		if sent.Swap(false) {
+			ratio, err := query(ctx)
+			if ctx.Err() != nil || errors.Is(err, teamspeak.ErrStaleSession) {
+				return
+			}
+			if err != nil && !failed {
+				log.Printf("voice packet loss: %v", err)
+			}
+			failed = err != nil
+			if err == nil && ratio != nil {
+				desired = int32(math.Round(*ratio * 100))
+			}
+		}
+		err := setAudioValue(&applied, desired, p.engine.SetVoicePacketLoss, retry)
+		if err != nil && !retry {
+			p.emitError(err)
+		}
+		retry = err != nil
+	}
+}
+
+func (p *Pipeline) runCapture(ctx context.Context, transport Transport, sent *atomic.Bool) {
 	// RNNoise caches FFT plans per thread. Keep synchronous native reads on one thread.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	sharedBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
+	sharedBuf := native.NewBuffer(maxOpusFrameBytes)
 	var speaking, sendFailed bool
 	codec := ts.CodecOpusVoice
 
@@ -139,8 +173,8 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			stopSpeech()
 			continue
 		}
-		if nBytes > audioengine.MaxOpusFrameBytes {
-			p.emitError(fmt.Errorf("encoded opus frame exceeds payload limit: %d > %d", nBytes, audioengine.MaxOpusFrameBytes))
+		if nBytes > maxOpusFrameBytes {
+			p.emitError(fmt.Errorf("encoded opus frame exceeds payload limit: %d > %d", nBytes, maxOpusFrameBytes))
 			continue
 		}
 
@@ -167,6 +201,7 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport) {
 			stopSpeech()
 			continue
 		}
+		sent.Store(true)
 		sendFailed = false
 		if !speaking {
 			speaking = true

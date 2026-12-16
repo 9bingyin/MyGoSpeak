@@ -316,7 +316,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 		_ = engine.SetAutoLeveling(true)
 
 		playBuf := native.NewBuffer(audioengine.FrameBytes)
-		opusBuf := native.NewBuffer(audioengine.MaxOpusFrameBytes)
+		opusBuf := native.NewBuffer(maxOpusFrameBytes)
 		writeTestFrame(t, playBuf, makeTestSpeechFrame(0, 0.3))
 
 		const trials = 5

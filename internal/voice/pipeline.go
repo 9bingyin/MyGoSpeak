@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	maxOpusFrameBytes   = tsclient.MaxVoiceFrameSize
 	speakerExpiryWindow = 450 * time.Millisecond
 	speakerPollInterval = 150 * time.Millisecond
 	deviceRetryInterval = 2 * time.Second
@@ -73,6 +74,7 @@ type Pipeline struct {
 	streamOpusBuf                   *native.Buffer
 	captureRunning, playbackRunning bool
 	captureErrors, playbackErrors   uint64
+	lastDecoderError                string
 	// speakingPubMu serializes speaking callback invocations so updates never reorder.
 	speakingPubMu sync.Mutex
 
@@ -128,8 +130,7 @@ func (p *Pipeline) Close() error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	p.closed = true
-	p.detachLocked(nil)
-	return p.engine.Close()
+	return combineErrors(p.detachLocked(nil), p.engine.Close())
 }
 
 // SetCallbacks registers optional notifications for active speaker changes and errors.
@@ -169,12 +170,12 @@ func (p *Pipeline) SetSpeakerMuted(muted bool) {
 }
 
 // AttachClient implements teamspeak.VoiceController for a live teamspeak-go client.
-func (p *Pipeline) AttachClient(cli *tsclient.Client) {
+func (p *Pipeline) AttachClient(cli *tsclient.Client, speechLoss func(context.Context) (*float64, error)) {
 	if cli == nil {
 		p.Detach()
 		return
 	}
-	p.attachWithOwner(cli, clientTransport{cli})
+	p.attachWithOwner(cli, clientTransport{cli}, speechLoss)
 }
 
 // DetachClient implements teamspeak.VoiceController. It detaches only if cli is still active (or cli == nil).
@@ -182,10 +183,10 @@ func (p *Pipeline) DetachClient(cli *tsclient.Client) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	if cli == nil {
-		p.detachLocked(nil)
+		p.emitError(p.detachLocked(nil))
 		return
 	}
-	p.detachLocked(cli)
+	p.emitError(p.detachLocked(cli))
 }
 
 // Attach starts real-time voice playback and capture loops for a connected transport.
@@ -194,14 +195,14 @@ func (p *Pipeline) Attach(transport Transport) {
 		p.Detach()
 		return
 	}
-	p.attachWithOwner(transport, transport)
+	p.attachWithOwner(transport, transport, nil)
 }
 
-func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
+func (p *Pipeline) attachWithOwner(owner any, transport Transport, speechLoss func(context.Context) (*float64, error)) {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 
-	p.detachLocked(nil)
+	p.emitError(p.detachLocked(nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -225,6 +226,14 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 	p.sendMu.Unlock()
 	p.emitError(muteErr)
 	p.emitError(p.applyDSP(&settings, settings, true))
+	// OPUS_RESET_STATE preserves settings, including the previous session's loss estimate.
+	resetErr := p.engine.SetVoicePacketLoss(0)
+	p.emitError(resetErr)
+	var wg sync.WaitGroup
+	var sent atomic.Bool
+	if speechLoss != nil {
+		wg.Go(func() { p.runVoiceLoss(ctx, &sent, speechLoss, resetErr != nil) })
+	}
 	if cli, ok := owner.(*tsclient.Client); ok {
 		run.unsubscribe = cli.OnClientLeave(func(ev tsclient.ClientLeaveEvent) {
 			p.opMu.Lock()
@@ -240,13 +249,14 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 		})
 	}
 
-	var wg sync.WaitGroup
-	stats, _ := p.engine.Stats()
+	stats, err := p.engine.Stats()
+	p.emitError(err)
+	p.lastDecoderError = stats.LastDecoderError
 	p.captureErrors, p.playbackErrors = stats.CaptureStreamErrors, stats.PlaybackStreamErrors
 	p.captureRunning, p.playbackRunning = false, false
 	p.startMissingDevicesLocked(settings, true)
 	wg.Go(func() { p.runPlayback(ctx, transport) })
-	wg.Go(func() { p.runCapture(ctx, transport) })
+	wg.Go(func() { p.runCapture(ctx, transport, &sent) })
 	wg.Go(func() { p.runSpeakerExpiry(ctx) })
 	go func() {
 		wg.Wait()
@@ -258,17 +268,17 @@ func (p *Pipeline) attachWithOwner(owner any, transport Transport) {
 func (p *Pipeline) Detach() {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
-	p.detachLocked(nil)
+	p.emitError(p.detachLocked(nil))
 }
 
-func (p *Pipeline) detachLocked(expectedOwner any) {
+func (p *Pipeline) detachLocked(expectedOwner any) error {
 	run := p.run
 	if expectedOwner != nil && (run == nil || run.owner != expectedOwner) {
-		return
+		return nil
 	}
-	p.stopMonitorLocked()
+	err := p.stopMonitorLocked()
 	if run == nil {
-		return
+		return err
 	}
 	p.mu.Lock()
 	p.run = nil
@@ -281,9 +291,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 	run.cancel()
 	<-run.done
 
-	p.emitError(p.engine.StopAppAudio())
-	p.stopDevicesLocked()
-	p.saveSpeakerLevels()
+	err = combineErrors(err, p.engine.StopAppAudio(), p.stopDevicesLocked(), p.saveSpeakerLevels())
 
 	p.mu.Lock()
 	hadApp := p.appAudioID != ""
@@ -304,6 +312,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) {
 		cb(nil)
 		p.speakingPubMu.Unlock()
 	}
+	return err
 }
 
 func (p *Pipeline) emitError(err error) {

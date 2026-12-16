@@ -63,6 +63,7 @@ type Session struct {
 	sessionCancel        context.CancelFunc
 	connectCancel        context.CancelFunc
 	syncedSession        uint64
+	selfInfo             func(context.Context) (ConnectionInfo, error)
 	lastChannel          voiceChannel
 	hasLastParams        bool
 	lastParams           ConnectParams
@@ -669,6 +670,7 @@ func (s *Session) canSyncLocked(v clientSyncVersion) bool {
 func (s *Session) resetClientSyncLocked() {
 	s.clientSyncGen++
 	s.syncedSession = 0
+	s.selfInfo = nil
 	s.syncedStateSeq = 0
 	s.confirmedAway = false
 	s.confirmedAwayMessage = ""
@@ -983,6 +985,9 @@ func (s *Session) startVoiceSession(ctx context.Context, cli *tsclient.Client, g
 		s.lastChannel = voiceChannel{serverUID: uid, id: current}
 	}
 	s.syncedSession = version.session
+	s.selfInfo = shareConnectionInfo(func(ctx context.Context) (ConnectionInfo, error) {
+		return connectionInfo(ctx, cli, version.session, cli.ClientID())
+	})
 	s.finishConnectingLocked()
 	s.reconnecting = false
 	s.lastError = ""
@@ -990,7 +995,10 @@ func (s *Session) startVoiceSession(ctx context.Context, cli *tsclient.Client, g
 	s.mu.Unlock()
 
 	s.syncVoiceMuteState()
-	s.voice.AttachClient(cli)
+	s.voice.AttachClient(cli, func(ctx context.Context) (*float64, error) {
+		info, err := s.selfConnectionInfo(ctx, cli, version.session)
+		return info.outgoingSpeechLoss, err
+	})
 	s.notify()
 
 	go func() {

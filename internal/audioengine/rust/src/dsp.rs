@@ -1,7 +1,4 @@
-/// Internal PCM sample rate used across capture, Opus, leveling, and mixing.
-pub const TARGET_SAMPLE_RATE: u32 = 48_000;
-/// Samples per channel in one 20ms frame at 48kHz.
-pub const FRAME_SAMPLES: usize = 960;
+pub use opus_codec::{FRAME_SAMPLES, SAMPLE_RATE as TARGET_SAMPLE_RATE};
 pub const PLAYBACK_TARGET_RING_SAMPLES: usize = FRAME_SAMPLES;
 
 /// -1.0 dBFS ceiling used by the master bus envelope limiter.

@@ -41,6 +41,7 @@ let
   winCC = "${cc.targetPrefix}${if cc.isClang then "clang" else "gcc"}";
   winCXX = "${cc.targetPrefix}${if cc.isClang then "clang++" else "g++"}";
   winAR = "${cc.bintools.targetPrefix}ar";
+  winThreadFlag = "-L${targetPkgs.windows.mcfgthreads}/lib";
   winRustFlags =
     lib.optionalString (
       !cc.isClang
@@ -74,7 +75,7 @@ writeShellApplication {
   ];
   runtimeEnv = {
     CGO_ENABLED = "0";
-    # MyGo's native cache key does not include the selected toolchain or FFmpeg/Opus builds.
+    # MyGo's native cache key does not include the selected toolchain or FFmpeg build.
     MYGO_NATIVE_CACHE = "off";
     RUSTC = lib.getExe targetPkgs.buildPackages.rustc;
     LIVEENGINE_FFMPEG_DIR = "${media}";
@@ -87,7 +88,6 @@ writeShellApplication {
     PKG_CONFIG_PATH =
       lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
         alsa-lib
-        media.libopus
         libx11
         pipewire
       ]
@@ -100,10 +100,17 @@ writeShellApplication {
       "AR_${winEnvTarget}" = winAR;
       "CARGO_TARGET_${cargoTarget}_LINKER" = winCC;
       "CARGO_TARGET_${cargoTarget}_RUSTFLAGS" = winRustFlags;
+      "CFLAGS_${winEnvTarget}" = lib.concatStringsSep " " (
+        # libopus still builds NEON sources without runtime detection, but omits their declarations.
+        lib.optionals hostPlatform.isAarch64 [
+          "-DOPUS_ARM_MAY_HAVE_NEON"
+          "-DOPUS_ARM_MAY_HAVE_NEON_INTR"
+        ]
+        ++ lib.optional (!cc.isClang) winThreadFlag
+      );
     }
     // lib.optionalAttrs (!cc.isClang) {
-      "CFLAGS_${winEnvTarget}" = "-L${targetPkgs.windows.mcfgthreads}/lib";
-      "CXXFLAGS_${winEnvTarget}" = "-L${targetPkgs.windows.mcfgthreads}/lib";
+      "CXXFLAGS_${winEnvTarget}" = winThreadFlag;
     }
   )
   // lib.optionalAttrs isDarwin {

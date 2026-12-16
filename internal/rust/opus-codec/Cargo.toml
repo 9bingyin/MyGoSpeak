@@ -1,0 +1,22 @@
+[package]
+name = "opus-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[dependencies]
+opusic-sys = { version = "0.7.9", features = ["bundled"] }
+
+# Windows ARM64 guarantees NEON, but libopus has no runtime CPU probe for MinGW ARM.
+[target.'cfg(all(windows, target_arch = "aarch64", target_env = "gnu"))'.dependencies]
+opusic-sys = { version = "0.7.9", features = ["no-runtime-feature-detection"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+redundant_clone = "deny"

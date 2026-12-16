@@ -8,9 +8,9 @@ use crate::{
     mygo::{LiveAudioConfig, OpusPacketInfo},
 };
 use app::{Source, start_app_source};
-use app_audio_capture::{FRAME_SAMPLES, SAMPLE_RATE};
+use app_audio_capture::FRAME_SAMPLES;
 use discovery::Discovery;
-use opus2::{Application, Bitrate, Channels, Encoder};
+use opus_codec::Encoder;
 use ringbuf::{
     HeapCons,
     traits::{Consumer, Observer},
@@ -31,7 +31,12 @@ fn start_system_loopback(_exclude_pid: u32) -> Result<Source, LiveError> {
     ))
 }
 
-const PERIOD: Duration = Duration::from_millis(20);
+const _: () = {
+    assert!(app_audio_capture::SAMPLE_RATE == opus_codec::SAMPLE_RATE);
+    assert!(app_audio_capture::FRAME_SAMPLES == opus_codec::FRAME_SAMPLES);
+};
+const PERIOD: Duration =
+    Duration::from_millis(FRAME_SAMPLES as u64 * 1000 / opus_codec::SAMPLE_RATE as u64);
 
 struct Mixer {
     discovery: Option<Arc<Discovery>>,
@@ -133,6 +138,12 @@ impl Session {
                 "audio apps and gains have different lengths",
             ));
         }
+        let bps = i32::try_from(cfg.bitrate_kbps)
+            .ok()
+            .and_then(|kbps| kbps.checked_mul(1000))
+            .filter(|&bps| bps > 0)
+            .ok_or(LiveError::Invalid("invalid live audio bitrate"))?;
+        let encoder = Encoder::live(bps)?;
         let mut discovery = None;
         let mut sources = Vec::new();
         if cfg.system_exclude_pid != 0 {
@@ -170,12 +181,6 @@ impl Session {
                 sources.push(start_app_source(target, gain as f32)?);
             }
         }
-
-        let mut encoder = Encoder::new(SAMPLE_RATE, Channels::Stereo, Application::Audio)?;
-        let bps = (cfg.bitrate_kbps.clamp(32, 510) as i32) * 1000;
-        encoder
-            .set_bitrate(Bitrate::Bits(bps))
-            .and_then(|_| encoder.set_inband_fec(true))?;
 
         Ok(Self {
             inner: Mutex::new(Mixer {
@@ -234,7 +239,7 @@ impl Session {
                         g.sources.iter_mut().map(|src| (&mut src.frames, src.gain)),
                         master_gain,
                     );
-                    let n = g.encoder.encode_float(&pcm, dst)?;
+                    let n = g.encoder.encode_frame(&pcm, dst)?;
                     g.next_tick += PERIOD;
                     if g.next_tick <= now {
                         g.next_tick = now + PERIOD;
@@ -272,6 +277,20 @@ mod tests {
         let (mut prod, cons) = HeapRb::new(frames.len()).split();
         assert_eq!(prod.push_slice(frames), frames.len());
         cons
+    }
+
+    #[test]
+    fn invalid_bitrate_is_rejected_before_opening_capture() {
+        for bitrate_kbps in [-1, 0, i64::from(i32::MAX), i64::MAX] {
+            let cfg = LiveAudioConfig {
+                bitrate_kbps,
+                ..Default::default()
+            };
+            assert!(matches!(
+                Session::open(cfg),
+                Err(LiveError::Invalid("invalid live audio bitrate"))
+            ));
+        }
     }
 
     #[test]

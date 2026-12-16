@@ -132,7 +132,10 @@ func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) e
 		p.opMu.Unlock()
 		return context.Canceled
 	}
-	p.stopMonitorLocked()
+	if err := p.stopMonitorLocked(); err != nil {
+		p.opMu.Unlock()
+		return err
+	}
 	offline := p.run == nil
 	if err := p.startMonitorLocked(offline); err != nil {
 		p.opMu.Unlock()
@@ -146,7 +149,7 @@ func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) e
 		close(test.done)
 		p.opMu.Lock()
 		if p.monitor == test {
-			p.stopMonitorLocked()
+			p.emitError(p.stopMonitorLocked())
 		}
 		p.opMu.Unlock()
 	}()
@@ -155,7 +158,7 @@ func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) e
 	if offline {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		buf = native.NewBuffer(audioengine.MaxOpusFrameBytes)
+		buf = native.NewBuffer(maxOpusFrameBytes)
 	}
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -204,30 +207,31 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 	}
 	if err := p.engine.SetMicMonitor(true); err != nil {
 		if offline {
-			p.stopDevicesLocked()
+			return combineErrors(err, p.stopDevicesLocked())
 		}
 		return err
 	}
 	return nil
 }
 
-func (p *Pipeline) stopDevicesLocked() {
-	p.emitError(p.engine.StopCapture())
-	p.emitError(p.engine.StopPlayback())
+func (p *Pipeline) stopDevicesLocked() error {
+	err := combineErrors(p.engine.StopCapture(), p.engine.StopPlayback())
 	p.captureRunning, p.playbackRunning = false, false
+	return err
 }
 
-func (p *Pipeline) stopMonitorLocked() {
+func (p *Pipeline) stopMonitorLocked() error {
 	if p.monitor == nil {
-		return
+		return nil
 	}
 	p.monitor.cancel()
 	<-p.monitor.done
 	p.monitor = nil
-	p.emitError(p.engine.SetMicMonitor(false))
+	err := p.engine.SetMicMonitor(false)
 	if p.run == nil {
-		p.stopDevicesLocked()
+		return combineErrors(err, p.stopDevicesLocked())
 	}
+	return err
 }
 
 func (p *Pipeline) startMissingDevicesLocked(s storage.AudioConfig, report bool) {
@@ -256,6 +260,12 @@ func (p *Pipeline) recoverDevices() {
 	stats, err := p.engine.Stats()
 	if err != nil {
 		return
+	}
+	if stats.LastDecoderError != p.lastDecoderError {
+		p.lastDecoderError = stats.LastDecoderError
+		if p.lastDecoderError != "" {
+			p.emitError(errors.New(p.lastDecoderError))
+		}
 	}
 	captureFailed := stats.CaptureStreamErrors != p.captureErrors
 	playbackFailed := stats.PlaybackStreamErrors != p.playbackErrors

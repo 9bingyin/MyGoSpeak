@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -14,6 +15,40 @@ import (
 	"github.com/honeybbq/teamspeak-go/errcode"
 	"github.com/honeybbq/teamspeak-go/identity"
 )
+
+func TestShareConnectionInfo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		read := shareConnectionInfo(func(ctx context.Context) (ConnectionInfo, error) {
+			calls++
+			if calls == 1 {
+				return ConnectionInfo{}, context.DeadlineExceeded
+			}
+			time.Sleep(time.Second)
+			return ConnectionInfo{outgoingSpeechLoss: new(0.0)}, nil
+		})
+		if _, err := read(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				info, err := read(t.Context())
+				if err != nil || info.outgoingSpeechLoss == nil || *info.outgoingSpeechLoss != 0 {
+					t.Errorf("sample: %v, %v", info.outgoingSpeechLoss, err)
+				}
+			})
+		}
+		wg.Wait()
+		if calls != 2 {
+			t.Fatalf("concurrent readers made %d requests", calls-1)
+		}
+		time.Sleep(ConnectionInfoInterval)
+		if _, err := read(t.Context()); err != nil || calls != 3 {
+			t.Fatalf("refresh: calls=%d err=%v", calls, err)
+		}
+	})
+}
 
 func TestSessionAccountPolicyCanReadSession(t *testing.T) {
 	type provider struct {
@@ -159,7 +194,8 @@ func (f *fakeVoiceController) record(ev string) {
 	f.mu.Unlock()
 }
 
-func (f *fakeVoiceController) AttachClient(*tsclient.Client) {}
+func (f *fakeVoiceController) AttachClient(*tsclient.Client, func(context.Context) (*float64, error)) {
+}
 func (f *fakeVoiceController) DetachClient(*tsclient.Client) {
 	if f.onDetach != nil {
 		f.onDetach()

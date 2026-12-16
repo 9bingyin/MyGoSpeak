@@ -25,7 +25,6 @@
   harfbuzz,
   libepoxy,
   libglvnd,
-  libopus,
   libpulseaudio,
   libsecret,
   libva,
@@ -44,7 +43,6 @@ mkShell {
     lib.optionals isLinux [
       alsa-lib
       ffmpeg.dev
-      libopus
       libva
       libx11
       pipewire.dev
@@ -55,6 +53,7 @@ mkShell {
     bun
     cargo
     clippy
+    cmake
     delve
     go
     golangci-lint
@@ -63,8 +62,7 @@ mkShell {
     rustc
     rustfmt
   ]
-  ++ lib.optional isLinux pkg-config
-  ++ lib.optional isDarwin cmake;
+  ++ lib.optional isLinux pkg-config;
 
   shellHook = lib.optionalString isLinux ''
     export LD_LIBRARY_PATH="${
@@ -79,7 +77,6 @@ mkShell {
         harfbuzz
         libepoxy
         libglvnd
-        libopus
         libpulseaudio
         libsecret
         libva

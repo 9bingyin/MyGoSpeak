@@ -1,9 +1,11 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Default)]
 pub struct Stats {
     pub rust_heap_bytes: u64,
     pub playback_stream_errors: u64,
+    pub last_decoder_error: String,
     pub capture_stream_errors: u64,
     pub playback_underruns: u64,
     pub capture_drops: u64,
@@ -29,6 +31,7 @@ pub struct Stats {
 pub struct AtomicStats {
     enabled: AtomicBool,
     playback_stream_errors: AtomicU64,
+    last_decoder_error: Mutex<Option<opus_codec::Error>>,
     capture_stream_errors: AtomicU64,
     playback_underruns: AtomicU64,
     capture_drops: AtomicU64,
@@ -58,6 +61,13 @@ impl AtomicStats {
 
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_decoder_error(&self, error: Option<opus_codec::Error>) {
+        *self
+            .last_decoder_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = error;
     }
 
     pub fn inc_playback_stream_error(&self) {
@@ -118,6 +128,13 @@ impl AtomicStats {
 
     pub fn snapshot(&self) -> Stats {
         let errors = Stats {
+            last_decoder_error: self
+                .last_decoder_error
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             playback_stream_errors: self.playback_stream_errors.load(Ordering::Relaxed),
             capture_stream_errors: self.capture_stream_errors.load(Ordering::Relaxed),
             ..Stats::default()

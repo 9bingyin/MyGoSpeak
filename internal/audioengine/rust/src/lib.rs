@@ -13,7 +13,6 @@ mod mygo;
 mod aec;
 mod app_mix;
 mod capture;
-mod codec;
 mod denoise;
 mod device;
 mod dsp;
@@ -35,11 +34,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use capture::CapturePipeline;
-use codec::MAX_OPUS_FRAME_BYTES;
 use denoise::NoiseMode;
 use device::{Command, run_controller};
 use dsp::FRAME_SAMPLES;
-use error::AudioError;
+use error::{AudioError, combine};
 use mixer::run_mixer_worker;
 use mygo::{AudioApp, Buffer, Device, Engine, Error, SpeakerGain, SpeakerLevel, Stats};
 use state::{MixerEvent, SharedState};
@@ -108,6 +106,7 @@ impl From<stats::Stats> for mygo::Stats {
         Self {
             rust_heap_bytes: src.rust_heap_bytes,
             playback_stream_errors: src.playback_stream_errors,
+            last_decoder_error: src.last_decoder_error,
             capture_stream_errors: src.capture_stream_errors,
             playback_underruns: src.playback_underruns,
             capture_drops: src.capture_drops,
@@ -130,13 +129,13 @@ impl From<stats::Stats> for mygo::Stats {
 }
 
 struct EngineWorkers {
-    cmd_tx: Option<Sender<Command>>,
-    ctl_handle: Option<JoinHandle<()>>,
-    mix_handle: Option<JoinHandle<()>>,
+    cmd_tx: Sender<Command>,
+    ctl_handle: JoinHandle<Result<(), AudioError>>,
+    mix_handle: JoinHandle<()>,
 }
 
 struct AudioEngine {
-    workers: Mutex<EngineWorkers>,
+    workers: Mutex<Option<EngineWorkers>>,
     mixer: SyncSender<MixerEvent>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
@@ -165,11 +164,11 @@ impl AudioEngine {
             .map_err(AudioError::from)?;
 
         Ok(Self {
-            workers: Mutex::new(EngineWorkers {
-                cmd_tx: Some(cmd_tx),
-                ctl_handle: Some(ctl_handle),
-                mix_handle: Some(mix_handle),
-            }),
+            workers: Mutex::new(Some(EngineWorkers {
+                cmd_tx,
+                ctl_handle,
+                mix_handle,
+            })),
             mixer,
             shared,
             capture,
@@ -183,7 +182,7 @@ impl AudioEngine {
         let (reply_tx, reply_rx) = mpsc::channel();
         {
             let workers = self.workers.lock().map_err(|_| AudioError::LockPoisoned)?;
-            let tx = workers.cmd_tx.as_ref().ok_or(AudioError::Closed)?;
+            let tx = &workers.as_ref().ok_or(AudioError::Closed)?.cmd_tx;
             tx.send(build(reply_tx)).map_err(|_| AudioError::Closed)?;
         }
         reply_rx
@@ -227,39 +226,41 @@ impl AudioEngine {
         }
     }
 
-    fn shutdown(&self) {
-        let (cmd_tx, ctl_handle, mix_handle) = {
-            let Ok(mut workers) = self.workers.lock() else {
-                return;
-            };
-            (
-                workers.cmd_tx.take(),
-                workers.ctl_handle.take(),
-                workers.mix_handle.take(),
-            )
+    fn shutdown(&self) -> Result<(), AudioError> {
+        let (workers, lock) = match self.workers.lock() {
+            Ok(mut guard) => (guard.take(), Ok(())),
+            Err(err) => (err.into_inner().take(), Err(AudioError::LockPoisoned)),
         };
-        if let Some(tx) = cmd_tx {
-            let _ = tx.send(Command::Shutdown);
-        }
-        if let Some(h) = ctl_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = mix_handle {
-            let _ = self.mixer.send(MixerEvent::Shutdown);
-            let _ = h.join();
-        }
+        let Some(workers) = workers else {
+            return lock;
+        };
+        // Closing the only command sender lets the controller drain accepted requests.
+        drop(workers.cmd_tx);
+        let controller = workers
+            .ctl_handle
+            .join()
+            .unwrap_or(Err(AudioError::WorkerPanicked("audio controller")));
+        // A disconnected mixer is already exiting; join reports its actual failure.
+        let _ = self.mixer.send(MixerEvent::Shutdown);
+        let mixer = workers
+            .mix_handle
+            .join()
+            .map_err(|_| AudioError::WorkerPanicked("audio mixer"));
+        combine(lock, combine(controller, mixer))
     }
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
-        self.shutdown();
+        if let Err(err) = self.shutdown() {
+            eprintln!("{err}");
+        }
     }
 }
 
 impl Engine for AudioEngine {
     fn close(&self) -> Result<(), Error> {
-        self.shutdown();
+        self.shutdown()?;
         Ok(())
     }
 
@@ -343,6 +344,14 @@ impl Engine for AudioEngine {
                 .map_err(|_| AudioError::LockPoisoned)?
                 .reset_mic();
         }
+        Ok(())
+    }
+
+    fn set_voice_packet_loss(&self, percent: i32) -> Result<(), Error> {
+        self.capture
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?
+            .set_voice_packet_loss(percent)?;
         Ok(())
     }
 
@@ -472,7 +481,7 @@ impl Engine for AudioEngine {
     }
 
     fn poll_capture_opus(&self, buf: Buffer) -> Result<i64, Error> {
-        self.poll_capture(buf, MAX_OPUS_FRAME_BYTES, |cap, out| {
+        self.poll_capture(buf, 1, |cap, out| {
             cap.step_opus_at(&self.shared, out, Instant::now())
         })
     }
@@ -513,19 +522,55 @@ impl Engine for AudioEngine {
     }
 }
 
+#[test]
+fn shutdown_returns_controller_error_after_joining_mixer() -> Result<(), AudioError> {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (mixer, rx) = mpsc::sync_channel(1);
+    let ctl_handle = thread::spawn(move || {
+        assert!(cmd_rx.recv().is_err());
+        Err(AudioError::LockPoisoned)
+    });
+    let mix_handle = thread::spawn(move || {
+        assert!(matches!(rx.recv(), Ok(MixerEvent::Shutdown)));
+    });
+    let engine = AudioEngine {
+        workers: Mutex::new(Some(EngineWorkers {
+            cmd_tx,
+            ctl_handle,
+            mix_handle,
+        })),
+        mixer,
+        shared: Arc::new(SharedState::new()),
+        capture: Arc::new(Mutex::new(CapturePipeline::new()?)),
+    };
+    assert!(matches!(engine.shutdown(), Err(AudioError::LockPoisoned)));
+    engine.shutdown()?;
+
+    // A poisoned lock must still be reported after both workers have exited.
+    let workers = &engine.workers;
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = workers.lock();
+        panic!("poison workers");
+    });
+    assert!(matches!(engine.shutdown(), Err(AudioError::LockPoisoned)));
+    workers.clear_poison();
+    Ok(())
+}
+
 #[cfg(test)]
 mod latency_tests {
     use std::time::Instant;
 
     use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
-    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceDecoder, VoiceEncoder};
     use crate::denoise::{Denoiser, NoiseMode};
     use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
     use crate::error::AudioError;
+    use crate::jitter::MAX_RECV_OPUS_BYTES;
     use crate::leveler::{FrameKind, SpeakerLeveler};
     use crate::mixer::SpeakerMixer;
     use crate::resampler::MonoResampler;
     use crate::stats::AtomicStats;
+    use opus_codec::{Channels, Decoder, Encoder};
 
     fn make_speech_frame(idx: usize, amp: f32) -> [f32; FRAME_SAMPLES] {
         let base = idx * FRAME_SAMPLES;
@@ -588,12 +633,12 @@ mod latency_tests {
         let ns_times = measure_denoiser(&mut ns);
         let df_times = measure_denoiser(&mut Denoiser::new(NoiseMode::DeepFilterNet3));
 
-        let mut enc = VoiceEncoder::new()?;
-        let mut dec = VoiceDecoder::new(opus2::Channels::Mono)?;
+        let mut enc = Encoder::voice()?;
+        let mut dec = Decoder::new(Channels::Mono)?;
         let mut enc_times = Vec::with_capacity(ITERS);
         let mut dec_times = Vec::with_capacity(ITERS);
         let mut full_times = Vec::with_capacity(ITERS);
-        let mut pkt = [0u8; MAX_OPUS_FRAME_BYTES];
+        let mut pkt = [0u8; MAX_RECV_OPUS_BYTES];
         let mut lvl = SpeakerLeveler::new(None);
         let mut lvl_times = Vec::with_capacity(ITERS);
 

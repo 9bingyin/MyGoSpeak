@@ -1,22 +1,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use opus2::{Channels, SoftClip};
+use opus_codec::{Encoder, soft_clip_stereo};
 use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
-
-use crate::codec::VoiceEncoder;
 
 use crate::dsp::FRAME_SAMPLES;
 use crate::error::AudioError;
 
+const _: () = {
+    assert!(app_audio_capture::SAMPLE_RATE == opus_codec::SAMPLE_RATE);
+    assert!(app_audio_capture::FRAME_SAMPLES == opus_codec::FRAME_SAMPLES);
+};
+
 pub(crate) const APP_HANGOVER_FRAMES: usize = 5; // 5 * 20ms = 100ms tail to absorb app-capture jitter
 const APP_MAX_BACKLOG_FRAMES: usize = 4; // 80ms ceiling for smooth music playback
+
 pub struct AppAudio {
     consumer: HeapCons<[f32; 2]>,
     alive: Arc<AtomicBool>,
-    encoder: VoiceEncoder,
-    clip: SoftClip,
+    encoder: Encoder,
+    clip_memory: [f32; 2],
     samples: [[f32; 2]; FRAME_SAMPLES],
     primed: bool,
     hangover: usize,
@@ -27,8 +31,8 @@ impl AppAudio {
         Ok(Self {
             consumer,
             alive,
-            encoder: VoiceEncoder::music()?,
-            clip: SoftClip::new(Channels::Stereo),
+            encoder: Encoder::music()?,
+            clip_memory: [0.0; 2],
             samples: [[0.0; 2]; FRAME_SAMPLES],
             primed: false,
             hangover: 0,
@@ -39,9 +43,9 @@ impl AppAudio {
         self.primed = false;
         self.hangover = 0;
     }
-    pub fn reset_encoder(&mut self) {
-        let _ = self.encoder.reset();
-        self.clip = SoftClip::new(Channels::Stereo);
+    pub fn reset_encoder(&mut self) -> Result<(), opus_codec::Error> {
+        self.clip_memory = [0.0; 2];
+        self.encoder.reset()
     }
     pub fn ended(&self) -> bool {
         !self.alive.load(Ordering::Acquire) && self.consumer.occupied_len() < FRAME_SAMPLES
@@ -52,7 +56,7 @@ impl AppAudio {
         app_active: bool,
         app_vol: f32,
         out: &mut [u8],
-    ) -> Result<usize, AudioError> {
+    ) -> Result<usize, opus_codec::Error> {
         for (pair, &mic) in self.samples.iter_mut().zip(mic) {
             for sample in pair {
                 *sample = if app_active {
@@ -62,9 +66,8 @@ impl AppAudio {
                 };
             }
         }
-        let stereo = self.samples.as_flattened_mut();
-        self.clip.apply(stereo);
-        self.encoder.encode_frame(stereo, out)
+        soft_clip_stereo(&mut self.samples, &mut self.clip_memory);
+        self.encoder.encode_frame(self.samples.as_flattened(), out)
     }
     pub fn read(&mut self, has_mic_frame: bool) -> bool {
         let queued = self.consumer.occupied_len() / FRAME_SAMPLES;

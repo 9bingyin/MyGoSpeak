@@ -120,9 +120,13 @@ func main() {
 			view.Close()
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			_ = session.Disconnect(ctx)
+			if err := session.Disconnect(ctx); err != nil {
+				log.Printf("disconnect: %v", err)
+			}
 			if audioPipeline != nil {
-				_ = audioPipeline.Close()
+				if err := audioPipeline.Close(); err != nil {
+					log.Printf("close audio: %v", err)
+				}
 			}
 		})
 	})

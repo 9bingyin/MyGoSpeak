@@ -242,14 +242,9 @@ impl SpeakerLeveler {
         let prev_gain = db_to_linear(self.gain_db);
         let frame_dt = samples.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
 
-        // PLC frames are synthetic concealment audio: apply current gain without learning from them.
-        if kind != FrameKind::Plc {
-            let quality_weight = match kind {
-                FrameKind::Normal => 1.0,
-                FrameKind::Fec => 0.5,
-                FrameKind::Plc => 0.0,
-            };
-            let has_speech = self.analyze_frame(samples, quality_weight);
+        // A recovered slot can include synthetic samples even when it contains FEC.
+        if kind == FrameKind::Normal {
+            let has_speech = self.analyze_frame(samples);
             self.update_gain(frame_dt, target_lufs, has_speech);
         }
 
@@ -269,7 +264,7 @@ impl SpeakerLeveler {
         self.gain_db == 0.0
     }
 
-    fn analyze_frame(&mut self, samples: &[f32], quality_weight: f64) -> bool {
+    fn analyze_frame(&mut self, samples: &[f32]) -> bool {
         let mut has_speech = false;
         for chunk in samples.chunks(VAD_CHUNK_SAMPLES) {
             let dt = chunk.len() as f64 / f64::from(TARGET_SAMPLE_RATE);
@@ -285,7 +280,7 @@ impl SpeakerLeveler {
                 has_speech = true;
                 self.adjacent_noise = 0;
                 self.adjacent_speech = self.adjacent_speech.saturating_add(1);
-                let weight = f64::from(prob) * quality_weight;
+                let weight = f64::from(prob);
                 self.preliminary.update(k_power, weight, dt);
 
                 if self.adjacent_speech >= ADJACENT_SPEECH_CHUNKS {
@@ -531,7 +526,7 @@ mod tests {
     }
 
     #[test]
-    fn plc_frames_do_not_corrupt_learned_gain() {
+    fn recovered_frames_do_not_corrupt_learned_gain() {
         let mut lvl = SpeakerLeveler::new(None);
         for idx in 0..60 {
             let mut f = speech_like_frame(0.02, idx);
@@ -540,13 +535,15 @@ mod tests {
         let learned = lvl.gain_db;
         assert!(learned > 6.0);
 
-        for _ in 0..20 {
-            let mut plc = vec![0.9f32; FRAME_SAMPLES];
-            lvl.process_in_place(&mut plc, FrameKind::Plc, DEFAULT_TARGET_LUFS);
+        for kind in [FrameKind::Plc, FrameKind::Fec] {
+            for idx in 0..20 {
+                let mut frame = speech_like_frame(0.9, idx);
+                lvl.process_in_place(&mut frame, kind, DEFAULT_TARGET_LUFS);
+            }
         }
         assert!(
             (lvl.gain_db - learned).abs() < 1e-6,
-            "PLC frames must not alter learned gain: before={learned:.2}, after={:.2}",
+            "recovered frames must not alter learned gain: before={learned:.2}, after={:.2}",
             lvl.gain_db
         );
     }

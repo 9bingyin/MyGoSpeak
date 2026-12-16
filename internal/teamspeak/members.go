@@ -40,15 +40,21 @@ func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 	return cli, nil
 }
 
+const ConnectionInfoInterval = 5 * time.Second
+
 type ConnectionInfo struct {
 	ts.ClientConnectionInfo
 	IncomingLoss, OutgoingLoss *float64
+	outgoingSpeechLoss         *float64
 }
 
 func (s *Session) MemberConnection(ctx context.Context, target MemberTarget) (ConnectionInfo, error) {
 	cli, err := s.memberClient(target)
 	if err != nil {
 		return ConnectionInfo{}, err
+	}
+	if target.ID == cli.ClientID() {
+		return s.selfConnectionInfo(ctx, cli, target.Session)
 	}
 	return connectionInfo(ctx, cli, target.Session, target.ID)
 }
@@ -58,8 +64,44 @@ func (s *Session) PacketLoss(ctx context.Context, gen, connection uint64) (incom
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := connectionInfo(ctx, cli, connection, cli.ClientID())
+	info, err := s.selfConnectionInfo(ctx, cli, connection)
 	return info.IncomingLoss, info.OutgoingLoss, err
+}
+
+func (s *Session) selfConnectionInfo(ctx context.Context, cli *tsclient.Client, session uint64) (ConnectionInfo, error) {
+	s.mu.RLock()
+	read := s.selfInfo
+	current := s.client == cli && s.syncedSession == session
+	s.mu.RUnlock()
+	if !current || read == nil || cli.Session() != session {
+		return ConnectionInfo{}, ErrStaleSession
+	}
+	return read(ctx)
+}
+
+// The encoder and connection panels share one sample per session. Waiting for
+// another reader must be cancellable so detaching voice never waits for a UI request.
+func shareConnectionInfo(query func(context.Context) (ConnectionInfo, error)) func(context.Context) (ConnectionInfo, error) {
+	gate := make(chan struct{}, 1)
+	var sample ConnectionInfo
+	var updated time.Time
+	return func(ctx context.Context) (ConnectionInfo, error) {
+		select {
+		case <-ctx.Done():
+			return ConnectionInfo{}, ctx.Err()
+		case gate <- struct{}{}:
+			defer func() { <-gate }()
+		}
+		if !updated.IsZero() && time.Since(updated) < ConnectionInfoInterval {
+			return sample, nil
+		}
+		info, err := query(ctx)
+		if err != nil {
+			return ConnectionInfo{}, err
+		}
+		sample, updated = info, time.Now()
+		return sample, nil
+	}
 }
 
 func connectionInfo(ctx context.Context, cli *tsclient.Client, session uint64, id ts.ClientID) (ConnectionInfo, error) {
@@ -92,6 +134,7 @@ func connectionInfo(ctx context.Context, cli *tsclient.Client, session uint64, i
 		ClientConnectionInfo: info,
 		IncomingLoss:         lossRatio(row["connection_server2client_packetloss_total"]),
 		OutgoingLoss:         lossRatio(row["connection_client2server_packetloss_total"]),
+		outgoingSpeechLoss:   lossRatio(row["connection_client2server_packetloss_speech"]),
 	}, nil
 }
 

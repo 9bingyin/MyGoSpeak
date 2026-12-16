@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/native"
@@ -15,6 +18,7 @@ import (
 
 	"mygospeak/internal/audioengine"
 	"mygospeak/internal/storage"
+	"mygospeak/internal/teamspeak"
 )
 
 type recordedOpusWrite struct {
@@ -31,6 +35,8 @@ type fakeAudioEngine struct {
 	levels           []audioengine.SpeakerLevel
 	opusWrites       []recordedOpusWrite
 	opusWriteCh      chan recordedOpusWrite
+	voiceLoss        []int32
+	lossErr          error
 	resetCount       int
 	resetCh          chan struct{}
 	noiseSuppression audioengine.NoiseMode
@@ -44,6 +50,8 @@ type fakeAudioEngine struct {
 	startPlaybackErr error
 	targetErr        error
 	stopAppErr       error
+	closeErr         error
+	stats            audioengine.Stats
 	closed           bool
 	audioApps        []audioengine.AudioApp
 	appAudioID       string
@@ -67,7 +75,7 @@ func (f *fakeAudioEngine) Close() error {
 	f.mu.Lock()
 	f.closed = true
 	f.mu.Unlock()
-	return nil
+	return f.closeErr
 }
 
 func (f *fakeAudioEngine) InputDevices() ([]audioengine.Device, error)  { return nil, nil }
@@ -101,6 +109,13 @@ func (f *fakeAudioEngine) SetInputMuted(muted bool) error {
 	f.mu.Unlock()
 	return nil
 }
+func (f *fakeAudioEngine) SetVoicePacketLoss(percent int32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.voiceLoss = append(f.voiceLoss, percent)
+	return f.lossErr
+}
+
 func (f *fakeAudioEngine) SetNoiseSuppression(mode audioengine.NoiseMode) error {
 	f.mu.Lock()
 	f.noiseSuppression = mode
@@ -171,7 +186,7 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 }
 func (f *fakeAudioEngine) SetMicMonitor(bool) error          { return nil }
 func (f *fakeAudioEngine) SetDiagnostics(bool) error         { return nil }
-func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return audioengine.Stats{}, nil }
+func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return f.stats, nil }
 func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -280,6 +295,51 @@ func (t *fakeTransport) SendVoiceEncrypted(data []byte, codec ts.Codec) error {
 	default:
 	}
 	return nil
+}
+
+func TestVoiceLossTracksReportedSpeechOnlyAfterSending(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		engine := newFakeAudioEngine()
+		p := NewPipeline(engine, nil)
+		var sent atomic.Bool
+		var queries int
+		var ratio *float64
+		var queryErr error
+		go p.runVoiceLoss(ctx, &sent, func(context.Context) (*float64, error) {
+			queries++
+			return ratio, queryErr
+		}, true) // initial reset failed
+		synctest.Wait()
+		tick := func(active bool) {
+			sent.Store(active)
+			time.Sleep(teamspeak.ConnectionInfoInterval)
+			synctest.Wait()
+		}
+		tick(false)
+		if queries != 0 || !slices.Equal(engine.voiceLoss, []int32{0}) {
+			t.Fatalf("idle reset: queries=%d writes=%v", queries, engine.voiceLoss)
+		}
+		ratio = new(0.126)
+		engine.lossErr = errors.New("set failed")
+		tick(true)
+		engine.lossErr = nil
+		tick(false)
+		tick(true)
+		ratio = nil
+		tick(true)
+		queryErr = context.DeadlineExceeded
+		tick(true)
+		ratio, queryErr = new(0.0), nil
+		tick(true)
+		queryErr = teamspeak.ErrStaleSession
+		tick(true)
+		tick(true)
+		if queries != 6 || !slices.Equal(engine.voiceLoss, []int32{0, 13, 13, 0}) {
+			t.Fatalf("queries=%d writes=%v", queries, engine.voiceLoss)
+		}
+	})
 }
 
 func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
@@ -531,6 +591,30 @@ func TestPipelineApplySettingsFailurePreservesPreviousSettingsForRetry(t *testin
 	eng.mu.Unlock()
 	if gotID != "usb-mic" {
 		t.Fatalf("expected StartCapture(\"usb-mic\") on retry, got %q", gotID)
+	}
+}
+
+func TestCloseRetainsBothFailuresAndReleasesEngine(t *testing.T) {
+	eng := newFakeAudioEngine()
+	eng.stopAppErr, eng.closeErr = errors.New("stop failed"), errors.New("close failed")
+	p := NewPipeline(eng, nil)
+	p.Attach(newFakeTransport(42))
+	err := p.Close()
+	if !errors.Is(err, eng.stopAppErr) || !errors.Is(err, eng.closeErr) || !eng.closed || p.run != nil {
+		t.Fatalf("close: err=%v closed=%t run=%v", err, eng.closed, p.run)
+	}
+}
+
+func TestDecoderErrorReportedOnce(t *testing.T) {
+	eng := newFakeAudioEngine()
+	eng.stats.LastDecoderError = "Opus: invalid state"
+	p := NewPipeline(eng, nil)
+	var reported []string
+	p.SetCallbacks(nil, func(err error) { reported = append(reported, err.Error()) })
+	p.recoverDevices()
+	p.recoverDevices()
+	if !slices.Equal(reported, []string{eng.stats.LastDecoderError}) {
+		t.Fatalf("reported: %v", reported)
 	}
 }
 

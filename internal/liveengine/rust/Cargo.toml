@@ -10,19 +10,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 app-audio-capture = { path = "../../rust/app-audio-capture" }
-opus2 = { version = "0.4", default-features = false, features = ["backend-libopus"] }
+opus-codec = { path = "../../rust/opus-codec" }
 ringbuf = "0.4"
 thiserror = "2"
 
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-opus2 = { version = "0.4", default-features = false, features = ["dynamic"] }
-
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-opus2 = { version = "0.4", default-features = false, features = ["static", "bundled"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-core = "0.62"

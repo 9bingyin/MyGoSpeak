@@ -1,9 +1,8 @@
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::time::{Duration, SystemTime};
 
-use opus2::{Channels, packet};
+use opus_codec::{Channels, Decoder, packet_channels};
 
-use crate::codec::{VoiceDecoder, has_fec};
 use crate::dsp::PLAYBACK_TARGET_RING_SAMPLES;
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, TARGET_SAMPLE_RATE};
 use crate::jitter::{AdaptiveJitterBuffer, MAX_RECV_OPUS_BYTES, PopAction, PushOutcome};
@@ -31,7 +30,7 @@ const IDLE_PRUNE_SAMPLES: usize =
 struct SpeakerTrack {
     pcm_queue: VecDeque<[f32; 2]>,
     jitter: AdaptiveJitterBuffer,
-    decoder: Option<VoiceDecoder>,
+    decoder: Option<Decoder>,
     packet_scratch: [u8; MAX_RECV_OPUS_BYTES],
     idle_samples: usize,
     gain: SpeakerGain,
@@ -56,16 +55,16 @@ impl SpeakerTrack {
         levelers: &mut SpeakerLevels,
         target: Option<f64>,
         stats: &AtomicStats,
-    ) {
+    ) -> Result<(), opus_codec::Error> {
         while self.pcm_queue.len() < needed {
             let (len, expected, kind) = match self.jitter.pop_deadline(&mut self.packet_scratch) {
                 PopAction::Idle => break,
                 PopAction::EndOfSpeech => {
-                    if let Some(dec) = self.decoder.as_mut() {
-                        let _ = dec.reset();
-                    }
                     if let Some((_, leveler)) = levelers.active.get_mut(&key) {
                         leveler.end_talkspurt();
+                    }
+                    if let Some(dec) = self.decoder.as_mut() {
+                        dec.reset()?;
                     }
                     break;
                 }
@@ -77,29 +76,40 @@ impl SpeakerTrack {
                 PopAction::Plc { expected_samples } => (0, expected_samples, FrameKind::Plc),
             };
             let packet = &self.packet_scratch[..len];
-            let kind = if kind == FrameKind::Fec && !has_fec(packet) {
-                FrameKind::Plc
-            } else {
-                kind
-            };
-            if kind != FrameKind::Plc {
-                let Ok(channels) = packet::get_nb_channels(packet) else {
-                    break;
+            if kind == FrameKind::Normal {
+                let Some(channels) = packet_channels(packet) else {
+                    stats.inc_packet_invalid();
+                    continue;
                 };
-                if self.decoder.as_ref().is_none_or(|d| d.channels != channels) {
-                    self.decoder = VoiceDecoder::new(channels).ok();
+                if self
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|d| d.channels() != channels)
+                {
+                    self.decoder = Some(Decoder::new(channels)?);
                 }
             }
             let Some(dec) = self.decoder.as_mut() else {
                 break;
             };
-            let channels = dec.channels;
+            let channels = dec.channels();
             let result = match kind {
-                FrameKind::Normal => dec.decode_packet(packet),
-                FrameKind::Fec => dec.recover(Some(packet), expected),
-                FrameKind::Plc => dec.recover(None, expected),
+                FrameKind::Normal => dec
+                    .decode_packet(packet)
+                    .map(|pcm| (pcm, FrameKind::Normal)),
+                FrameKind::Fec | FrameKind::Plc => {
+                    let next = (kind == FrameKind::Fec).then_some(packet);
+                    dec.recover(next, expected)
+                        .map(|(pcm, fec)| (pcm, if fec { FrameKind::Fec } else { FrameKind::Plc }))
+                }
             };
-            let Ok(samples) = result else { break };
+            let (samples, kind) = match result {
+                Err(err) if err.is_invalid_packet() => {
+                    stats.inc_packet_invalid();
+                    continue;
+                }
+                other => other?,
+            };
             match kind {
                 FrameKind::Fec => stats.inc_frame_fec(),
                 FrameKind::Plc => stats.inc_frame_plc(),
@@ -113,6 +123,7 @@ impl SpeakerTrack {
                 self.pcm_queue.extend(samples.iter().map(|&v| [v; 2]));
             }
         }
+        Ok(())
     }
 }
 
@@ -348,13 +359,16 @@ impl SpeakerMixer {
         let levelers = &mut self.levelers;
 
         self.tracks.retain(|&key, track| {
-            track.refill_from_jitter(
+            if let Err(err) = track.refill_from_jitter(
                 frames,
                 key,
                 levelers,
                 auto_leveling.then_some(self.target_lufs),
                 stats,
-            );
+            ) {
+                track.decoder = None;
+                stats.set_decoder_error(Some(err));
+            }
             if diagnostics && !track.jitter.is_idle() {
                 max_jitter_ms = max_jitter_ms.max(track.jitter.target_buffer_ms());
             }
@@ -371,7 +385,7 @@ impl SpeakerMixer {
                 && track
                     .decoder
                     .as_ref()
-                    .is_none_or(|d| d.channels == Channels::Mono)
+                    .is_none_or(|d| d.channels() == Channels::Mono)
             {
                 if let Some((_, leveler)) = levelers.active.get(&key) {
                     gain_sum += leveler.playback_gain_db();
@@ -472,7 +486,10 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                     let _ = reply.send(mixer.speaker_levels());
                 }
                 MixerEvent::RemoveSpeaker(key) => mixer.remove_speaker(key),
-                MixerEvent::ResetAll => mixer.clear(),
+                MixerEvent::ResetAll => {
+                    mixer.clear();
+                    shared.stats.set_decoder_error(None);
+                }
                 MixerEvent::AttachSink(prod) => {
                     *sink = Some(prod);
                     shared.playback_active.store(false, Ordering::Relaxed);
@@ -480,6 +497,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
                 MixerEvent::DetachSink => {
                     *sink = None;
                     mixer.clear();
+                    shared.stats.set_decoder_error(None);
                     shared.playback_active.store(false, Ordering::Relaxed);
                 }
                 MixerEvent::Shutdown => return false,
@@ -543,7 +561,7 @@ pub fn run_mixer_worker(rx: Receiver<MixerEvent>, shared: Arc<SharedState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::{MAX_OPUS_FRAME_BYTES, VoiceEncoder};
+    use opus_codec::Encoder;
     use std::f32::consts::TAU;
 
     #[test]
@@ -665,8 +683,8 @@ mod tests {
     #[test]
     fn learned_gain_follows_member_across_track_changes_and_expires()
     -> Result<(), crate::error::AudioError> {
-        let mut encoder = VoiceEncoder::new()?;
-        let mut packet = [0; MAX_OPUS_FRAME_BYTES];
+        let mut encoder = Encoder::voice()?;
+        let mut packet = [0; MAX_RECV_OPUS_BYTES];
         let mut packets = Vec::new();
         for idx in 0..100 {
             let len = encoder.encode_frame(&quiet_speech(idx), &mut packet)?;
@@ -753,6 +771,26 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_payload_does_not_discard_the_next_frame() {
+        let mut mixer = SpeakerMixer::new();
+        let stats = AtomicStats::new();
+        stats.set_enabled(true);
+        // The duration is readable, but the two-frame packet omits the second size byte.
+        mixer.push_opus(7, 1, 0, SpeakerGain::UNITY, &[0xfe, 0xff], &stats);
+        mixer.push_opus(
+            7,
+            2,
+            40_000,
+            SpeakerGain::UNITY,
+            &[0xfc, 0xff, 0xfe],
+            &stats,
+        );
+        let mut out = [[0.0; 2]; FRAME_SAMPLES];
+        assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
+        assert_eq!(stats.snapshot().packets_invalid, 1);
+    }
+
+    #[test]
     fn missing_frame_counts_only_actual_inband_fec() {
         // libopus SILK frame carrying LBRR and a CELT silence frame without redundancy.
         let silk = [
@@ -760,15 +798,19 @@ mod tests {
             192, 17, 60, 213, 156, 151, 69, 76, 252, 125, 9, 187, 196, 108, 248, 171, 25, 81, 242,
             89, 252, 132, 131, 248, 202, 140,
         ];
-        let celt = [0xfc, 0xff, 0xfe];
-        for (packet, fec, plc) in [(&silk[..], 1, 0), (&celt[..], 0, 1)] {
+        let celt = [0xf8, 0xff, 0xfe];
+        for (first, next, fec, plc) in [
+            (&silk[..], &silk[..], 1, 0),
+            (&celt[..], &celt[..], 0, 1),
+            (&celt[..], &silk[..], 0, 1),
+        ] {
             let mut mixer = SpeakerMixer::new();
             let stats = AtomicStats::new();
             stats.set_enabled(true);
             let mut out = [[0.0f32; 2]; FRAME_SAMPLES];
-            mixer.push_opus(7, 1, 0, SpeakerGain::UNITY, packet, &stats);
+            mixer.push_opus(7, 1, 0, SpeakerGain::UNITY, first, &stats);
             assert!(!mixer.mix_into(&mut out, false, false, 1.0, &stats));
-            mixer.push_opus(7, 3, 40_000, SpeakerGain::UNITY, packet, &stats);
+            mixer.push_opus(7, 3, 40_000, SpeakerGain::UNITY, next, &stats);
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             assert!(mixer.mix_into(&mut out, false, false, 1.0, &stats));
             let snap = stats.snapshot();

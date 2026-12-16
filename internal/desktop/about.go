@@ -30,7 +30,7 @@ var openSourceCredits = []openSourceCredit{
 	{name: "Protobuf Go", url: "https://github.com/protocolbuffers/protobuf-go"},
 	{name: "cpal", url: "https://github.com/RustAudio/cpal"},
 	{name: "Opus", url: "https://opus-codec.org"},
-	{name: "opus2", url: "https://github.com/cijiugechu/opus2"},
+	{name: "opusic-sys", url: "https://github.com/DoumanAsh/opusic-sys"},
 	{name: "DeepFilterNet", url: "https://github.com/Rikorose/DeepFilterNet"},
 	{name: "dfn3_rs", url: "https://github.com/TanixLu/dfn3_rs"},
 	{name: "nnnoiseless", url: "https://github.com/jneem/nnnoiseless"},

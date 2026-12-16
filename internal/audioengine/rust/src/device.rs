@@ -15,7 +15,7 @@ use rubato::Resampler;
 
 use crate::capture::CapturePipeline;
 use crate::dsp::{FRAME_SAMPLES, TARGET_SAMPLE_RATE};
-use crate::error::AudioError;
+use crate::error::{AudioError, combine};
 use crate::state::{MixerEvent, SharedState};
 use app_audio_capture::{AudioApp, Capture as AppAudioCapture, audio_apps};
 pub struct Device {
@@ -52,7 +52,6 @@ pub enum Command {
         reply: Sender<Result<(), AudioError>>,
     },
     StopAppAudio(Sender<Result<(), AudioError>>),
-    Shutdown,
 }
 
 /// Runs the single-owner audio device controller thread managing CPAL streams.
@@ -61,7 +60,7 @@ pub fn run_controller(
     mixer: SyncSender<MixerEvent>,
     shared: Arc<SharedState>,
     capture: Arc<Mutex<CapturePipeline>>,
-) {
+) -> Result<(), AudioError> {
     let host = cpal::default_host();
     let mut playback_stream: Option<Stream> = None;
     let mut capture_stream: Option<Stream> = None;
@@ -87,22 +86,27 @@ pub fn run_controller(
                 // never kills an active working stream.
                 let res =
                     open_playback_stream(&host, &device_id, Arc::clone(&shared), cons, ref_prod)
-                        .map(|new_stream| {
-                            if let Ok(mut cap) = capture.lock() {
-                                cap.attach_render_ref(ref_cons);
-                            }
-                            let _ = mixer.send(MixerEvent::AttachSink(prod));
+                        .and_then(|new_stream| {
+                            let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                            mixer
+                                .send(MixerEvent::AttachSink(prod))
+                                .map_err(|_| AudioError::Closed)?;
+                            cap.attach_render_ref(ref_cons);
                             playback_stream = Some(new_stream);
+                            Ok(())
                         });
                 let _ = reply.send(res);
             }
             Command::StopPlayback(reply) => {
                 drop(playback_stream.take());
-                if let Ok(mut cap) = capture.lock() {
+                let detach = cleanup_capture(&capture, |cap| {
                     cap.detach_render_ref();
-                }
-                let _ = mixer.send(MixerEvent::DetachSink);
-                let _ = reply.send(Ok(()));
+                    Ok(())
+                });
+                let sink = mixer
+                    .send(MixerEvent::DetachSink)
+                    .map_err(|_| AudioError::Closed);
+                let _ = reply.send(combine(detach, sink));
             }
             Command::StartCapture { device_id, reply } => {
                 let rb = HeapRb::<f32>::new(CAPTURE_RING_SAMPLES);
@@ -110,7 +114,7 @@ pub fn run_controller(
                 let res = open_capture_stream(&host, &device_id, Arc::clone(&shared), prod)
                     .and_then(|new_stream| {
                         let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-                        cap.attach_consumer(cons);
+                        cap.attach_consumer(cons)?;
                         capture_stream = Some(new_stream);
                         Ok(())
                     });
@@ -118,10 +122,10 @@ pub fn run_controller(
             }
             Command::StopCapture(reply) => {
                 drop(capture_stream.take());
-                if let Ok(mut cap) = capture.lock() {
+                let _ = reply.send(cleanup_capture(&capture, |cap| {
                     cap.detach_consumer();
-                }
-                let _ = reply.send(Ok(()));
+                    Ok(())
+                }));
             }
             Command::StartAppAudio { app_id, reply } => {
                 if app_capture
@@ -158,18 +162,28 @@ pub fn run_controller(
             Command::StopAppAudio(reply) => {
                 let _ = reply.send(stop_app_audio(&mut app_capture, &capture, &shared));
             }
-            Command::Shutdown => {
-                let _ = stop_app_audio(&mut app_capture, &capture, &shared);
-                drop(capture_stream.take());
-                drop(playback_stream.take());
-                if let Ok(mut cap) = capture.lock() {
-                    cap.detach_consumer();
-                    cap.detach_render_ref();
-                }
-                let _ = mixer.send(MixerEvent::DetachSink);
-                break;
-            }
         }
+    }
+
+    let stop = stop_app_audio(&mut app_capture, &capture, &shared);
+    drop(capture_stream);
+    drop(playback_stream);
+    let mut cap = capture.lock().unwrap_or_else(|err| err.into_inner());
+    cap.detach_consumer();
+    cap.detach_render_ref();
+    stop
+}
+
+fn cleanup_capture(
+    capture: &Mutex<CapturePipeline>,
+    cleanup: impl FnOnce(&mut CapturePipeline) -> Result<(), AudioError>,
+) -> Result<(), AudioError> {
+    match capture.lock() {
+        Ok(mut cap) => cleanup(&mut cap),
+        Err(err) => combine(
+            Err(AudioError::LockPoisoned),
+            cleanup(&mut err.into_inner()),
+        ),
     }
 }
 
@@ -181,13 +195,12 @@ fn stop_app_audio(
     shared: &SharedState,
 ) -> Result<(), AudioError> {
     shared.set_app_audio_alive(None);
-    if let Ok(mut cap) = capture.lock() {
-        cap.detach_app_audio();
-    }
-    if let Some(mut app) = app_capture.take() {
-        app.stop()?;
-    }
-    Ok(())
+    let detach = cleanup_capture(capture, CapturePipeline::detach_app_audio);
+    let stop = match app_capture.take() {
+        Some(mut app) => app.stop().map_err(AudioError::from),
+        None => Ok(()),
+    };
+    combine(detach, stop)
 }
 
 fn device_to_dto(dev: &cpal::Device, default_id: Option<&str>) -> Option<Device> {

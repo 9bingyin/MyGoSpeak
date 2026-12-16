@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use crate::codec::packet_sample_count;
 use crate::dsp::{FRAME_SAMPLES, PLAYBACK_TARGET_RING_SAMPLES, TARGET_SAMPLE_RATE};
+use opus_codec::packet_sample_count;
 
 /// RFC 6716 maximum single-frame Opus payload size in bytes.
 pub const MAX_RECV_OPUS_BYTES: usize = 1_276;

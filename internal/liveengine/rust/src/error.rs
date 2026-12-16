@@ -5,7 +5,7 @@ pub enum LiveError {
     #[error(transparent)]
     AppCapture(#[from] app_audio_capture::CaptureError),
     #[error(transparent)]
-    Opus(#[from] opus2::Error),
+    Opus(#[from] opus_codec::Error),
     #[cfg(target_os = "windows")]
     #[error(transparent)]
     Io(#[from] std::io::Error),

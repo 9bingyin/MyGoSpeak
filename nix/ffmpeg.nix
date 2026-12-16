@@ -111,7 +111,6 @@ symlinkJoin {
     libs.dev
     libs.out
   ];
-  passthru = lib.optionalAttrs isLinux { inherit (linux) libopus; };
   nativeBuildInputs = lib.optional isLinux patchelf ++ lib.optional isDarwin buildPackages.cctools;
   dontFixup = true;
   postBuild = ''
@@ -135,8 +134,7 @@ symlinkJoin {
     # Leave the desktop and GPU driver stack to the host.
     for file in ${libs.lib}/lib/{libavcodec,libavutil,libswscale}.so \
       ${linux.x264.lib}/lib/libx264.so ${linux.x265}/lib/libx265.so \
-      ${linux.dav1d}/lib/libdav1d.so ${linux.svt-av1}/lib/libSvtAv1Enc.so \
-      ${linux.libopus}/lib/libopus.so; do
+      ${linux.dav1d}/lib/libdav1d.so ${linux.svt-av1}/lib/libSvtAv1Enc.so; do
       install -Dm755 "$file" "$dest/ffmpeg/$(patchelf --print-soname "$file")"
     done
     patchelf --set-rpath '$ORIGIN' "$dest"/ffmpeg/*

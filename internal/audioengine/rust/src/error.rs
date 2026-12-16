@@ -8,7 +8,11 @@ pub enum AudioError {
     #[error(transparent)]
     Capture(#[from] app_audio_capture::CaptureError),
     #[error(transparent)]
-    Opus(#[from] opus2::Error),
+    Opus(#[from] opus_codec::Error),
+    #[error("{0}; {1}")]
+    Multiple(Box<Self>, Box<Self>),
+    #[error("{0} thread panicked")]
+    WorkerPanicked(&'static str),
     #[error(transparent)]
     ResamplerBuild(#[from] rubato::ResamplerConstructionError),
     #[error(transparent)]
@@ -29,4 +33,14 @@ pub enum AudioError {
     InvalidBuffer(String),
     #[error("invalid opus packet")]
     InvalidPacket,
+}
+
+pub fn combine(
+    first: Result<(), AudioError>,
+    second: Result<(), AudioError>,
+) -> Result<(), AudioError> {
+    match (first, second) {
+        (Err(a), Err(b)) => Err(AudioError::Multiple(Box::new(a), Box::new(b))),
+        (result, Ok(())) | (Ok(()), result) => result,
+    }
 }

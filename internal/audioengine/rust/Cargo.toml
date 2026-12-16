@@ -13,7 +13,7 @@ app-audio-capture = { path = "../../rust/app-audio-capture" }
 cpal = "0.18"
 dfn3_rs = "0.1.2"
 nnnoiseless = { version = "0.5", default-features = false }
-opus2 = { version = "0.4", default-features = false, features = ["backend-libopus"] }
+opus-codec = { path = "../../rust/opus-codec" }
 ringbuf = "0.4"
 rubato = { version = "0.16", default-features = false }
 sonora = "0.3"
@@ -24,11 +24,6 @@ tts = { git = "https://github.com/ndarilek/tts-rs", rev = "8fbcb720cb86c5166a9ed
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal = { version = "0.18", features = ["pulseaudio"] }
-opus2 = { version = "0.4", default-features = false, features = ["dynamic"] }
-
-[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
-opus2 = { version = "0.4", default-features = false, features = ["static", "bundled"] }
-
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

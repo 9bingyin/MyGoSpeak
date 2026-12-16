@@ -110,23 +110,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "libopus_sys"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b81c32f233fb2507347a93f97b9919493be9db7ec2249ce2c3ed0c89ad8edf60"
-dependencies = [
- "cmake",
- "log",
- "pkg-config",
-]
-
-[[package]]
 name = "liveengine"
 version = "0.1.0"
 dependencies = [
  "app-audio-capture",
  "cc",
- "opus2",
+ "opus-codec",
  "pkg-config",
  "ringbuf",
  "thiserror",
@@ -135,18 +124,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "log"
-version = "0.4.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+name = "opus-codec"
+version = "0.1.0"
+dependencies = [
+ "opusic-sys",
+]
 
 [[package]]
-name = "opus2"
-version = "0.4.0"
+name = "opusic-sys"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49521e33fbf825d2abc8d696506c278cb8469d0c6cc05d3785bef5c5f7ee957b"
+checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
 dependencies = [
- "libopus_sys",
+ "cmake",
+ "pkg-config",
 ]
 
 [[package]]

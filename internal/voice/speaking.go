@@ -21,7 +21,7 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-save.C:
-			p.saveSpeakerLevels()
+			p.emitError(p.saveSpeakerLevels())
 		case <-retry.C:
 			p.recoverDevices()
 		case now := <-ticker.C:

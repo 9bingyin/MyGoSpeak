@@ -19,8 +19,6 @@ const (
 	FrameSamples = 960
 	// FrameBytes is the byte length of one float32 little-endian mono 20ms frame.
 	FrameBytes = FrameSamples * 4
-	// MaxOpusFrameBytes matches TeamSpeak's maximum outgoing voice payload budget per packet.
-	MaxOpusFrameBytes = 484
 	// MaxRecvOpusBytes matches RFC 6716 maximum single-frame incoming Opus payload size.
 	MaxRecvOpusBytes = 1276
 )
@@ -49,6 +47,7 @@ type SpeakerLevel struct {
 type Stats struct {
 	RustHeapBytes        uint64
 	PlaybackStreamErrors uint64
+	LastDecoderError     string
 	CaptureStreamErrors  uint64
 	PlaybackUnderruns    uint64
 	CaptureDrops         uint64
@@ -131,6 +130,8 @@ type Engine interface {
 	SetOutputMuted(muted bool) error
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.
 	SetInputMuted(muted bool) error
+	// SetVoicePacketLoss sets the expected percentage of lost outgoing speech packets.
+	SetVoicePacketLoss(percent int32) error
 	// SetNoiseSuppression selects RNNoise, DeepFilterNet 3, WebRTC, or off.
 	SetNoiseSuppression(mode NoiseMode) error
 	// SetMicLeveling adjusts outgoing microphone speech before manual gain.
@@ -154,7 +155,8 @@ type Engine interface {
 	RemoveSpeaker(speakerKey uint64) error
 	// ResetSpeakers drops all per-speaker jitter buffers, decoders, and buffered audio.
 	ResetSpeakers() error
-	// PollCaptureOpus waits up to one frame period. A negative count means no packet yet, zero ends speech.
+	// PollCaptureOpus encodes within the packet budget given by buf.Len().
+	// A negative count means no packet yet, zero ends speech.
 	PollCaptureOpus(buf *native.Buffer) (int, error)
 	// PollCapturePCM returns a 20ms mono float32 LE frame or a negative count if none is ready.
 	PollCapturePCM(buf *native.Buffer) (int, error)

@@ -8,13 +8,13 @@ use ringbuf::HeapCons;
 use ringbuf::traits::{Consumer, Observer};
 
 use crate::aec::{AEC_FRAME_SAMPLES, WebRtcProcessor};
-use crate::codec::VoiceEncoder;
 use crate::denoise::{Denoiser, NoiseMode, VoiceEstimate};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
 use crate::leveler::{DEFAULT_TARGET_LUFS, ShortTermProtection};
 use crate::state::{MixerEvent, SharedState};
 use crate::stats::Stats;
+use opus_codec::Encoder;
 
 const NEURAL_VAD_THRESHOLD: f32 = 0.50;
 const NEURAL_VAD_MIN_DBFS: f64 = -52.0;
@@ -68,7 +68,7 @@ pub struct CapturePipeline {
     pub target_lufs: f64,
     monitor: Option<SyncSender<MixerEvent>>,
     mic_limiter: BusLimiter,
-    encoder: VoiceEncoder,
+    encoder: Encoder,
     frame_scratch: [f32; FRAME_SAMPLES],
     render_scratch: [f32; AEC_FRAME_SAMPLES],
     speaking: bool,
@@ -93,7 +93,7 @@ impl CapturePipeline {
             target_lufs: DEFAULT_TARGET_LUFS,
             monitor: None,
             mic_limiter: BusLimiter::new(),
-            encoder: VoiceEncoder::new()?,
+            encoder: Encoder::voice()?,
             frame_scratch: [0.0; FRAME_SAMPLES],
             render_scratch: [0.0; AEC_FRAME_SAMPLES],
             speaking: false,
@@ -105,15 +105,21 @@ impl CapturePipeline {
         })
     }
 
-    pub fn attach_consumer(&mut self, consumer: HeapCons<f32>) {
+    pub fn set_voice_packet_loss(&mut self, percent: i32) -> Result<(), AudioError> {
+        self.encoder.set_packet_loss(percent)?;
+        Ok(())
+    }
+
+    pub fn attach_consumer(&mut self, consumer: HeapCons<f32>) -> Result<(), AudioError> {
+        self.encoder.reset()?;
         self.mic_level_dbfs = None;
         self.consumer = Some(consumer);
         self.last_mic_at = Some(Instant::now());
         self.webrtc = None;
         self.denoiser = Denoiser::new(self.noise);
         self.reset_mic_gain();
-        let _ = self.encoder.reset();
         self.hangover = 0;
+        Ok(())
     }
 
     pub fn detach_consumer(&mut self) {
@@ -146,9 +152,11 @@ impl CapturePipeline {
         Ok(())
     }
 
-    pub fn detach_app_audio(&mut self) {
-        self.app_audio = None;
-        let _ = self.encoder.reset();
+    pub fn detach_app_audio(&mut self) -> Result<(), AudioError> {
+        if self.app_audio.take().is_some() {
+            self.encoder.reset()?;
+        }
+        Ok(())
     }
 
     /// Drops excess whole frames if capture fell behind, keeping microphone latency real-time,
@@ -357,11 +365,11 @@ impl CapturePipeline {
         if self.speaking {
             self.speaking = false;
             self.mic_limiter = BusLimiter::new();
-            let _ = self.encoder.reset();
-            if let Some(app) = self.app_audio.as_mut() {
-                app.reset_encoder();
-            }
-            return Some(Ok(0));
+            let reset = match &mut self.app_audio {
+                Some(app) => app.reset_encoder(),
+                None => self.encoder.reset(),
+            };
+            return Some(reset.map(|()| 0).map_err(AudioError::from));
         }
         None
     }
@@ -373,7 +381,9 @@ impl CapturePipeline {
         now: Instant,
     ) -> Option<Result<usize, AudioError>> {
         if self.app_audio.as_ref().is_some_and(AppAudio::ended) {
-            self.detach_app_audio();
+            if let Err(err) = self.detach_app_audio() {
+                return Some(Err(err));
+            }
         }
 
         let input_muted = shared.input_muted.load(Ordering::Relaxed);
@@ -436,11 +446,12 @@ impl CapturePipeline {
         self.speaking = true;
         self.last_tx_at = Some(now);
         // Keep one encoder history for the entire share, including pauses in the music.
-        if let Some(app) = self.app_audio.as_mut() {
-            Some(app.encode(&self.frame_scratch, app_active, app_vol, out))
+        let result = if let Some(app) = self.app_audio.as_mut() {
+            app.encode(&self.frame_scratch, app_active, app_vol, out)
         } else {
-            Some(self.encoder.encode_frame(&self.frame_scratch, out))
-        }
+            self.encoder.encode_frame(&self.frame_scratch, out)
+        };
+        Some(result.map_err(AudioError::from))
     }
 
     pub fn step_pcm(
@@ -471,7 +482,7 @@ mod tests {
     use crate::app_mix::APP_HANGOVER_FRAMES;
     use crate::mixer::SpeakerMixer;
     use crate::stats::AtomicStats;
-    use opus2::Channels;
+    use opus_codec::{Channels, packet_channels};
     use ringbuf::HeapRb;
     use ringbuf::traits::{Producer, Split};
     use std::f32::consts::TAU;
@@ -492,7 +503,7 @@ mod tests {
         let mut pipeline = CapturePipeline::new()?;
         let (mut mic, mic_cons) = HeapRb::new(FRAME_SAMPLES * 2).split();
         let (mut app, app_cons) = HeapRb::new(FRAME_SAMPLES * 2).split();
-        pipeline.attach_consumer(mic_cons);
+        pipeline.attach_consumer(mic_cons)?;
         pipeline.attach_app_audio(app_cons, Arc::new(AtomicBool::new(true)))?;
         let mut now = Instant::now();
         let mut tick = |out: &mut [u8]| {
@@ -514,7 +525,7 @@ mod tests {
             let Some(n) = tick(&mut out)? else {
                 panic!("missing music packet")
             };
-            assert!(n > 0);
+            assert!((1..=out.len()).contains(&n));
             mixer.push_opus(
                 1,
                 seq,
@@ -548,11 +559,11 @@ mod tests {
         cap.set_echo(false);
         cap.set_noise(NoiseMode::Off);
         let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
-        cap.attach_consumer(input);
+        cap.attach_consumer(input)?;
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         cap.set_monitor(Some(tx));
         let frame = sine_frame(440.0, 0.02);
-        let mut out = [0; 484];
+        let mut out = [0; 1024];
         for gain in [1.0, 2.0, 10.0] {
             state.set_input_volume(gain);
             mic.push_slice(&frame);
@@ -583,7 +594,7 @@ mod tests {
         cap.set_noise(NoiseMode::Off);
         cap.set_mic_leveling(true);
         let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
-        cap.attach_consumer(input);
+        cap.attach_consumer(input)?;
         let mut process = |cap: &mut CapturePipeline,
                            frame: &[f32]|
          -> Result<[f32; FRAME_SAMPLES], AudioError> {
@@ -619,7 +630,7 @@ mod tests {
         let mut cap = CapturePipeline::new()?;
         cap.set_echo(false);
         let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
-        cap.attach_consumer(input);
+        cap.attach_consumer(input)?;
         let mut out = [0; FRAME_SAMPLES * 4];
         for mode in [
             NoiseMode::RnNoise,
@@ -656,9 +667,9 @@ mod tests {
         cap.set_noise(NoiseMode::Off);
         let (mut mic, input) = HeapRb::new(FRAME_SAMPLES).split();
         let (mut app, music) = HeapRb::new(FRAME_SAMPLES * 2).split();
-        cap.attach_consumer(input);
+        cap.attach_consumer(input)?;
         cap.attach_app_audio(music, Arc::new(AtomicBool::new(true)))?;
-        let mut out = [0; 484];
+        let mut out = [0; 1024];
         let mut now = Instant::now();
         for tick in 0..12 {
             now += Duration::from_millis(20);
@@ -670,16 +681,16 @@ mod tests {
                 .step_opus_at(&state, &mut out, now)
                 .transpose()?
                 .unwrap_or_default();
-            assert!(n > 0 && opus2::packet::get_nb_channels(&out[..n])? == Channels::Stereo);
+            assert_eq!(packet_channels(&out[..n]), Some(Channels::Stereo));
         }
         let mut stats = state.stats.snapshot();
         cap.update_stats(&mut stats, true, now);
         assert!(stats.mic_level_dbfs.is_some());
         assert_eq!(stats.speech_probability, None);
         assert_eq!(stats.echo_reduction_db, None);
-        cap.detach_app_audio();
+        cap.detach_app_audio()?;
         let (mut replacement, input) = HeapRb::new(FRAME_SAMPLES).split();
-        cap.attach_consumer(input);
+        cap.attach_consumer(input)?;
         replacement.push_slice(&[0.0; FRAME_SAMPLES]);
         assert_eq!(
             cap.step_opus_at(&state, &mut out, now).transpose()?,
@@ -698,7 +709,7 @@ mod tests {
         let (_mic_prod, mic_cons) = HeapRb::<f32>::new(FRAME_SAMPLES * 8).split();
         let (mut app_prod, app_cons) = HeapRb::<[f32; 2]>::new(FRAME_SAMPLES * 8).split();
         let alive = Arc::new(AtomicBool::new(true));
-        pipeline.attach_consumer(mic_cons);
+        pipeline.attach_consumer(mic_cons)?;
         pipeline.attach_app_audio(app_cons, Arc::clone(&alive))?;
 
         let mut out = [0u8; 1024];

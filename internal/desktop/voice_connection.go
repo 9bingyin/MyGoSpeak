@@ -11,6 +11,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
+	"mygospeak/internal/teamspeak"
 	"mygospeak/locales"
 )
 
@@ -187,7 +188,7 @@ func (w *Window) renderVoicePacketLoss() {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(5 * time.Second):
+			case <-time.After(teamspeak.ConnectionInfoInterval):
 			}
 		}
 	}()

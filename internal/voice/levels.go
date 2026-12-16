@@ -2,33 +2,31 @@ package voice
 
 import (
 	"cmp"
-	"log"
 	"slices"
 
 	"mygospeak/internal/audioengine"
 	"mygospeak/internal/storage"
 )
 
-func (p *Pipeline) saveSpeakerLevels() {
+func (p *Pipeline) saveSpeakerLevels() error {
 	if p.store == nil {
-		return
+		return nil
 	}
 	levels, err := p.engine.SpeakerLevels()
 	if err != nil {
-		log.Printf("read speaker levels: %v", err)
-		return
+		return err
 	}
 	slices.SortFunc(levels, func(a, b audioengine.SpeakerLevel) int { return cmp.Compare(a.LevelKey, b.LevelKey) })
 	if slices.Equal(levels, p.savedLevels) {
-		return
+		return nil
 	}
 	stored := make([]storage.SpeakerLevel, len(levels))
 	for i, level := range levels {
 		stored[i] = storage.SpeakerLevel(level)
 	}
 	if err := p.store.SaveSpeakerLevels(stored); err != nil {
-		log.Printf("save speaker levels: %v", err)
-		return
+		return err
 	}
 	p.savedLevels = levels
+	return nil
 }

@@ -10,7 +10,6 @@
   x265,
   svt-av1,
   dav1d,
-  libopus,
   libva-minimal,
 }:
 let
@@ -98,7 +97,6 @@ in
     }
   );
   dav1d = build dav1d;
-  libopus = build libopus;
   # Compile against Ubuntu 24.04's VA-API, but load the user's driver stack at runtime.
   libva-minimal = libva-minimal.overrideAttrs (
     final: prev: {
