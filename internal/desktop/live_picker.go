@@ -297,7 +297,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 						s.Checked(s.Background(colorActiveChannelFill), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent)),
 					).Children(func() {
 						ui.Text(name).Style(s.FontWeight(s.Semibold), s.FontSize(16))
-						ui.Text(fmt.Sprintf("%d fps · %g Mbps", v.FPS, float64(v.Kbps)/1000)).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						ui.Textf("%d fps · %g Mbps", v.FPS, float64(v.Kbps)/1000).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					})
 				}
 			})

@@ -134,7 +134,8 @@ func (w *Window) applyTheme() {
 	}
 }
 
-func (w *Window) setupGlass(c *ui.Context) {
+func (w *Window) setupGlass() {
+	c := ui.Current()
 	w.glassEnabled = func() bool { return w.liquidGlass.Get() && !c.Preferences().ReduceTransparency }
 	vibrant := c.Vibrancy()
 	if win := mygo.CurrentWindow(); win != nil && runtime.GOOS != "linux" {

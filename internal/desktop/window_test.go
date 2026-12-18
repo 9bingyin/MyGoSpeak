@@ -696,6 +696,25 @@ func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
 	}
 }
 
+func TestWindowSettingsSearch(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	w.showSettings(settingsTabAbout)
+	flush()
+	if err := tt.Click("搜索设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("lufs")
+	if !tt.HasExactText("音频与体验") || tt.HasExactText("应用") || tt.HasExactText("提示音") {
+		t.Fatalf("unexpected settings groups for LUFS: %q", tt.Texts())
+	}
+	if err := tt.Click("语音和音频"); err != nil {
+		t.Fatal(err)
+	}
+	if w.settings.activeTab.Peek() != settingsTabVoice {
+		t.Fatal("filtered item did not open voice settings")
+	}
+}
+
 func TestWindowLanguage(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
 	w.showSettings(settingsTabAppearance)
@@ -2199,12 +2218,11 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 	if err := tester.Click("输入设备"); err != nil {
 		t.Fatalf("open input device submenu: %v", err)
 	}
-	if !win.audio.inputDevice.menuOpen.Peek() {
-		t.Fatalf("expected input device submenu open")
+	if !tester.HasExactText("Studio USB Mic") {
+		t.Fatalf("expected input device options, got %q", tester.Texts())
 	}
-	if err := tester.Click("Studio USB Mic"); err != nil {
-		t.Fatalf("select input device from submenu: %v", err)
-	}
+	tester.Key(0, ui.KeyEnd)
+	tester.Key(0, ui.KeyEnter)
 	select {
 	case got := <-audioSvc.appliedCh:
 		if got.InputDevice != "mic-2" {
@@ -2214,7 +2232,7 @@ func TestWindowDiscordAudioPopoversAndVoiceSettingsJump(t *testing.T) {
 		t.Fatalf("timed out waiting for input device ApplySettings")
 	}
 	flush()
-	if win.audio.inputDevice.menuOpen.Peek() {
+	if tester.HasExactText("PD200X Podcast Mic") {
 		t.Fatalf("expected input device submenu to close after selection")
 	}
 

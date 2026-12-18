@@ -555,6 +555,7 @@ func (w *Window) renderAFKMessageEditorView() {
 					Style(
 						s.Width(22),
 						s.Height(22),
+						s.HitSlop(4),
 						s.Radius(6),
 						s.Align(s.Center),
 						s.Justify(s.Center),
@@ -721,7 +722,6 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 			OnClick(func() {
 				if cfg.device.popoverOpen.Peek() {
 					cfg.device.popoverOpen.Set(false)
-					cfg.device.menuOpen.Set(false)
 					return
 				}
 				w.closeQuickAudioPopovers()
@@ -777,11 +777,10 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 	)
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
-		trigger := ui.ButtonBase().
+		sel := ui.SelectBase(cfg.device.selectedID)
+		sel.Trigger.
 			Label(cfg.deviceTitle).
-			OnClick(func() {
-				cfg.device.menuOpen.Set(!cfg.device.menuOpen.Peek())
-			}).
+			OnChange(w.audio.applyAudioSettings).
 			Style(
 				s.Width(s.Fill),
 				s.Padding(9, 10),
@@ -789,7 +788,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				s.Align(s.Center),
 				s.Gap(8),
 				s.Hover(s.Background(colorElevatedHover)),
-				s.When(cfg.device.menuOpen, s.Background(colorElevatedHover)),
+				s.When(sel.Open, s.Background(colorElevatedHover)),
 			).
 			Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
@@ -810,8 +809,13 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				)
 			})
 
-		ui.PopoverBase(trigger, cfg.device.menuOpen, func(sub ui.Element) {
-			w.renderQuickDeviceSubmenu(sub, cfg)
+		sel.Popup(func(sub ui.Element) {
+			sub.MaterialFunc(w.panelGlass).Style(
+				submenuMotion, s.Width(306), s.MaxHeight(320), s.Padding(6), s.Radius(10),
+				s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
+				s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.36)}),
+			)
+			renderDeviceOptions(sel, cfg.device, 306)
 		}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 10})
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))
@@ -839,83 +843,5 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				ui.Icon(iconSettings).Style(s.TextColor(s.Palette.TextMuted), settingsGear)
 				ui.Text(locales.VoiceSettings()).Style(s.FontSize(13.5), s.FontWeight(s.Medium))
 			})
-	})
-}
-
-func (w *Window) renderQuickDeviceSubmenu(panel ui.Element, cfg dockAudioControlConfig) {
-	panel.MaterialFunc(w.panelGlass).Style(
-		submenuMotion,
-		s.Width(306),
-		s.MaxHeight(320),
-		s.Padding(6),
-		s.Radius(10),
-		s.Background(colorUserDockBg),
-		s.BorderWidth(1),
-		s.BorderColor(colorUserDockBorder),
-		s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.36)}),
-	)
-
-	ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(306)).Children(func() {
-		ui.RadioGroup(func() {
-			ui.Dynamic(func() {
-				items := deviceMenuItems(cfg.device.devices.Get(), cfg.device.selectedID.Get())
-				for _, opt := range items {
-					id := opt.id
-					label := opt.label
-					selected := func() bool { return cfg.device.selectedID.Get() == id }
-
-					ui.RadioBase(cfg.device.selectedID, id).
-						Label(label).
-						OnChange(func() {
-							cfg.device.menuOpen.Set(false)
-							w.audio.applyAudioSettings()
-						}).
-						Style(
-							s.Width(s.Fill),
-							s.Padding(9, 10),
-							s.Radius(6),
-							s.Align(s.Center),
-							s.Gap(12),
-							s.Hover(s.Background(colorElevatedHover)),
-							s.Pressed(s.Background(colorElevatedHover)),
-						).
-						Children(func() {
-							ui.Text(label).Style(
-								s.FontSize(13),
-								s.SingleLine(true),
-								s.Grow(1),
-							)
-
-							ui.Show(selected, func() {
-								ui.Box().Style(
-									s.Width(18),
-									s.Height(18),
-									s.Radius(9),
-									s.NoShrink(true),
-									s.Align(s.Center),
-									s.Justify(s.Center),
-									s.Background(s.Palette.Accent),
-								).Children(func() {
-									ui.Box().Style(
-										s.Width(6),
-										s.Height(6),
-										s.Radius(3),
-										s.Background(s.Hex("#ffffff")),
-									)
-								})
-							}, func() {
-								ui.Box().Style(
-									s.Width(18),
-									s.Height(18),
-									s.Radius(9),
-									s.NoShrink(true),
-									s.BorderWidth(1.5),
-									s.BorderColor(s.Palette.TextMuted.Alpha(0.55)),
-								)
-							})
-						})
-				}
-			})
-		}).Label(cfg.deviceTitle).Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch))
 	})
 }

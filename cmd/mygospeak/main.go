@@ -20,6 +20,12 @@ import (
 	"mygospeak/internal/voice"
 )
 
+type keychain struct{ mygo.SecretsModule }
+
+func (k keychain) Set(key string, value []byte) error {
+	return k.SecretsModule.Set(key, value)
+}
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == live.MediaWorkerArg {
 		live.RunMediaWorker()
@@ -49,7 +55,8 @@ func main() {
 	mygo.App.SetPath(mygo.PathLogs, logsDir)
 
 	mygo.App.WhenReady(func() {
-		profiles := storage.NewProfileStoreWithDirs(dirs, mygo.Secrets)
+		secrets := keychain{mygo.Secrets}
+		profiles := storage.NewProfileStoreWithDirs(dirs, secrets)
 		configStore := storage.NewConfigStore(dirs.ConfigPath())
 		stateStore := storage.NewStateStore(dirs.State)
 
@@ -85,7 +92,7 @@ func main() {
 			Profiles:     profiles,
 			Config:       configStore,
 			State:        stateStore,
-			Secrets:      mygo.Secrets,
+			Secrets:      secrets,
 			ChatImageDir: images.dir,
 		}, func(fn func()) {
 			if win != nil {

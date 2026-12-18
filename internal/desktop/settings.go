@@ -53,50 +53,39 @@ func settingsCard(title string, children func()) {
 }
 
 type settingsNavItem struct {
-	id       string
-	group    string
-	label    string
-	icon     *ui.SVG
-	keywords string
+	id              string
+	icon            *ui.SVG
+	label, keywords func() string
 }
 
-func settingsNavItems() []settingsNavItem {
-	return []settingsNavItem{
-		{id: settingsTabAccount, group: locales.User(), label: locales.Account(), icon: iconAccount, keywords: locales.AccountSearch()},
-		{id: settingsTabIdentity, group: locales.User(), label: locales.Identity(), icon: iconIdentity, keywords: locales.IdentitySearch()},
-		{id: settingsTabPrivacy, group: locales.User(), label: locales.Privacy(), icon: iconLock, keywords: locales.PrivacySearch()},
-		{
-			id:       settingsTabVoice,
-			group:    locales.Experience(),
-			label:    locales.VoiceAudio(),
-			icon:     iconMic,
-			keywords: locales.VoiceSearch(),
-		},
-		{id: settingsTabLive, group: locales.Experience(), label: locales.Video(), icon: iconCamera, keywords: locales.VideoSearch()},
-		{id: settingsTabSounds, group: locales.Experience(), label: locales.Sounds(), icon: iconMusic, keywords: locales.SoundsSearch()},
-		{
-			id:       settingsTabAppearance,
-			group:    locales.Experience(),
-			label:    locales.Appearance(),
-			icon:     iconPalette,
-			keywords: locales.AppearanceSearch(),
-		},
-		{id: settingsTabUpdates, group: locales.Application(), label: locales.Updates(), icon: iconArrowDown, keywords: locales.UpdatesSearch()},
-		{id: settingsTabDebug, group: locales.Application(), label: locales.Debug(), icon: iconActivity, keywords: locales.DebugSearch()},
-		{
-			id:       settingsTabAbout,
-			group:    locales.Application(),
-			label:    locales.About(),
-			icon:     iconInfo,
-			keywords: locales.AboutSearch(),
-		},
-	}
+var settingsNav = []struct {
+	title func() string
+	items []settingsNavItem
+}{
+	{locales.User, []settingsNavItem{
+		{settingsTabAccount, iconAccount, locales.Account, locales.AccountSearch},
+		{settingsTabIdentity, iconIdentity, locales.Identity, locales.IdentitySearch},
+		{settingsTabPrivacy, iconLock, locales.Privacy, locales.PrivacySearch},
+	}},
+	{locales.Experience, []settingsNavItem{
+		{settingsTabVoice, iconMic, locales.VoiceAudio, locales.VoiceSearch},
+		{settingsTabLive, iconCamera, locales.Video, locales.VideoSearch},
+		{settingsTabSounds, iconMusic, locales.Sounds, locales.SoundsSearch},
+		{settingsTabAppearance, iconPalette, locales.Appearance, locales.AppearanceSearch},
+	}},
+	{locales.Application, []settingsNavItem{
+		{settingsTabUpdates, iconArrowDown, locales.Updates, locales.UpdatesSearch},
+		{settingsTabDebug, iconActivity, locales.Debug, locales.DebugSearch},
+		{settingsTabAbout, iconInfo, locales.About, locales.AboutSearch},
+	}},
 }
 
 func settingsTabTitle(tab string) string {
-	for _, it := range settingsNavItems() {
-		if it.id == tab {
-			return it.label
+	for _, group := range settingsNav {
+		for _, item := range group.items {
+			if item.id == tab {
+				return item.label()
+			}
 		}
 	}
 	return locales.Settings()
@@ -163,34 +152,23 @@ func (w *Window) renderSettingsSidebar() {
 			ui.Dynamic(func() {
 				q := strings.ToLower(strings.TrimSpace(w.settings.searchQuery.Get()))
 
-				type navGroup struct {
-					title string
-					items []settingsNavItem
-				}
-				var groups []navGroup
-				for _, item := range settingsNavItems() {
-					if q != "" && !strings.Contains(strings.ToLower(item.label+" "+item.keywords), q) {
+				found := false
+				for _, group := range settingsNav {
+					items := group.items
+					if q != "" {
+						items = nil
+						for _, item := range group.items {
+							if strings.Contains(strings.ToLower(item.label()+" "+item.keywords()), q) {
+								items = append(items, item)
+							}
+						}
+					}
+					if len(items) == 0 {
 						continue
 					}
-					if len(groups) == 0 || groups[len(groups)-1].title != item.group {
-						groups = append(groups, navGroup{title: item.group})
-					}
-					groups[len(groups)-1].items = append(groups[len(groups)-1].items, item)
-				}
-
-				if len(groups) == 0 {
-					ui.Text(locales.NoSettings()).Style(
-						s.FontSize(12),
-						s.TextColor(s.Palette.TextMuted),
-						s.Padding(12, 8),
-					)
-					return
-				}
-
-				for _, grp := range groups {
-					g := grp
-					ui.SidebarSection(g.title, nil, func() {
-						for _, item := range g.items {
+					found = true
+					ui.SidebarSection(group.title, nil, func() {
+						for _, item := range items {
 							entry := ui.SidebarItem(item.id, item.icon, item.label)
 							if item.id == settingsTabUpdates {
 								entry.Children(func() {
@@ -214,6 +192,9 @@ func (w *Window) renderSettingsSidebar() {
 							}
 						}
 					})
+				}
+				if !found {
+					ui.Text(locales.NoSettings()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(12, 8))
 				}
 			})
 		}).Label(locales.SettingsNav()).Style(
@@ -441,9 +422,9 @@ type deviceOption struct {
 }
 
 type deviceSelector struct {
-	devices               *ui.Signal[[]audioengine.Device]
-	selectedID            *ui.Signal[string]
-	popoverOpen, menuOpen *ui.Signal[bool]
+	devices     *ui.Signal[[]audioengine.Device]
+	selectedID  *ui.Signal[string]
+	popoverOpen *ui.Signal[bool]
 }
 
 func newDeviceSelector() deviceSelector {
@@ -451,7 +432,6 @@ func newDeviceSelector() deviceSelector {
 		devices:     ui.NewSignalFunc([]audioengine.Device(nil), nil),
 		selectedID:  ui.NewSignal(""),
 		popoverOpen: ui.NewSignal(false),
-		menuOpen:    ui.NewSignal(false),
 	}
 }
 
@@ -582,30 +562,32 @@ func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
 			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.34)}),
 		)
 
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(248)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
-				ui.Dynamic(func() {
-					items := deviceMenuItems(device.devices.Get(), device.selectedID.Get())
-					for _, opt := range items {
-						id := opt.id
-						name := opt.label
-						sel.Item(id).
-							Label(name).
-							Style(
-								s.Width(s.Fill),
-								s.Padding(8, 10),
-								s.Radius(6),
-								s.Align(s.Center),
-								s.Gap(8),
-								s.Hover(s.Background(colorElevatedHover)),
-								s.Focused(s.Background(colorElevatedHover)),
-								s.Checked(s.Background(colorActiveChannelFill)),
-							).
-							Children(func() {
-								ui.Text(name).Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
-							})
-					}
-				})
+		renderDeviceOptions(sel, device, 248)
+	})
+}
+
+func renderDeviceOptions(sel *ui.SelectParts[string], device deviceSelector, maxHeight float32) {
+	ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(maxHeight)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
+			ui.Dynamic(func() {
+				items := deviceMenuItems(device.devices.Get(), device.selectedID.Get())
+				for _, opt := range items {
+					sel.Item(opt.id).
+						Label(opt.label).
+						Style(
+							s.Width(s.Fill),
+							s.Padding(8, 10),
+							s.Radius(6),
+							s.Align(s.Center),
+							s.Gap(8),
+							s.Hover(s.Background(colorElevatedHover)),
+							s.Focused(s.Background(colorElevatedHover)),
+							s.Checked(s.Background(colorActiveChannelFill)),
+						).
+						Children(func() {
+							ui.Text(opt.label).TooltipTruncated().Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
+						})
+				}
 			})
 		})
 	})

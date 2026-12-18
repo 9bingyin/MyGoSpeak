@@ -158,6 +158,7 @@ func (w *Window) renderDisconnectedSidebarBody() {
 					Style(
 						s.Width(22),
 						s.Height(22),
+						s.HitSlop(4),
 						s.Radius(5),
 						s.Align(s.Center),
 						s.Justify(s.Center),

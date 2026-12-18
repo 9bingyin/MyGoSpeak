@@ -433,7 +433,7 @@ func (w *Window) View() {
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	ui.Effect(w.applyTheme)
-	w.setupGlass(c)
+	w.setupGlass()
 	if win := mygo.CurrentWindow(); runtime.GOOS == "windows" && win != nil {
 		ui.Watch(func() mygo.ThemeSource {
 			if c.Theme().Dark || w.live.expanded.Get() {
@@ -835,9 +835,7 @@ func (w *Window) deleteBookmark(id string) {
 
 func (w *Window) closeQuickAudioPopovers() {
 	w.audio.inputDevice.popoverOpen.Set(false)
-	w.audio.inputDevice.menuOpen.Set(false)
 	w.audio.outputDevice.popoverOpen.Set(false)
-	w.audio.outputDevice.menuOpen.Set(false)
 }
 
 func (w *Window) openSettings() {

@@ -217,7 +217,6 @@ func (w *Window) renderLiveStage() {
 		mic := w.microphoneControl()
 		// The dock and the stage share devices, not popover anchors.
 		mic.device.popoverOpen = ui.NewSignal(false)
-		mic.device.menuOpen = ui.NewSignal(false)
 		dragging := ui.NewSignal(false)
 		visible := ui.NewSignal(true)
 		activity := ui.NewSignal(0)
