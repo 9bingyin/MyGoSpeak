@@ -74,16 +74,39 @@ func (a *audioController) close() {
 	a.audioApplyWG.Wait()
 	if a.service != nil {
 		a.service.SetAppAudioCallback(nil)
+		a.service.SetVoiceNotifications(false, nil)
 	}
 }
 
 func (w *Window) SetAudioControls(audio AudioService) {
 	w.audio.setService(audio)
+	if w.mounted != nil {
+		w.bindVoiceNotifications(ui.Untrack(w.sounds.detectMutedSpeech))
+	}
+}
+
+func (w *Window) bindVoiceNotifications(detectMuted bool) {
+	if w.audio.service == nil {
+		return
+	}
+	w.audio.service.SetVoiceNotifications(detectMuted, func(gen, session uint64, id string) {
+		w.dispatch(func() {
+			snap := w.snapshot.Peek()
+			if snap.SessionGen != gen || snap.ConnectionID != session || snap.Reconnecting || snap.Status != ts.StatusConnected {
+				return
+			}
+			if id == "muted_speech" && (!snap.MicrophoneMuted || snap.SpeakerMuted) {
+				return
+			}
+			w.sounds.notify(id)
+		})
+	})
 }
 
 func (a *audioController) setService(audio AudioService) {
 	if a.service != nil {
 		a.service.SetAppAudioCallback(nil)
+		a.service.SetVoiceNotifications(false, nil)
 	}
 	a.service = audio
 	if audio == nil {

@@ -82,9 +82,59 @@ impl Denoiser {
     }
 }
 
+// Separate from the encoder's VAD: muted samples must never enter the transmit resampler.
+pub struct MutedDetector {
+    detector: Denoiser,
+    samples: Vec<f32>,
+    voiced: usize,
+}
+
+impl MutedDetector {
+    pub fn new() -> Self {
+        Self {
+            detector: Denoiser::new(NoiseMode::RnNoise),
+            samples: Vec::with_capacity(16 * FRAME_SAMPLES),
+            voiced: 0,
+        }
+    }
+
+    pub fn push(&mut self, input: &[f32]) {
+        let available = self.samples.capacity() - self.samples.len();
+        self.samples
+            .extend_from_slice(&input[..input.len().min(available)]);
+    }
+
+    pub fn take_speech(&mut self) -> bool {
+        let (frames, rest) = self.samples.as_chunks_mut::<FRAME_SAMPLES>();
+        let remaining = rest.len();
+        let mut detected = false;
+        for frame in frames {
+            let active = matches!(self.detector.process_in_place(frame), VoiceEstimate::Probability(p) if p >= 0.8);
+            self.voiced = if active { self.voiced + 1 } else { 0 };
+            detected |= self.voiced == 8;
+        }
+        self.samples.drain(..self.samples.len() - remaining);
+        detected
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muted_detector_keeps_only_partial_frames_and_ignores_silence() {
+        let mut detector = MutedDetector::new();
+        detector.push(&[0.0; FRAME_SAMPLES - 1]);
+        assert!(!detector.take_speech());
+        assert_eq!(detector.samples.len(), FRAME_SAMPLES - 1);
+        for _ in 0..20 {
+            detector.push(&[0.0; FRAME_SAMPLES]);
+        }
+        assert_eq!(detector.samples.len(), 16 * FRAME_SAMPLES);
+        assert!(!detector.take_speech());
+        assert_eq!(detector.samples.len(), 0);
+    }
 
     #[test]
     fn attenuates_steady_white_noise() {

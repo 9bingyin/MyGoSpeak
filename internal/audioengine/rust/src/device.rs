@@ -1,7 +1,9 @@
+use crate::mygo::{Effect, Error};
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -326,6 +328,60 @@ fn to_low_latency_config(supported: &SupportedStreamConfig) -> StreamConfig {
     config
 }
 
+struct Notification(AtomicBool);
+
+pub fn make_effect() -> Result<Arc<dyn Effect>, Error> {
+    Ok(Arc::new(Notification(AtomicBool::new(false))))
+}
+
+impl Effect for Notification {
+    fn close(&self) -> Result<(), Error> {
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn play(&self, device_id: String, rate: i32, samples: Vec<f32>) -> Result<(), Error> {
+        if !(8_000..=192_000).contains(&rate)
+            || samples.is_empty()
+            || !samples.len().is_multiple_of(2)
+        {
+            return Err(AudioError::InvalidBuffer("invalid stereo notification".into()).into());
+        }
+        let mut stereo = [Vec::new(), Vec::new()];
+        for (channel, output) in stereo.iter_mut().enumerate() {
+            let mut resampler = MonoResampler::new(rate as u32, TARGET_SAMPLE_RATE)?;
+            let mut mono: Vec<_> = samples.iter().skip(channel).step_by(2).copied().collect();
+            mono.resize(mono.len() + RESAMPLE_CHUNK, 0.0);
+            resampler.process(&mono, output)?;
+        }
+        let [left, right] = stereo;
+        let timeout = Duration::from_secs_f64(left.len() as f64 / f64::from(TARGET_SAMPLE_RATE))
+            + Duration::from_secs(2);
+        let (mut producer, consumer) = HeapRb::new(left.len()).split();
+        producer.push_iter(left.into_iter().zip(right).map(|(l, r)| [l, r]));
+        let shared = Arc::new(SharedState::new());
+        let _stream = open_playback_stream(
+            &cpal::default_host(),
+            &device_id,
+            shared.clone(),
+            consumer,
+            HeapRb::new(1).split().0,
+        )?;
+        let start = Instant::now();
+        while !self.0.load(Ordering::Relaxed) {
+            if shared.stats.snapshot().playback_stream_errors != 0 || start.elapsed() > timeout {
+                return Err(Error::other("notification playback failed"));
+            }
+            if producer.is_empty() {
+                std::thread::sleep(Duration::from_millis(80));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
 fn open_playback_stream(
     host: &Host,
     device_id: &str,
@@ -496,6 +552,7 @@ where
     }
     let in_rate = config.sample_rate;
     let mut resampler = MonoResampler::new(in_rate, TARGET_SAMPLE_RATE)?;
+    let mut muted_resampler = MonoResampler::new(in_rate, TARGET_SAMPLE_RATE)?;
     let mut mono_scratch = [0.0f32; CALLBACK_CHUNK_FRAMES];
     let mut resampled = Vec::with_capacity(resampler.max_output_frames(CALLBACK_CHUNK_FRAMES));
     let err_shared = Arc::clone(&shared);
@@ -509,9 +566,10 @@ where
             // Process arbitrarily large host callbacks in bounded chunks so scratch never reallocates.
             for chunk in data.chunks(CALLBACK_CHUNK_FRAMES * channels) {
                 let chunk_frames = chunk.len() / channels;
-                if muted {
-                    mono_scratch[..chunk_frames].fill(0.0);
-                } else {
+                let mut detector = muted
+                    .then(|| shared.muted_detector.try_lock().ok())
+                    .flatten();
+                if !muted || detector.as_ref().is_some_and(|d| d.is_some()) {
                     for (dst, frame) in mono_scratch[..chunk_frames]
                         .iter_mut()
                         .zip(chunk.chunks_exact(channels))
@@ -521,6 +579,18 @@ where
                     }
                 }
 
+                if muted {
+                    if let Some(d) = detector.as_mut().and_then(|d| d.as_mut()) {
+                        resampled.clear();
+                        if muted_resampler
+                            .process(&mono_scratch[..chunk_frames], &mut resampled)
+                            .is_ok()
+                        {
+                            d.push(&resampled);
+                        }
+                    }
+                    mono_scratch[..chunk_frames].fill(0.0);
+                }
                 resampled.clear();
                 if resampler
                     .process(&mono_scratch[..chunk_frames], &mut resampled)

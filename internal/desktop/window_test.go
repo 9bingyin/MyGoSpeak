@@ -1224,6 +1224,7 @@ func (f *fakeAudioService) AppAudioState() (string, float64) {
 	return f.appAudioID, f.settings.AppAudioVolume
 }
 
+func (f *fakeAudioService) SetVoiceNotifications(bool, func(uint64, uint64, string)) {}
 func (f *fakeAudioService) SetAppAudioCallback(fn func(string)) {
 	f.mu.Lock()
 	f.appAudioCb = fn
@@ -1231,10 +1232,17 @@ func (f *fakeAudioService) SetAppAudioCallback(fn func(string)) {
 }
 
 func TestNotificationSounds(t *testing.T) {
-	for _, effect := range soundList {
-		sound, err := decodeSound(effect.id)
-		if err != nil || sound.Duration() <= 0 {
-			t.Fatalf("decode %s: %v", effect.id, err)
+	seen := map[string]bool{}
+	for _, group := range soundGroups {
+		for _, effect := range group.items {
+			if seen[effect.id] {
+				t.Fatalf("duplicate notification: %s", effect.id)
+			}
+			seen[effect.id] = true
+			sound, err := decodeSound(soundFor(effect.id).clip)
+			if err != nil || sound.Duration() <= 0 {
+				t.Fatalf("decode %s: %v", effect.id, err)
+			}
 		}
 	}
 	dir := t.TempDir()
@@ -1264,8 +1272,15 @@ func TestNotificationSounds(t *testing.T) {
 	if !tester.HasExactText("150%") {
 		t.Fatal("expected maximum sound volume of 150%")
 	}
-	for _, label := range []string{"启用麦克风静音提示音", "预览麦克风静音", "更多音效"} {
-		if err := tester.Click(label); err != nil {
+	click := func(label string) error {
+		if err := tester.Focus(label); err != nil {
+			return err
+		}
+		tester.Advance(300 * time.Millisecond)
+		return tester.Click(label)
+	}
+	for _, label := range []string{"启用麦克风静音提示音", "预览麦克风静音"} {
+		if err := click(label); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1274,7 +1289,9 @@ func TestNotificationSounds(t *testing.T) {
 			t.Errorf("missing notification selector for %s", label)
 		}
 	}
-	if err := tester.Click("语音连接成功播放方式"); err != nil {
+	preview, _ := tester.Find("预览麦克风静音")
+	tester.Scroll(preview.Center(), 0, 240)
+	if err := click("语音连接成功播放方式"); err != nil {
 		t.Fatal(err)
 	}
 	if !tester.HasExactText("关闭") || !tester.HasExactText("提示音") || !tester.HasExactText("语音播报") {
@@ -1304,13 +1321,13 @@ func TestNotificationSounds(t *testing.T) {
 		t.Fatalf("unexpected sounds: %v", played)
 	}
 	cfg, err := stores.Config.Load()
-	if err != nil || !slices.Equal(cfg.Sounds.Disabled, []string{"mute"}) {
+	if err != nil || !slices.Contains(cfg.Sounds.Disabled, "mute") {
 		t.Fatalf("disabled sounds: %v, %v", cfg.Sounds.Disabled, err)
 	}
 	restarted, _, _ := newTestHarnessWithStores(t, newFakeSessionService(snap), newTestStores(dir))
 	restarted.sounds.speak = w.sounds.speak
 	snap.View.Server.Name = "测试服"
-	restarted.sounds.onSnapshot(teamspeak.ServerSnapshot{}, snap, true)
+	restarted.sounds.event("reconnect", snap.View.Server.Name)
 	if !slices.Equal(spoken, []string{"已连接到游戏大厅", "已连接到测试服"}) {
 		t.Fatalf("speech after restart: %v", spoken)
 	}
@@ -1322,11 +1339,9 @@ func TestChannelSpeech(t *testing.T) {
 	fx.spoken.Replace("user_join", "user_leave")
 	var spoken []string
 	fx.speak = func(_, text string, _ bool) { spoken = append(spoken, text) }
-	fx.channelChanges(
-		[]ts.ClientEntry{{ID: 2, Nickname: "小明"}, {ID: 3, Nickname: "Bob"}, {ID: 4, Nickname: "Alex"}},
-		[]ts.ClientEntry{{ID: 1}, {ID: 3, Nickname: "Robert"}, {ID: 5, Nickname: "Alice"}, {ID: 6, Nickname: "小白"}},
-		1,
-	)
+	w.deliverNotifications(teamspeak.ServerSnapshot{}, []teamspeak.Notification{
+		{Kind: "user_leave", Name: "小明"}, {Kind: "user_leave", Name: "Alex"}, {Kind: "user_join", Name: "Alice"}, {Kind: "user_join", Name: "小白"},
+	})
 	if !slices.Equal(spoken, []string{"小明离开当前频道", "Alex离开当前频道", "Alice进入当前频道", "小白进入当前频道"}) {
 		t.Fatalf("speech: %v", spoken)
 	}

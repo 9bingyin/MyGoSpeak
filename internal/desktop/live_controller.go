@@ -16,23 +16,25 @@ import (
 )
 
 type liveController struct {
-	dispatch    func(func())
-	notifyError func(string, error)
-	snapshot    func() teamspeak.ServerSnapshot
-	streams     func(uint64, uint64) (*stream.Streams, func(string), error)
-	sounds      *soundEffects
-	manager     live.Manager
-	settings    *ui.Signal[live.Settings]
-	picker      *ui.Signal[*sourcePicker]
-	current     *ui.Signal[*liveSession]
-	expanded    *ui.Signal[bool]
-	fullscreen  *ui.Signal[bool]
-	pending     *ui.Signal[*watchRequest]
+	lastEnded, announced stream.ID
+	showToast            func(ui.Toast)
+	dispatch             func(func())
+	notifyError          func(string, error)
+	snapshot             func() teamspeak.ServerSnapshot
+	streams              func(uint64, uint64) (*stream.Streams, func(string), error)
+	sounds               *soundEffects
+	manager              live.Manager
+	settings             *ui.Signal[live.Settings]
+	picker               *ui.Signal[*sourcePicker]
+	current              *ui.Signal[*liveSession]
+	expanded             *ui.Signal[bool]
+	fullscreen           *ui.Signal[bool]
+	pending              *ui.Signal[*watchRequest]
 }
 
 func newLiveController(w *Window) liveController {
 	return liveController{
-		dispatch: w.dispatch, notifyError: w.notifyError, snapshot: w.snapshot.Peek, streams: w.service.Streams, sounds: &w.sounds,
+		showToast: w.showToast, dispatch: w.dispatch, notifyError: w.notifyError, snapshot: w.snapshot.Peek, streams: w.service.Streams, sounds: &w.sounds,
 		settings:   ui.NewSignal(live.Settings{}.Normalized()),
 		picker:     ui.NewSignal[*sourcePicker](nil),
 		current:    ui.NewSignal[*liveSession](nil),
@@ -111,6 +113,7 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 		session.title = member.Nickname + " · " + info.Name
 	}
 	l.current.Set(session)
+	l.lastEnded = ""
 	l.expanded.Set(config == nil)
 	settings := l.settings.Peek()
 	go func() {
@@ -142,6 +145,13 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 		l.dispatch(func() {
 			if l.current.Peek() != session {
 				return
+			}
+			if !session.publishing && err == nil {
+				l.lastEnded = session.streamID
+				l.sounds.notify("watch_end")
+				if l.sounds.streamAlerts.Peek() {
+					l.showToast(ui.Toast{ID: "watch-end", Type: "stream", Title: locales.SayWatchEnd()})
+				}
 			}
 			l.stop(true)
 			if err != nil && !errors.Is(err, context.Canceled) {

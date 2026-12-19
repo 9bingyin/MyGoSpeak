@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
+	"github.com/honeybbq/teamspeak-go/errcode"
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"mygospeak/internal/audioengine"
@@ -110,6 +111,7 @@ type AudioService interface {
 	StopAppAudio() error
 	AppAudioState() (string, float64)
 	SetAppAudioCallback(fn func(activeID string))
+	SetVoiceNotifications(bool, func(uint64, uint64, string))
 }
 
 type treeNodeKind uint8
@@ -187,7 +189,7 @@ type Window struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	closed  atomic.Bool
-	mounted bool
+	mounted *ui.Context
 
 	unsubscribe func()
 	snapshot    *ui.Signal[teamspeak.ServerSnapshot]
@@ -242,6 +244,7 @@ type Window struct {
 	sounds         soundEffects
 
 	pendingToasts []ui.Toast
+	toastAvatars  map[string]avatarSource
 }
 
 // NewWindow constructs the main desktop Window state and binds to service updates.
@@ -262,6 +265,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		profile:      ui.NewSignalFunc(storage.Profile{}, nil),
 
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
+		toastAvatars:      make(map[string]avatarSource),
 		downloadSlots:     make(chan struct{}, 3),
 		rawDispatch:       dispatch,
 		ctx:               ctx,
@@ -342,10 +346,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 	w.account = newAccountController(w, stores.Secrets)
 	w.audio = newAudioController(&w.settings, w.dispatch, w.notifyError, w.snapshot.Peek)
 	w.live = newLiveController(w)
-	w.sounds = soundEffects{
-		volume: ui.NewSignal(100.0), disabled: ui.NewSet[string](), spoken: ui.NewSet[string](),
-		play: w.playSound, speak: w.speakSound,
-	}
+	w.initSounds()
 	w.mediaCtx, w.cancelMedia = context.WithCancel(ctx)
 	if w.configStore != nil {
 		w.loadConfig()
@@ -381,10 +382,7 @@ func (w *Window) Close() {
 	}
 	w.closed.Store(true)
 	w.sounds.stopSpeech()
-	if w.sounds.player != nil {
-		w.sounds.player.Stop()
-		w.sounds.player = nil
-	}
+	w.sounds.stopEffects()
 	w.stopLive()
 	w.cancel()
 	w.account.close()
@@ -409,6 +407,10 @@ func (w *Window) dispatch(fn func()) {
 }
 
 func (w *Window) notifyError(prefix string, err error) {
+	w.notifyFailure("operation_failed", prefix, err)
+}
+
+func (w *Window) notifyFailure(kind, prefix string, err error) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, teamspeak.ErrStaleSession) {
 		return
 	}
@@ -416,12 +418,20 @@ func (w *Window) notifyError(prefix string, err error) {
 	if detail := errorText(err); detail != "" {
 		title = locales.ErrorDetail(title, detail)
 	}
-	w.dispatch(func() { w.showToast(ui.Toast{Title: title, Type: "error"}) })
+	w.dispatch(func() {
+		if errors.Is(err, errcode.PermissionsClientInsufficient) || errors.Is(err, errcode.PermissionsInsufficientGroupPower) || errors.Is(err, errcode.PermissionsInsufficientPermissionPower) {
+			kind = "permission"
+		}
+		if kind != "" {
+			w.sounds.notify(kind)
+		}
+		w.showToast(ui.Toast{Title: title, Type: "error"})
+	})
 }
 
 func (w *Window) showToast(toast ui.Toast) {
-	if w.mounted {
-		ui.Current().AddToast(toast)
+	if w.mounted != nil {
+		w.mounted.AddToast(toast)
 	} else {
 		w.pendingToasts = append(w.pendingToasts, toast)
 	}
@@ -430,15 +440,18 @@ func (w *Window) showToast(toast ui.Toast) {
 // View builds the native desktop interface once for MyGo 1.0.
 func (w *Window) View() {
 	c := ui.Current()
-	w.mounted = true
+	w.mounted = c
 	w.scheduleUpdateCheck(10 * time.Second)
 	ui.OnCleanup(func() {
-		w.mounted = false
+		w.mounted = nil
 		w.updates.stopAutomaticCheck()
 	})
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	ui.Effect(w.applyTheme)
+	ui.Watch(w.sounds.detectMutedSpeech, func(enabled, _ bool) {
+		w.bindVoiceNotifications(enabled)
+	})
 	w.setupGlass()
 	if win := mygo.CurrentWindow(); runtime.GOOS == "windows" && win != nil {
 		ui.Watch(func() mygo.ThemeSource {
@@ -497,23 +510,6 @@ func (w *Window) View() {
 	w.renderToastViewport()
 }
 
-func (w *Window) renderToastViewport() {
-	ui.ToastViewport(func(viewport ui.Element) {
-		viewport.Style(
-			s.Position(s.Absolute),
-			s.Bottom(func() float32 {
-				if w.showUpdateNotice() {
-					return w.updateNoticeBottom() + 48
-				}
-				return 16
-			}),
-			s.Right(16),
-			s.Align(s.End),
-			s.Gap(8),
-		)
-	})
-}
-
 func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	previous := w.snapshot.Peek()
 	if snap.Revision < previous.Revision {
@@ -521,8 +517,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 	}
 	newSession := snap.SessionGen != previous.SessionGen
 	newConnection := newSession || snap.ConnectionID != previous.ConnectionID
-	if w.mounted {
-		w.sounds.onSnapshot(previous, snap, newConnection)
+	w.sounds.muted, w.sounds.away = snap.SpeakerMuted, snap.Away
+	if w.mounted != nil {
+		w.soundChanges(previous, snap, newConnection)
 	}
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
 		w.stopLive()
@@ -546,29 +543,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.audio.appAudio.activeName.Set("")
 	}
 
-	if !newSession && w.mounted {
-		var lastID uint64
-		if n := len(previous.Messages); n > 0 {
-			lastID = previous.Messages[n-1].ID
-		}
-		start := len(snap.Messages)
-		for start > 0 && snap.Messages[start-1].ID > lastID {
-			start--
-		}
-		var incoming, poke bool
-		for _, msg := range snap.Messages[start:] {
-			if msg.Poke {
-				ui.Current().AddToast(ui.Toast{Title: msg.Body})
-				poke = true
-			} else if !msg.System && msg.SenderID != snap.SelfID {
-				incoming = true
-			}
-		}
-		if poke {
-			w.sounds.notify("mention1")
-		} else if incoming {
-			w.sounds.notify("message1")
-		}
+	if !newSession && w.mounted != nil {
+		messages := historyDelta(previous.Messages, snap.Messages, func(m teamspeak.ChatMessage) uint64 { return m.ID })
+		w.incomingMessages(messages, snap)
 	}
 	w.snapshot.Set(snap)
 	if w.cancelMute == nil {
@@ -631,7 +608,7 @@ func (w *Window) connectWithParams(params teamspeak.ConnectParams, identityID st
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Connect(ctx, params); err != nil {
-			w.notifyError(locales.ConnectFailed(), err)
+			w.notifyFailure("connect_failed", locales.ConnectFailed(), err)
 		}
 	}()
 }
@@ -655,7 +632,7 @@ func (w *Window) reconnect() {
 	ctx := w.ctx
 	go func() {
 		if err := w.service.Reconnect(ctx); err != nil {
-			w.notifyError(locales.ReconnectFailed(), err)
+			w.notifyFailure("connect_failed", locales.ReconnectFailed(), err)
 		}
 	}()
 }
@@ -953,9 +930,8 @@ func (w *Window) loadConfig() {
 	w.themeAccent.Set(accentIndex(cfg.Appearance.Accent))
 	w.liquidGlass.Set(cfg.Appearance.LiquidGlass)
 	w.audio.syncConfig(cfg.Audio)
-	w.sounds.volume.Set(cfg.Sounds.Volume)
-	w.sounds.disabled.Replace(cfg.Sounds.Disabled...)
-	w.sounds.spoken.Replace(cfg.Sounds.Spoken...)
+	w.sounds.load(cfg.Sounds)
+
 }
 
 func (w *Window) watchConfig() {
@@ -975,13 +951,9 @@ func (w *Window) watchConfig() {
 				Accent:      strings.ToLower(accentNames[w.themeAccent.Get()]),
 				LiquidGlass: w.liquidGlass.Get(),
 			},
-			Audio: w.audio.appliedAudio.Get(),
-			Sounds: storage.SoundsConfig{
-				Volume:   w.sounds.volume.Get(),
-				Disabled: w.sounds.disabled.Keys(),
-				Spoken:   w.sounds.spoken.Keys(),
-			},
-			Live: liveToConfig(w.live.settings.Get()),
+			Audio:  w.audio.appliedAudio.Get(),
+			Sounds: w.sounds.config(),
+			Live:   liveToConfig(w.live.settings.Get()),
 		}
 	}, func(next, prev storage.Config) {
 		if first {

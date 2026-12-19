@@ -96,6 +96,14 @@ type Speech interface {
 	Speak(text string, volume float64) error
 }
 
+// Effect plays one decoded stereo notification on a specific device. Close interrupts Play.
+//
+//mygo:native
+type Effect interface {
+	io.Closer
+	Play(deviceID string, rate int32, samples []float32) error
+}
+
 // Engine manages native audio capture, DSP, Opus codec, and multi-speaker mixing playback.
 //
 //mygo:native
@@ -131,6 +139,8 @@ type Engine interface {
 	SetOutputMuted(muted bool) error
 	// SetInputMuted mutes or unmutes microphone capture inside the audio engine.
 	SetInputMuted(muted bool) error
+	SetMutedSpeechDetection(enabled bool) error
+	TakeMutedSpeech() (bool, error)
 	// SetVoicePacketLoss sets the expected percentage of lost outgoing speech packets.
 	SetVoicePacketLoss(percent int32) error
 	// SetNoiseSuppression selects RNNoise, DeepFilterNet 3, WebRTC, or off.

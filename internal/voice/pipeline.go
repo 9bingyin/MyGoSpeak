@@ -84,6 +84,8 @@ type Pipeline struct {
 	settings         storage.AudioConfig
 	run              *activeRun
 	onSpeaking       func(map[ts.ClientID]bool)
+	onNotice         func(uint64, uint64, string)
+	detectMuted      atomic.Bool
 	onError          func(error)
 	onAppAudioChange func(string)
 	gainGen          uint64
@@ -152,6 +154,22 @@ func (p *Pipeline) SetDiagnostics(enabled bool) error { return p.engine.SetDiagn
 // Stats returns a snapshot of real-time stream, ring, jitter, FEC, and PLC counters.
 func (p *Pipeline) Stats() (audioengine.Stats, error) {
 	return p.engine.Stats()
+}
+
+func (p *Pipeline) SetVoiceNotifications(detectMuted bool, fn func(uint64, uint64, string)) {
+	p.mu.Lock()
+	p.onNotice = fn
+	p.mu.Unlock()
+	p.detectMuted.Store(detectMuted)
+}
+
+func (p *Pipeline) voiceNotification(gen, session uint64, kind string) {
+	p.mu.Lock()
+	fn := p.onNotice
+	p.mu.Unlock()
+	if fn != nil {
+		fn(gen, session, kind)
+	}
 }
 
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
@@ -264,7 +282,7 @@ func (p *Pipeline) attachWithOwner(gen, session uint64, owner any, transport Tra
 	p.startMissingDevicesLocked(settings, true)
 	wg.Go(func() { p.runPlayback(ctx, gen, transport) })
 	wg.Go(func() { p.runCapture(ctx, transport, &sent) })
-	wg.Go(func() { p.runSpeakerExpiry(ctx) })
+	wg.Go(func() { p.runSpeakerExpiry(ctx, gen, session) })
 	go func() {
 		wg.Wait()
 		close(done)

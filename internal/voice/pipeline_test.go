@@ -184,9 +184,11 @@ func (f *fakeAudioEngine) ResetSpeakers() error {
 	}
 	return nil
 }
-func (f *fakeAudioEngine) SetMicMonitor(bool) error          { return nil }
-func (f *fakeAudioEngine) SetDiagnostics(bool) error         { return nil }
-func (f *fakeAudioEngine) Stats() (audioengine.Stats, error) { return f.stats, nil }
+func (f *fakeAudioEngine) SetMicMonitor(bool) error           { return nil }
+func (f *fakeAudioEngine) SetMutedSpeechDetection(bool) error { return nil }
+func (f *fakeAudioEngine) TakeMutedSpeech() (bool, error)     { return false, nil }
+func (f *fakeAudioEngine) SetDiagnostics(bool) error          { return nil }
+func (f *fakeAudioEngine) Stats() (audioengine.Stats, error)  { return f.stats, nil }
 func (f *fakeAudioEngine) AudioApps() ([]audioengine.AudioApp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -421,6 +423,12 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 	tr := newFakeTransport(42)
 
 	p := NewPipeline(eng, nil)
+	notices := make(chan string, 4)
+	p.SetVoiceNotifications(false, func(_, session uint64, kind string) {
+		if session == 1 {
+			notices <- kind
+		}
+	})
 	speaking := make(chan map[ts.ClientID]bool, 8)
 	p.SetCallbacks(func(active map[ts.ClientID]bool) {
 		speaking <- active
@@ -476,6 +484,9 @@ func TestPipelineReceiveSeparatesWhisperAndResetsOnSessionChange(t *testing.T) {
 		t.Fatalf("timed out waiting for second opus write")
 	}
 
+	if len(notices) != 1 || <-notices != "whisper" {
+		t.Fatal("expected one whisper alert and no normal voice alert")
+	}
 	if first.gain != gain || second.gain != gain {
 		t.Fatalf("member gain lost: normal=%+v whisper=%+v", first.gain, second.gain)
 	}

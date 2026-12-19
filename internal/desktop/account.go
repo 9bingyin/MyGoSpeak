@@ -321,7 +321,7 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 					case err == nil:
 						code.Set("")
 					case errors.Is(err, myteamspeak.ErrBadgeUnconfirmed):
-						ui.Current().Toast(err.Error())
+						ui.Current().AddToast(ui.Toast{Type: "error", Title: err.Error()})
 					case myteamspeak.IsUnavailable(ctx, err):
 						w.notifyError(locales.Unconfirmed(), err)
 					default:

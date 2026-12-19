@@ -29,6 +29,7 @@ mod speech;
 mod state;
 mod stats;
 
+pub use device::make_effect;
 pub use speech::make_speech;
 
 use std::sync::atomic::Ordering;
@@ -349,6 +350,27 @@ impl Engine for AudioEngine {
                 .reset_mic();
         }
         Ok(())
+    }
+
+    fn set_muted_speech_detection(&self, enabled: bool) -> Result<(), Error> {
+        let detector = enabled.then(denoise::MutedDetector::new);
+        *self
+            .shared
+            .muted_detector
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)? = detector;
+        Ok(())
+    }
+
+    fn take_muted_speech(&self) -> Result<bool, Error> {
+        let mut detector = self
+            .shared
+            .muted_detector
+            .lock()
+            .map_err(|_| AudioError::LockPoisoned)?;
+        Ok(detector
+            .as_mut()
+            .is_some_and(denoise::MutedDetector::take_speech))
     }
 
     fn set_voice_packet_loss(&self, percent: i32) -> Result<(), Error> {

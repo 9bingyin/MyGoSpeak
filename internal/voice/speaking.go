@@ -8,7 +8,13 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 )
 
-func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
+func (p *Pipeline) runSpeakerExpiry(ctx context.Context, gen, session uint64) {
+	detecting := false
+	defer func() {
+		if detecting {
+			p.emitError(p.engine.SetMutedSpeechDetection(false))
+		}
+	}()
 	ticker := time.NewTicker(speakerPollInterval)
 	defer ticker.Stop()
 	retry := time.NewTicker(deviceRetryInterval)
@@ -26,6 +32,27 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context) {
 			p.recoverDevices()
 		case now := <-ticker.C:
 			p.pruneSpeakers(now)
+			wanted := p.detectMuted.Load() && !p.speakerMuted.Load()
+			if wanted {
+				p.sendMu.Lock()
+				wanted = p.micMuted
+				p.sendMu.Unlock()
+			}
+			if wanted != detecting {
+				if err := p.engine.SetMutedSpeechDetection(wanted); err != nil {
+					p.emitError(err)
+					continue
+				}
+				detecting = wanted
+			}
+			if detecting {
+				active, err := p.engine.TakeMutedSpeech()
+				if err != nil {
+					p.emitError(err)
+				} else if active {
+					p.voiceNotification(gen, session, "muted_speech")
+				}
+			}
 		}
 	}
 }

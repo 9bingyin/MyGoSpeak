@@ -90,6 +90,8 @@ type Session struct {
 	lastError            string
 	logs                 connectionLog
 	nextMessageID        uint64
+	nextNotificationID   uint64
+	notifications        []Notification
 	messages             []ChatMessage
 	nextListenerID       uint64
 	listeners            map[uint64]func(ServerSnapshot)
@@ -145,6 +147,7 @@ func (s *Session) Snapshot() ServerSnapshot {
 	defer s.mu.RUnlock()
 	snap := s.snapshotLocked()
 	snap.Messages = slices.Clone(snap.Messages)
+	snap.Notifications = slices.Clone(snap.Notifications)
 	snap.ConnectLogs = slices.Clone(snap.ConnectLogs)
 	return snap
 }
@@ -175,11 +178,11 @@ func (s *Session) snapshotLocked() ServerSnapshot {
 		Away:            s.away,
 		AwayMessage:     s.awayMessage,
 		Speaking:        maps.Clone(s.speaking),
-		// Both histories are append-only. Speaker updates can share their existing prefix.
-		Messages:     slices.Clip(s.messages),
-		ConnectLogs:  s.ConnectionLogs(),
-		ConnectPhase: s.phase,
-		LastError:    s.lastError,
+		Messages:        slices.Clip(s.messages),
+		Notifications:   slices.Clip(s.notifications),
+		ConnectLogs:     s.ConnectionLogs(),
+		ConnectPhase:    s.phase,
+		LastError:       s.lastError,
 	}
 
 	if s.connecting {
@@ -361,6 +364,7 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	s.speaking = nil
 	s.lastError = ""
 	s.messages = nil
+	s.notifications = nil
 	s.logs.reset(s.generation)
 	s.mu.Unlock()
 	if switchingServer {
@@ -442,7 +446,20 @@ func (s *Session) Connect(ctx context.Context, params ConnectParams) error {
 	streams.OnWarning(func(w stream.WarningEvent) { s.appendStreamLog(gen, cli.Session(), fmt.Sprintf("SDK warning: %+v", w)) })
 	streams.OnStarted(func(stream.Info) { s.notify() })
 	streams.OnUpdated(func(stream.Info) { s.notify() })
-	streams.OnStopped(func(stream.StoppedEvent) { s.notify() })
+	streams.OnStopped(func(e stream.StoppedEvent) {
+		if !s.streamNotification(cli, gen, e.Info, false) {
+			s.notify()
+		}
+	})
+	// OnStarted also fires for discovery. Only a fresh announcement is an invitation.
+	cli.OnNotification(func(e tsclient.NotificationEvent) {
+		if e.Name != stream.NotifyStreamStarted {
+			return
+		}
+		if info, ok := streams.Get(stream.ID(e.Params["id"])); ok {
+			s.streamNotification(cli, gen, info, true)
+		}
+	})
 	s.sessionCancel = sessionCancel
 	s.mu.Unlock()
 
@@ -552,6 +569,7 @@ func (s *Session) disconnectLocked(ctx context.Context, explicit bool) error {
 	s.address = ""
 	s.speaking = nil
 	s.messages = nil
+	s.notifications = nil
 	s.logs.reset(s.generation)
 	s.lastError = ""
 	s.mu.Unlock()
@@ -613,17 +631,21 @@ func (s *Session) SendMessage(ctx context.Context, sessionGen uint64, target ts.
 
 	switch target {
 	case ts.TextMessageTargetChannel:
-		return cli.SendChannelMessage(ctx, body)
+		err = cli.SendChannelMessage(ctx, body)
 	case ts.TextMessageTargetServer:
-		return cli.SendServerMessage(ctx, body)
+		err = cli.SendServerMessage(ctx, body)
 	case ts.TextMessageTargetClient:
 		if peerID == 0 {
 			return ErrNoPrivateTarget
 		}
-		return cli.SendPrivateMessage(ctx, peerID, body)
+		err = cli.SendPrivateMessage(ctx, peerID, body)
 	default:
 		return fmt.Errorf("unsupported text target %d", target)
 	}
+	if err == nil {
+		s.publishNotification(cli, sessionGen, Notification{Kind: "sent"})
+	}
+	return err
 }
 
 func (s *Session) inputMutedLocked() bool {
@@ -822,6 +844,7 @@ func (s *Session) serverTrace(gen uint64) *tsclient.Trace {
 }
 
 func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx context.Context) {
+	s.bindNotifications(cli, gen)
 	cli.OnViewReady(func(tsclient.ViewReadyEvent) {
 		s.startVoiceSession(sessionCtx, cli, gen)
 	})
@@ -869,12 +892,10 @@ func (s *Session) bindClientEvents(cli *tsclient.Client, gen uint64, sessionCtx 
 			s.mu.Unlock()
 			return
 		}
-		body := locales.PokedBy(ev.InvokerName)
-		if ev.Message != "" {
-			body = locales.ErrorDetail(body, ev.Message)
-		}
-		s.appendSystemLocked(ts.TextMessageTargetServer, body)
-		s.messages[len(s.messages)-1].Poke = true
+		s.appendMessageLocked(ChatMessage{
+			Target: ts.TextMessageTargetServer, System: true, Poke: true,
+			SenderID: ev.InvokerID, SenderUID: ev.InvokerUID, SenderName: ev.InvokerName, Body: ev.Message,
+		})
 		s.mu.Unlock()
 		s.notify()
 	})
@@ -909,6 +930,9 @@ func (s *Session) handleDisconnected(cli *tsclient.Client, gen uint64, ev tsclie
 	if s.generation != gen || s.client != cli {
 		s.mu.Unlock()
 		return
+	}
+	if s.syncedSession != 0 && !s.reconnecting {
+		s.addNotificationLocked(Notification{Kind: disconnectNotice(ev.Err)})
 	}
 	repeated := s.reconnecting && ev.WillReconnect
 	s.reconnecting = ev.WillReconnect

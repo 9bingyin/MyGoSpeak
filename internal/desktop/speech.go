@@ -35,7 +35,7 @@ func (w *Window) speakSound(id, text string, preview bool) {
 	}
 	_, tag, _ := locales.Catalog.Message(i18n.Locale(), "spokenNotification")
 	language, _, _ := strings.Cut(tag, "-")
-	if preview || fx.speechLanguage != language {
+	if preview || importantSound(id) || fx.speechLanguage != language {
 		fx.stopSpeech()
 	}
 	if fx.speech == nil {
@@ -58,8 +58,10 @@ func (w *Window) speakSound(id, text string, preview bool) {
 			runSpeech(ctx, requests, language, audioengine.NewSpeech, func(id string, err error) {
 				w.dispatch(func() {
 					if ctx.Err() == nil {
-						w.notifyError(locales.SpeechFailed(), err)
-						fx.notify(id)
+						w.notifyFailure("", locales.SpeechFailed(), err)
+						if fx.allowed(id) {
+							fx.play(id)
+						}
 					}
 				})
 			})
@@ -68,7 +70,9 @@ func (w *Window) speakSound(id, text string, preview bool) {
 	select {
 	case fx.speech <- speechRequest{id, text, volume / storage.MaxSoundVolume}:
 	default:
-		fx.notify(id)
+		if fx.allowed(id) {
+			fx.play(id)
+		}
 	}
 }
 

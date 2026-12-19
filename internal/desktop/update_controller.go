@@ -155,7 +155,7 @@ func (w *Window) saveUpdatePreferences() {
 func (w *Window) scheduleUpdateCheck(delay time.Duration) {
 	u := &w.updates
 	u.stopAutomaticCheck()
-	if !w.mounted || !u.enabled.Peek() || !u.automaticChecks.Peek() || u.phase.Peek().busy() || u.phase.Peek() == updateReady {
+	if w.mounted == nil || !u.enabled.Peek() || !u.automaticChecks.Peek() || u.phase.Peek().busy() || u.phase.Peek() == updateReady {
 		return
 	}
 	u.cancelCheck = ui.Current().After(delay, func() {

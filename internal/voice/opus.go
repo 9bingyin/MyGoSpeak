@@ -45,6 +45,7 @@ func (p *Pipeline) runPlayback(ctx context.Context, runGen uint64, transport Tra
 	var hasSession bool
 	var pkt tsclient.VoicePacket
 	var writeFailed bool
+	var lastWhisper time.Time
 	opusBuf := native.NewBuffer(audioengine.MaxRecvOpusBytes)
 
 	for {
@@ -75,6 +76,13 @@ func (p *Pipeline) runPlayback(ctx context.Context, runGen uint64, transport Tra
 
 		if len(pkt.Data) > opusBuf.Len() || len(pkt.Data) != 0 && pkt.Codec != ts.CodecOpusVoice && pkt.Codec != ts.CodecOpusMusic {
 			continue
+		}
+		if pkt.Whisper && len(pkt.Data) > 0 {
+			now := time.Now()
+			if now.Sub(lastWhisper) > 2*time.Second {
+				p.voiceNotification(runGen, pkt.Session, "whisper")
+			}
+			lastWhisper = now
 		}
 		if len(pkt.Data) == 0 || !p.speakerMuted.Load() {
 			p.mu.Lock()

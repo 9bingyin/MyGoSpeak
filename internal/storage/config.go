@@ -80,9 +80,16 @@ type AudioConfig struct {
 }
 
 type SoundsConfig struct {
-	Volume   float64  `json:"volume"`
-	Disabled []string `json:"disabled,omitempty"`
-	Spoken   []string `json:"spoken,omitempty"`
+	Grouped             bool     `json:"grouped,omitempty"`
+	WhileMuted          bool     `json:"whileMuted,omitempty"`
+	WhileAway           bool     `json:"whileAway,omitempty"`
+	DesktopAlerts       bool     `json:"desktopAlerts,omitempty"`
+	HidePokeAlerts      bool     `json:"hidePokeAlerts,omitempty"`
+	HideStreamAlerts    bool     `json:"hideStreamAlerts,omitempty"`
+	HideRecordingAlerts bool     `json:"hideRecordingAlerts,omitempty"`
+	Volume              float64  `json:"volume"`
+	Disabled            []string `json:"disabled,omitempty"`
+	Spoken              []string `json:"spoken,omitempty"`
 }
 
 type CodecBackend struct {

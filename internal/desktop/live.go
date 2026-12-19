@@ -91,6 +91,29 @@ func (w *Window) renderStreamButtons() {
 	})
 }
 
+func (w *Window) watchStream(id stream.ID) {
+	snap := w.snapshot.Peek()
+	for _, info := range snap.Streams {
+		if info.ID != id {
+			continue
+		}
+		if current := w.live.current.Peek(); current != nil {
+			if current.publishing && info.ClientID != snap.SelfID {
+				w.notifyError(locales.CannotWatch(), errors.New(locales.StopFirst()))
+				return
+			}
+			if current.publishing || current.streamID == info.ID {
+				w.live.expanded.Set(true)
+				return
+			}
+		}
+		if info.ClientID != snap.SelfID {
+			w.beginLive(nil, info, func() {})
+		}
+		return
+	}
+}
+
 func (w *Window) renderLiveBadge(id ts.ClientID) {
 	lookup := func() stream.ID {
 		for _, info := range w.snapshot.Get().Streams {
@@ -102,26 +125,7 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 	}
 	ui.Show(func() bool { return lookup() != "" }, func() {
 		ui.ButtonBase().Label(locales.WatchStream()).Tooltip(locales.WatchStream()).OnClick(func() {
-			if current := w.live.current.Peek(); current != nil {
-				if current.publishing && id != w.snapshot.Peek().SelfID {
-					w.notifyError(locales.CannotWatch(), errors.New(locales.StopFirst()))
-					return
-				}
-				if current.publishing {
-					w.live.expanded.Set(true)
-					return
-				}
-			}
-			for _, info := range w.snapshot.Peek().Streams {
-				if info.ClientID == id && id != w.snapshot.Peek().SelfID {
-					if current := w.live.current.Peek(); current != nil && current.streamID == info.ID {
-						w.live.expanded.Set(true)
-						return
-					}
-					w.beginLive(nil, info, func() {})
-					return
-				}
-			}
+			w.watchStream(lookup())
 		}).Style(s.Radius(5), s.Background(colorMutedIcon), s.Padding(2, 5), s.NoShrink(true)).Children(func() {
 			ui.Text(locales.Live()).Style(s.TextColor(s.Palette.Background), s.FontSize(10), s.FontWeight(s.Semibold))
 		})

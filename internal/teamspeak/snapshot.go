@@ -68,6 +68,7 @@ type ServerSnapshot struct {
 	AwayMessage     string
 	Speaking        map[ts.ClientID]bool
 	Messages        []ChatMessage
+	Notifications   []Notification
 	ConnectLogs     []LogEntry
 	LastError       string
 }

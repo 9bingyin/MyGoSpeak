@@ -187,7 +187,11 @@ func (s *Session) SendImage(ctx context.Context, gen uint64, channel ts.ChannelI
 	if cli.ChannelID() != channel {
 		return ErrStaleSession
 	}
-	return cli.SendChannelMessage(ctx, body)
+	if err := cli.SendChannelMessage(ctx, body); err != nil {
+		return err
+	}
+	s.publishNotification(cli, gen, Notification{Kind: "sent", Channel: channel})
+	return nil
 }
 
 func (s *Session) DownloadChannelImage(ctx context.Context, gen uint64, channel ts.ChannelID, path string) ([]byte, error) {
