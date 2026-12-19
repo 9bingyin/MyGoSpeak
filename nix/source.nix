@@ -21,6 +21,7 @@ let
         ../CHANGELOG.md
         ../cmd
         ../locales
+        ../resources/icon.png
         (lib.fileset.difference ../internal rust)
       ]
       ++ lib.optionals stdenvNoCC.hostPlatform.isDarwin [
