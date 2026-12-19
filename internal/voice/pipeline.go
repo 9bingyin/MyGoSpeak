@@ -2,7 +2,6 @@ package voice
 
 import (
 	"context"
-	"errors"
 	"log"
 	"sync"
 	"sync/atomic"
@@ -13,6 +12,7 @@ import (
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/storage"
 )
 
@@ -135,7 +135,7 @@ func (p *Pipeline) Close() error {
 	p.opMu.Lock()
 	defer p.opMu.Unlock()
 	p.closed = true
-	return combineErrors(p.detachLocked(nil), p.engine.Close())
+	return errutil.Join(p.detachLocked(nil), p.engine.Close())
 }
 
 // SetCallbacks registers optional notifications for active speaker changes and errors.
@@ -245,7 +245,7 @@ func (p *Pipeline) attachWithOwner(gen, session uint64, owner any, transport Tra
 	p.mu.Unlock()
 
 	p.sendMu.Lock()
-	muteErr := combineErrors(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
+	muteErr := errutil.Join(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
 	p.sendMu.Unlock()
 	p.emitError(muteErr)
 	p.emitError(p.applyDSP(&settings, settings, true))
@@ -318,7 +318,7 @@ func (p *Pipeline) detachLocked(expectedOwner any) error {
 	run.cancel()
 	<-run.done
 
-	err = combineErrors(err, p.engine.StopAppAudio(), p.stopDevicesLocked(), p.saveSpeakerLevels())
+	err = errutil.Join(err, p.engine.StopAppAudio(), p.stopDevicesLocked(), p.saveSpeakerLevels())
 
 	p.mu.Lock()
 	hadApp := p.appAudioID != ""
@@ -347,7 +347,8 @@ func (p *Pipeline) matchesGainRunLocked(run *activeRun) bool {
 }
 
 func (p *Pipeline) emitError(err error) {
-	if err == nil || errors.Is(err, context.Canceled) {
+	err = errutil.Without(err, context.Canceled)
+	if err == nil {
 		return
 	}
 	p.mu.Lock()

@@ -1,6 +1,8 @@
 package desktop
 
 import (
+	"errors"
+	"net/url"
 	"strings"
 	"time"
 
@@ -74,7 +76,7 @@ func (w *Window) renderUpdatesTab() {
 				})
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Role(ui.RoleStatus).Children(func() {
 					ui.Show(busy, u.renderProgress)
-					ui.Text(u.pageStatus).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted),
+					ui.Text(u.pageStatus).Tooltip(u.failureDetail).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted),
 						s.When(func() bool { return u.phase.Get() == updateFailed }, s.TextColor(s.Palette.Danger)),
 						s.When(u.ready, s.TextColor(colorOnlineGreen)))
 					ui.Show(func() bool { return u.phase.Get() == updateUpToDate }, func() {
@@ -123,6 +125,7 @@ func (w *Window) renderUpdatesTab() {
 			seg := ui.Segmented(u.channelIndex, locales.UpdatesStable(), locales.UpdatesPreview())
 			seg.LabelledBy(titleEl).DescribedBy(hintEl).Disabled(channelLocked).OnChange(func() {
 				w.setUpdateChannel(updateIndexToChannel(u.channelIndex.Peek()))
+				u.checkErr, u.installErr = nil, nil
 				u.release.Set(nil)
 				u.phase.Set(updateIdle)
 				u.lastCheck.Set(time.Time{})
@@ -163,6 +166,25 @@ func (u *updateSettings) lastCheckLabel() string {
 		return locales.UpdatesNeverChecked()
 	}
 	return locales.UpdatesLastCheck(i18n.FormatDate(i18n.Locale(), last.Local(), i18n.DateOptions{Date: i18n.MediumStyle, Time: i18n.ShortStyle}))
+}
+
+func (u *updateSettings) failureDetail() string {
+	if u.phase.Get().busy() {
+		return ""
+	}
+	err := u.installErr
+	if err == nil {
+		err = u.checkErr
+	}
+	// Keep the original error for diagnosis, never the signed URL in the UI.
+	if req, ok := errors.AsType[*url.Error](err); ok {
+		err = req.Err
+	}
+	detail := errorText(err)
+	if strings.Contains(detail, "://") || strings.Contains(detail, "?") {
+		return ""
+	}
+	return detail
 }
 
 func (u *updateSettings) pageStatus() string {

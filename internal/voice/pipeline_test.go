@@ -616,6 +616,18 @@ func TestCloseRetainsBothFailuresAndReleasesEngine(t *testing.T) {
 	}
 }
 
+func TestPipelineCancellationKeepsCleanupFailure(t *testing.T) {
+	p := NewPipeline(newFakeAudioEngine(), nil)
+	var reported []error
+	p.SetCallbacks(nil, func(err error) { reported = append(reported, err) })
+	cleanup := errors.New("playback stop failed")
+	p.emitError(context.Canceled)
+	p.emitError(errors.Join(context.Canceled, cleanup))
+	if len(reported) != 1 || reported[0] != cleanup {
+		t.Fatalf("reported: %v", reported)
+	}
+}
+
 func TestDecoderErrorReportedOnce(t *testing.T) {
 	eng := newFakeAudioEngine()
 	eng.stats.LastDecoderError = "Opus: invalid state"

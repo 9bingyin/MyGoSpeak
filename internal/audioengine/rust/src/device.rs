@@ -2,7 +2,7 @@ use crate::mygo::{Effect, Error};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -86,17 +86,22 @@ pub fn run_controller(
                 let (ref_prod, ref_cons) = ref_rb.split();
                 // Open the replacement stream before dropping the existing one so a bad device
                 // never kills an active working stream.
-                let res =
-                    open_playback_stream(&host, &device_id, Arc::clone(shared), cons, ref_prod)
-                        .and_then(|new_stream| {
-                            let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
-                            mixer
-                                .send(MixerEvent::AttachSink(prod))
-                                .map_err(|_| AudioError::Closed)?;
-                            cap.attach_render_ref(ref_cons);
-                            playback_stream = Some(new_stream);
-                            Ok(())
-                        });
+                let res = open_playback_stream(
+                    &host,
+                    &device_id,
+                    Playback::Voice(Arc::clone(shared)),
+                    cons,
+                    ref_prod,
+                )
+                .and_then(|new_stream| {
+                    let mut cap = capture.lock().map_err(|_| AudioError::LockPoisoned)?;
+                    mixer
+                        .send(MixerEvent::AttachSink(prod))
+                        .map_err(|_| AudioError::Closed)?;
+                    cap.attach_render_ref(ref_cons);
+                    playback_stream = Some(new_stream);
+                    Ok(())
+                });
                 let _ = reply.send(res);
             }
             Command::StopPlayback(reply) => {
@@ -359,33 +364,95 @@ impl Effect for Notification {
             + Duration::from_secs(2);
         let (mut producer, consumer) = HeapRb::new(left.len()).split();
         producer.push_iter(left.into_iter().zip(right).map(|(l, r)| [l, r]));
-        let shared = Arc::new(SharedState::new());
+        let failure = Arc::new(OnceLock::new());
         let _stream = open_playback_stream(
             &cpal::default_host(),
             &device_id,
-            shared.clone(),
+            Playback::Notification(Arc::clone(&failure)),
             consumer,
             HeapRb::new(1).split().0,
         )?;
+        self.wait_for_playback(&producer, &failure, timeout)?;
+        Ok(())
+    }
+}
+
+impl Notification {
+    fn wait_for_playback(
+        &self,
+        producer: &HeapProd<[f32; 2]>,
+        failure: &OnceLock<cpal::Error>,
+        timeout: Duration,
+    ) -> Result<(), AudioError> {
         let start = Instant::now();
-        while !self.0.load(Ordering::Relaxed) {
-            if shared.stats.snapshot().playback_stream_errors != 0 || start.elapsed() > timeout {
-                return Err(Error::other("notification playback failed"));
-            }
+        while !self.0.load(Ordering::Relaxed) && failure.get().is_none() {
             if producer.is_empty() {
                 std::thread::sleep(Duration::from_millis(80));
                 break;
             }
+            if start.elapsed() >= timeout {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "notification playback timed out",
+                )
+                .into());
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        if let Some(err) = failure.get() {
+            return Err(err.clone().into());
+        }
         Ok(())
+    }
+}
+
+#[test]
+fn notification_distinguishes_stream_failure_timeout_and_stop() {
+    let notification = Notification(AtomicBool::new(false));
+    let (mut producer, _consumer) = HeapRb::new(1).split();
+    assert!(producer.try_push([0.0; 2]).is_ok());
+    let failure = Arc::new(OnceLock::new());
+    let playback = Playback::Notification(Arc::clone(&failure));
+    let wait = || notification.wait_for_playback(&producer, &failure, Duration::ZERO);
+
+    playback.stream_error(cpal::Error::new(cpal::ErrorKind::Xrun));
+    assert!(matches!(wait(), Err(AudioError::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut));
+    let cause = cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "output unplugged");
+    playback.stream_error(cause.clone());
+    assert!(matches!(wait(), Err(AudioError::Cpal(e)) if e == cause));
+
+    assert!(notification.close().is_ok());
+    assert!(
+        notification
+            .wait_for_playback(&producer, &OnceLock::new(), Duration::ZERO)
+            .is_ok()
+    );
+}
+
+#[derive(Clone)]
+enum Playback {
+    Voice(Arc<SharedState>),
+    Notification(Arc<OnceLock<cpal::Error>>),
+}
+
+impl Playback {
+    fn stream_error(&self, err: cpal::Error) {
+        if !stream_failed(&err) {
+            return;
+        }
+        match self {
+            Self::Voice(shared) => shared.stats.inc_playback_stream_error(),
+            Self::Notification(failure) => {
+                let _ = failure.set(err);
+            }
+        }
     }
 }
 
 fn open_playback_stream(
     host: &Host,
     device_id: &str,
-    shared: Arc<SharedState>,
+    playback: Playback,
     consumer: HeapCons<[f32; 2]>,
     render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError> {
@@ -400,16 +467,16 @@ fn open_playback_stream(
 
     let stream = match sample_format {
         SampleFormat::F32 => {
-            build_playback_typed::<f32>(&device, &config, shared, consumer, render_ref)?
+            build_playback_typed::<f32>(&device, &config, playback, consumer, render_ref)?
         }
         SampleFormat::I16 => {
-            build_playback_typed::<i16>(&device, &config, shared, consumer, render_ref)?
+            build_playback_typed::<i16>(&device, &config, playback, consumer, render_ref)?
         }
         SampleFormat::I32 => {
-            build_playback_typed::<i32>(&device, &config, shared, consumer, render_ref)?
+            build_playback_typed::<i32>(&device, &config, playback, consumer, render_ref)?
         }
         SampleFormat::U16 => {
-            build_playback_typed::<u16>(&device, &config, shared, consumer, render_ref)?
+            build_playback_typed::<u16>(&device, &config, playback, consumer, render_ref)?
         }
         other => return Err(AudioError::UnsupportedFormat(format!("{other:?}"))),
     };
@@ -420,7 +487,7 @@ fn open_playback_stream(
 fn build_playback_typed<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    shared: Arc<SharedState>,
+    playback: Playback,
     mut consumer: HeapCons<[f32; 2]>,
     mut render_ref: HeapProd<f32>,
 ) -> Result<Stream, AudioError>
@@ -439,13 +506,15 @@ where
     let max_resampled = resampler.as_ref().map_or(0, Resampler::output_frames_max);
     let mut resampled = [vec![0.0; max_resampled], vec![0.0; max_resampled]];
     let mut out_queue = VecDeque::with_capacity(max_resampled + CALLBACK_CHUNK_FRAMES);
-    let err_shared = Arc::clone(&shared);
+    let errors = playback.clone();
     let mut pull = move |pairs: &mut [[f32; 2]]| {
         let popped = consumer.pop_slice(pairs);
         if popped < pairs.len() {
             pairs[popped..].fill([0.0; 2]);
-            if shared.playback_active.load(Ordering::Relaxed) {
-                shared.stats.inc_playback_underrun();
+            if let Playback::Voice(shared) = &playback {
+                if shared.playback_active.load(Ordering::Relaxed) {
+                    shared.stats.inc_playback_underrun();
+                }
             }
         }
         // AEC uses a mono reference on the hardware playback clock.
@@ -492,11 +561,7 @@ where
                 }
             }
         },
-        move |err| {
-            if stream_failed(&err) {
-                err_shared.stats.inc_playback_stream_error();
-            }
-        },
+        move |err| errors.stream_error(err),
         None,
     )?)
 }

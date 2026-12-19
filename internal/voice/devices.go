@@ -5,12 +5,12 @@ import (
 	"errors"
 	"math"
 	"runtime"
-	"slices"
 	"time"
 
 	"github.com/egoist/mygo/native"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/storage"
 )
 
@@ -61,7 +61,7 @@ func (p *Pipeline) ApplySettings(next storage.AudioConfig) error {
 		err = p.applyDSP(&applied, next, false)
 	}
 	if err != nil && applied != prev {
-		err = combineErrors(err, p.applyDSP(&applied, prev, false), input(prev.InputDevice), output(prev.OutputDevice))
+		err = errutil.Join(err, p.applyDSP(&applied, prev, false), input(prev.InputDevice), output(prev.OutputDevice))
 	}
 	p.mu.Lock()
 	p.settings = applied
@@ -81,14 +81,6 @@ func setAudioValue[T comparable](current *T, value T, set func(T) error, force b
 	return nil
 }
 
-func combineErrors(errs ...error) error {
-	errs = slices.DeleteFunc(errs, func(err error) bool { return err == nil })
-	if len(errs) == 1 {
-		return errs[0]
-	}
-	return errors.Join(errs...)
-}
-
 func engineNoiseMode(mode string) audioengine.NoiseMode {
 	switch mode {
 	case storage.NoiseDeepFilterNet3:
@@ -103,7 +95,7 @@ func engineNoiseMode(mode string) audioengine.NoiseMode {
 }
 
 func (p *Pipeline) applyDSP(current *storage.AudioConfig, next storage.AudioConfig, force bool) error {
-	return combineErrors(
+	return errutil.Join(
 		setAudioValue(&current.NoiseSuppression, next.NoiseSuppression, func(mode string) error { return p.engine.SetNoiseSuppression(engineNoiseMode(mode)) }, force),
 		setAudioValue(&current.MicLeveling, next.MicLeveling, p.engine.SetMicLeveling, force),
 		setAudioValue(&current.EchoCancellation, next.EchoCancellation, p.engine.SetEchoCancellation, force),
@@ -199,7 +191,7 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 			return err
 		}
 		if err := p.engine.StartCapture(s.InputDevice); err != nil {
-			return combineErrors(err, p.engine.StopPlayback())
+			return errutil.Join(err, p.engine.StopPlayback())
 		}
 		p.captureRunning, p.playbackRunning = true, true
 	} else if !p.captureRunning || !p.playbackRunning {
@@ -207,7 +199,7 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 	}
 	if err := p.engine.SetMicMonitor(true); err != nil {
 		if offline {
-			return combineErrors(err, p.stopDevicesLocked())
+			return errutil.Join(err, p.stopDevicesLocked())
 		}
 		return err
 	}
@@ -215,7 +207,7 @@ func (p *Pipeline) startMonitorLocked(offline bool) error {
 }
 
 func (p *Pipeline) stopDevicesLocked() error {
-	err := combineErrors(p.engine.StopCapture(), p.engine.StopPlayback())
+	err := errutil.Join(p.engine.StopCapture(), p.engine.StopPlayback())
 	p.captureRunning, p.playbackRunning = false, false
 	return err
 }
@@ -229,7 +221,7 @@ func (p *Pipeline) stopMonitorLocked() error {
 	p.monitor = nil
 	err := p.engine.SetMicMonitor(false)
 	if p.run == nil {
-		return combineErrors(err, p.stopDevicesLocked())
+		return errutil.Join(err, p.stopDevicesLocked())
 	}
 	return err
 }

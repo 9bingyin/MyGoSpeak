@@ -39,6 +39,8 @@ type updateSettings struct {
 	confirmRestart     *ui.Signal[bool]
 	rolledBackVersion  *ui.Signal[string]
 	lastCheck          *ui.Signal[time.Time]
+	checkErr           error
+	installErr         error
 	skipped            string
 	cancelCheck        func()
 	pendingSave        chan storage.UpdateState
@@ -187,6 +189,7 @@ func (w *Window) checkUpdate(manual bool) {
 				return
 			}
 			u.cancelCheck = nil
+			u.checkErr = err
 			if err != nil {
 				if u.release.Peek() == nil {
 					u.dismissed.Set(!manual)
@@ -197,6 +200,7 @@ func (w *Window) checkUpdate(manual bool) {
 				w.scheduleUpdateCheck(time.Hour)
 				return
 			}
+			u.installErr = nil
 			u.lastCheck.Set(time.Now())
 			w.saveUpdatePreferences()
 			old := u.release.Peek()
@@ -237,6 +241,7 @@ func (w *Window) installUpdate() {
 	}
 	u.stopAutomaticCheck()
 	u.dismissed.Set(false)
+	u.checkErr, u.installErr = nil, nil
 	u.percent.Set(-1)
 	u.phase.Set(updateDownloading)
 	go func() {
@@ -262,6 +267,7 @@ func (w *Window) installUpdate() {
 		})
 		w.dispatch(func() {
 			u.dismissed.Set(false)
+			u.installErr = err
 			if err != nil {
 				u.phase.Set(updateFailed)
 				w.scheduleUpdateCheck(time.Hour)

@@ -19,6 +19,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/live"
 	"mygospeak/internal/myteamspeak"
 	"mygospeak/internal/storage"
@@ -403,7 +404,8 @@ func (w *Window) notifyError(prefix string, err error) {
 }
 
 func (w *Window) notifyFailure(kind, prefix string, err error) {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, teamspeak.ErrStaleSession) {
+	err = errutil.Without(err, context.Canceled, teamspeak.ErrStaleSession)
+	if err == nil {
 		return
 	}
 	title := prefix

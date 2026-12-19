@@ -3,6 +3,7 @@ package desktop
 import (
 	"context"
 	"errors"
+	"net/url"
 	"testing"
 	"time"
 
@@ -111,11 +112,21 @@ func TestUpdateHistoryIsNotACheckResult(t *testing.T) {
 		t.Fatal("unexpected notification when up to date")
 	}
 
-	u.check = func(context.Context) (*mygo.Update, error) { return nil, errors.New("offline") }
+	cause := &url.Error{Op: "Get", URL: "https://example.org/?signature=private", Err: errors.New("offline")}
+	u.check = func(context.Context) (*mygo.Update, error) { return nil, cause }
 	if err := tester.Click("检查更新"); err != nil {
 		t.Fatal(err)
 	}
 	waitForUI(t, flush, "failed check", func() bool { return tester.HasExactText("检查更新失败") })
+	status, ok := tester.Find("检查更新失败")
+	if !ok || u.checkErr != cause {
+		t.Fatal("missing original check error")
+	}
+	tester.MoveTo(status.Center())
+	tester.Advance(time.Second)
+	if !tester.HasExactText("offline") || tester.HasText("signature=private") {
+		t.Fatalf("unexpected error detail: %v", tester.Texts())
+	}
 	if tester.HasExactText("当前已是最新版本") {
 		t.Fatal("the previous result is stale after a failed check")
 	}
@@ -203,14 +214,21 @@ func TestAutomaticUpdateAndRetry(t *testing.T) {
 	u.automaticChecks.Set(true)
 	u.automaticDownloads.Set(true)
 	u.check = func(context.Context) (*mygo.Update, error) { return &mygo.Update{Version: "0.2.0"}, nil }
-	u.install = func(*mygo.Update, context.Context, func(int64, int64)) error { return errors.New("download failed") }
+	cause := errors.New("download failed")
+	u.install = func(*mygo.Update, context.Context, func(int64, int64)) error { return cause }
 	w.dispatch(func() { w.scheduleUpdateCheck(time.Second) })
 	flush()
 	tester.Advance(time.Second)
 	waitForUI(t, flush, "automatic download", func() bool { return tester.HasExactText("更新失败") })
+	if u.installErr != cause {
+		t.Fatal("missing original installation error")
+	}
 	u.install = func(*mygo.Update, context.Context, func(int64, int64)) error { return nil }
 	if err := tester.Click("重试"); err != nil {
 		t.Fatal(err)
 	}
 	waitForUI(t, flush, "ready", func() bool { return tester.HasExactText("已就绪") })
+	if u.installErr != nil {
+		t.Fatal("successful retry retained the previous error")
+	}
 }

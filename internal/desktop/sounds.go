@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/storage"
 	"mygospeak/locales"
 )
@@ -387,7 +388,7 @@ func playOnDevice(ctx context.Context, clip, device string, volume float64) (err
 		return err
 	}
 	if closer, ok := decoder.(io.Closer); ok {
-		defer func() { err = errors.Join(err, closer.Close()) }()
+		defer func() { err = errutil.Join(err, closer.Close()) }()
 	}
 	if decoder.Channels() != 2 {
 		return errors.New("expected a stereo notification")
@@ -420,5 +421,5 @@ func playOnDevice(ctx context.Context, clip, device string, volume float64) (err
 	stop := context.AfterFunc(ctx, func() { _ = closeEffect() })
 	err = effect.Play(device, int32(decoder.SampleRate()), samples)
 	stop()
-	return errors.Join(err, closeEffect())
+	return errutil.Join(err, closeEffect())
 }

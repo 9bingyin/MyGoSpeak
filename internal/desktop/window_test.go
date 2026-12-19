@@ -33,6 +33,17 @@ import (
 	"mygospeak/locales"
 )
 
+func TestNotifyFailureKeepsIndependentErrors(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	ignored := errors.Join(context.Canceled, teamspeak.ErrStaleSession)
+	w.notifyError("ignored", ignored)
+	w.notifyError("failed", errors.Join(ignored, context.DeadlineExceeded))
+	flush()
+	if tt.HasText("ignored") || !tt.HasExactText(locales.ErrorDetail("failed", context.DeadlineExceeded.Error())) {
+		t.Fatalf("unexpected notifications: %v", tt.Texts())
+	}
+}
+
 func TestErrorTextTranslatesOnlyDomainErrors(t *testing.T) {
 	if got := errorText(nil); got != "" {
 		t.Fatalf("nil error: %q", got)
