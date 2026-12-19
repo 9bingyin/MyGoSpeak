@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.7](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.7) - 2026-12-19
+
+### Added
+
+- Select multiple members with Ctrl (Command on macOS) or Shift and drag them to another channel. The preview shows the selected members. Press Escape to cancel.
+- Customize sounds and spoken announcements for channel activity, messages, streams, recording and permission changes.
+- Enable a local reminder when you speak while muted. It stays off by default and never transmits your voice.
+- Reply to pokes and watch streams directly from notifications. Optional desktop notifications omit poke messages.
+
+### Changed
+
+- Notifications now appear in the top-right corner, away from the chat input. Update progress stays in the bottom-right corner.
+- Notification sounds and previews follow your voice output device, with a separate volume control.
+
+### Fixed
+
+- Canceling an operation no longer hides unrelated cleanup errors.
+- Sound playback errors now distinguish device failures from timeouts. Hover over a failed update in Settings to see the cause.
+
 ## [0.1.0-alpha.6](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.6) - 2026-12-19
 
 ### Added
