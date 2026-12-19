@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.6](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.6) - 2026-12-19
+
+### Added
+
+- A compact notification in the bottom-right corner shows download progress and lets you download, retry or restart. Dismissing it keeps the download running.
+- MyGoSpeak now has a blue guitar pick and compass as its app icon.
+
+### Changed
+
+- Check for updates, read release notes and install new versions in Settings → Updates without opening a separate window.
+- MyGoSpeak asks for confirmation before restarting while connected to a voice server.
+- Audio device selection and settings navigation now use native MyGo controls.
+
+### Fixed
+
+- The Updates page no longer reports that you're up to date based only on the time of a previous check.
+
 ## [0.1.0-alpha.5](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.5) - 2026-12-17
 
 ### Added
