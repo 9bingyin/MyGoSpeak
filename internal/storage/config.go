@@ -252,10 +252,6 @@ func NewConfigStore(path string) *ConfigStore {
 	return &ConfigStore{path: path}
 }
 
-func (s *ConfigStore) Path() string {
-	return s.path
-}
-
 func (s *ConfigStore) ReadOnly() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

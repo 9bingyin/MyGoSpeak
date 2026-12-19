@@ -468,7 +468,8 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 	w.showSettings(settingsTabUpdates)
 	flush()
 
-	w.updates.availableVersion.Set("0.2.0")
+	w.updates.release.Set(&mygo.Update{Version: "0.2.0"})
+	w.updates.phase.Set(updateAvailable)
 	flush()
 	if !tester.HasText("发现新版本 v0.2.0") {
 		t.Fatal("expected updates tab to display available version")
@@ -476,8 +477,8 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 	if !tester.HasExactText("新版本") {
 		t.Fatal("expected sidebar badge for available update")
 	}
-	if _, ok := tester.AccessNamed("查看更新"); !ok {
-		t.Fatal("expected View Update primary button when update is available")
+	if _, ok := tester.AccessNamed("下载"); !ok {
+		t.Fatal("expected Download primary button when update is available")
 	}
 
 	// Switch to About tab and verify inline update banner links back to Updates
@@ -497,7 +498,7 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 	}
 
 	// Installed update switches CTA and badge to restart state
-	w.updates.installed.Set(true)
+	w.updates.phase.Set(updateReady)
 	flush()
 	if !tester.HasText("新版本 v0.2.0 已就绪") {
 		t.Fatal("expected installed update status text")

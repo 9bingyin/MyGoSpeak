@@ -581,6 +581,7 @@ func (w *Window) renderMessageList() {
 				Style(
 					s.Position(s.Absolute),
 					s.Bottom(12),
+					s.When(w.showUpdateNotice, s.Bottom(60)),
 					s.Right(20),
 					s.Padding(6, 12),
 					s.Radius(999),

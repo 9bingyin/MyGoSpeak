@@ -6,9 +6,9 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/i18n"
-	"github.com/egoist/mygo/plugins/updater"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"mygospeak/internal/storage"
 	"mygospeak/locales"
@@ -18,47 +18,6 @@ const (
 	repoURL       = "https://github.com/9bingyin/MyGoSpeak"
 	repoIssuesURL = repoURL + "/issues"
 )
-
-type updateSettings struct {
-	channel            *ui.Signal[string]
-	channelIndex       *ui.Signal[int]
-	automaticChecks    *ui.Signal[bool]
-	automaticDownloads *ui.Signal[bool]
-	enabled            *ui.Signal[bool]
-	saving             *ui.Signal[bool]
-	installed          *ui.Signal[bool]
-	availableVersion   *ui.Signal[string]
-	rolledBackVersion  *ui.Signal[string]
-	lastCheck          *ui.Signal[time.Time]
-	unsubscribeChange  func()
-	unsubscribeInstall func()
-}
-
-func newUpdateSettings() updateSettings {
-	return updateSettings{
-		channel:            ui.NewSignal(storage.UpdateStable),
-		channelIndex:       ui.NewSignal(0),
-		automaticChecks:    ui.NewSignal(false),
-		automaticDownloads: ui.NewSignal(false),
-		enabled:            ui.NewSignal(false),
-		saving:             ui.NewSignal(false),
-		installed:          ui.NewSignal(false),
-		availableVersion:   ui.NewSignal(""),
-		rolledBackVersion:  ui.NewSignal(""),
-		lastCheck:          ui.NewSignal(time.Time{}),
-	}
-}
-
-func (u *updateSettings) close() {
-	if u.unsubscribeChange != nil {
-		u.unsubscribeChange()
-		u.unsubscribeChange = nil
-	}
-	if u.unsubscribeInstall != nil {
-		u.unsubscribeInstall()
-		u.unsubscribeInstall = nil
-	}
-}
 
 func updateChannelToIndex(channel string) int {
 	if channel == storage.UpdatePreview {
@@ -94,175 +53,57 @@ func (w *Window) setUpdateChannel(channel string) {
 	mygo.Updater.SetPrereleases(channel == storage.UpdatePreview)
 }
 
-func (w *Window) StartUpdates() {
-	go func() {
-		if !mygo.Updater.Enabled() {
-			return
-		}
-		updater.LastCheck() // Load the plugin's state off the UI thread.
-		rolledBack := mygo.Updater.RolledBack()
-		w.dispatch(func() {
-			w.updates.unsubscribeChange = updater.OnChange(func() {
-				if !w.closed.Load() && !w.updates.saving.Peek() {
-					w.syncUpdateSettings()
-				}
-			})
-			w.updates.unsubscribeInstall = updater.OnInstalled(func() {
-				if !w.closed.Load() {
-					w.updates.installed.Set(true)
-					w.syncUpdateSettings()
-				}
-			})
-			if rolledBack != "" {
-				w.updates.rolledBackVersion.Set(rolledBack)
-				msg := locales.UpdatesRolledBack(formatVersion(rolledBack))
-				if w.mounted {
-					ui.Current().AddToast(ui.Toast{Title: msg, Type: "warning"})
-				} else {
-					w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: msg, Type: "warning"})
-				}
-			}
-			w.syncUpdateSettings()
-			w.updates.enabled.Set(true)
-		})
-	}()
-}
-
-func (w *Window) syncUpdateSettings() {
-	w.updates.automaticChecks.Set(updater.AutomaticChecks())
-	w.updates.automaticDownloads.Set(updater.AutomaticDownloads())
-	w.updates.lastCheck.Set(updater.LastCheck())
-	w.updates.availableVersion.Set(updater.AvailableVersion())
-}
-
-func (w *Window) saveUpdatePreference(set func(bool), enabled bool) {
-	w.updates.saving.Set(true)
-	go func() {
-		set(enabled)
-		w.dispatch(func() {
-			w.syncUpdateSettings()
-			w.updates.saving.Set(false)
-		})
-	}()
-}
-
 func (w *Window) hasUpdateAttention() bool {
-	return w.updates.installed.Get() || w.updates.availableVersion.Get() != ""
+	return w.updates.release.Get() != nil
 }
 
 func (w *Window) renderUpdatesTab() {
+	u := &w.updates
 	version := formatVersion(mygo.App.Version())
-	hasAvailable := func() bool { return w.updates.availableVersion.Get() != "" }
-	canAct := func() bool { return w.updates.installed.Get() || w.updates.enabled.Get() }
+	busy := func() bool { return u.phase.Get().busy() }
+	channelLocked := func() bool { return !w.configLoaded || w.configStore.ReadOnly() || busy() || u.ready() }
 
-	// Top status card
 	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Background(colorElevatedBg),
-		s.Radius(12),
-		s.Padding(20),
-		s.Gap(14),
+		s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(20), s.Gap(16),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-					ui.Show(canAct, func() {
-						ui.Box().Style(
-							s.Width(8),
-							s.Height(8),
-							s.Radius(4),
-							s.NoShrink(true),
-							s.Dynamic(func() s.Attr {
-								switch {
-								case w.updates.installed.Get():
-									return s.Background(colorOnlineGreen)
-								case hasAvailable():
-									return s.Background(s.Palette.Accent)
-								default:
-									return s.Background(colorOnlineGreen)
-								}
-							}),
-						)
-					})
-
-					ui.Text(func() string {
-						avail := w.updates.availableVersion.Get()
-						switch {
-						case w.updates.installed.Get():
-							if avail != "" {
-								return locales.UpdatesReady(formatVersion(avail))
-							}
-							return locales.UpdatesRestartNow()
-						case avail != "":
-							return locales.UpdatesAvailable(formatVersion(avail))
-						case w.updates.enabled.Get() && !w.updates.lastCheck.Get().IsZero():
-							return locales.UpdatesUpToDate()
-						default:
-							return version
-						}
-					}).Selectable().Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
-
-					showVersionBadge := func() bool {
-						return w.updates.installed.Get() || hasAvailable() || (w.updates.enabled.Get() && !w.updates.lastCheck.Get().IsZero())
-					}
-					ui.Show(showVersionBadge, func() {
-						ui.Badge(version).Style(
-							s.Padding(2, 8),
-							s.FontWeight(s.Medium),
-							s.FontFeatures("tnum"),
-						)
+					wordmark(22)
+					ui.Badge(version).Style(s.Padding(2, 8), s.FontWeight(s.Medium), s.FontFeatures("tnum"))
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Role(ui.RoleStatus).Children(func() {
+					ui.Show(busy, u.renderProgress)
+					ui.Text(u.pageStatus).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted),
+						s.When(func() bool { return u.phase.Get() == updateFailed }, s.TextColor(s.Palette.Danger)),
+						s.When(u.ready, s.TextColor(colorOnlineGreen)))
+					ui.Show(func() bool { return u.phase.Get() == updateUpToDate }, func() {
+						ui.Text(u.lastCheckLabel).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 					})
 				})
-
-				ui.Text(func() string {
-					switch {
-					case w.updates.installed.Get():
-						return locales.UpdatesReadyHint()
-					case !w.updates.enabled.Get():
-						return locales.UpdatesUnavailable()
-					case w.updates.lastCheck.Get().IsZero():
-						return locales.UpdatesNeverChecked()
-					default:
-						last := w.updates.lastCheck.Get()
-						return locales.UpdatesLastCheck(i18n.FormatDate(i18n.Locale(), last.Local(), i18n.DateOptions{Date: i18n.MediumStyle, Time: i18n.ShortStyle}))
-					}
-				}).Style(s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
 			})
-
-			ui.Show(canAct, func() {
+			ui.Show(func() bool { return !busy() }, func() {
 				ui.PrimaryButton(func() string {
-					switch {
-					case w.updates.installed.Get():
+					if u.ready() {
 						return locales.UpdatesRestartNow()
-					case hasAvailable():
-						return locales.UpdatesViewUpdate()
-					default:
-						return locales.UpdatesCheckNow()
 					}
-				}).
-					OnClick(func() {
-						if w.updates.installed.Peek() {
-							mygo.App.Relaunch()
-							return
-						}
-						updater.CheckForUpdates()
-					}).
-					Style(s.NoShrink(true))
-			}, func() {
-				ui.Button(locales.UpdatesCheckNow()).Disabled(true).Style(s.NoShrink(true))
+					return u.actionLabel()
+				}).Disabled(func() bool { return !u.enabled.Get() }).OnClick(w.updateAction).Style(s.NoShrink(true))
 			})
 		})
 
-		ui.Show(func() bool { return w.updates.rolledBackVersion.Get() != "" }, func() {
+		ui.Show(func() bool { return u.rolledBackVersion.Get() != "" }, func() {
 			ui.Divider()
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Icon(iconInfo).Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
 				ui.Text(func() string {
-					return locales.UpdatesRolledBack(formatVersion(w.updates.rolledBackVersion.Get()))
+					return locales.UpdatesRolledBack(formatVersion(u.rolledBackVersion.Get()))
 				}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.TextColor(s.Palette.Warning))
 			})
 		})
 	})
+
+	ui.DynamicOn(u.release.Get, renderUpdateNotes)
 
 	// Channel & automatic behavior card
 	ui.Column().Style(
@@ -272,8 +113,6 @@ func (w *Window) renderUpdatesTab() {
 		s.Padding(18, 20),
 		s.Gap(16),
 	).Children(func() {
-		readOnly := !w.configLoaded || w.configStore.ReadOnly()
-
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			var titleEl, hintEl ui.Element
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
@@ -281,16 +120,19 @@ func (w *Window) renderUpdatesTab() {
 				hintEl = ui.Text(locales.UpdatesChannelHint()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			})
 
-			seg := ui.Segmented(w.updates.channelIndex, locales.UpdatesStable(), locales.UpdatesPreview())
-			seg.LabelledBy(titleEl).DescribedBy(hintEl).Disabled(readOnly).OnChange(func() {
-				ch := updateIndexToChannel(w.updates.channelIndex.Peek())
-				w.updates.channel.Set(ch)
-				mygo.Updater.SetPrereleases(ch == storage.UpdatePreview)
+			seg := ui.Segmented(u.channelIndex, locales.UpdatesStable(), locales.UpdatesPreview())
+			seg.LabelledBy(titleEl).DescribedBy(hintEl).Disabled(channelLocked).OnChange(func() {
+				w.setUpdateChannel(updateIndexToChannel(u.channelIndex.Peek()))
+				u.release.Set(nil)
+				u.phase.Set(updateIdle)
+				u.lastCheck.Set(time.Time{})
+				if u.enabled.Peek() {
+					w.saveUpdatePreferences()
+				}
+				w.scheduleUpdateCheck(time.Second)
 			})
-			if readOnly {
-				seg.Choice(0).Disabled(true)
-				seg.Choice(1).Disabled(true)
-			}
+			seg.Choice(0).Disabled(channelLocked)
+			seg.Choice(1).Disabled(channelLocked)
 		})
 
 		ui.Divider()
@@ -298,35 +140,65 @@ func (w *Window) renderUpdatesTab() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 			ui.Text(locales.UpdatesBehavior()).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 
-			checkDisabled := func() bool { return !w.updates.enabled.Get() || w.updates.saving.Get() }
-			installDisabled := func() bool { return checkDisabled() || !w.updates.automaticChecks.Get() }
+			checkDisabled := func() bool { return !u.enabled.Get() || u.readOnly.Get() }
+			installDisabled := func() bool { return checkDisabled() || !u.automaticChecks.Get() }
 
-			renderUpdateSwitchRow(locales.UpdatesAutomaticCheck(), locales.UpdatesAutomaticCheckHint(), w.updates.automaticChecks, checkDisabled, func() {
-				w.saveUpdatePreference(updater.SetAutomaticChecks, w.updates.automaticChecks.Peek())
-			})
-			renderUpdateSwitchRow(locales.UpdatesAutomaticInstall(), locales.UpdatesAutomaticInstallHint(), w.updates.automaticDownloads, installDisabled, func() {
-				w.saveUpdatePreference(updater.SetAutomaticDownloads, w.updates.automaticDownloads.Peek())
-			})
+			renderSettingsSwitchRow(locales.UpdatesAutomaticCheck(), locales.UpdatesAutomaticCheckHint(), u.automaticChecks, "", func() {
+				w.saveUpdatePreferences()
+				w.scheduleUpdateCheck(time.Second)
+			}).Disabled(checkDisabled)
+			renderSettingsSwitchRow(locales.UpdatesAutomaticInstall(), locales.UpdatesAutomaticInstallHint(), u.automaticDownloads, "", func() {
+				w.saveUpdatePreferences()
+				if u.canAutoInstall() {
+					w.installUpdate()
+				}
+			}).Disabled(installDisabled)
 		})
 	})
 }
 
-func renderUpdateSwitchRow(label, desc string, sig *ui.Signal[bool], disabled func() bool, onChange func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		var titleEl, descEl ui.Element
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-			titleEl = ui.Text(label).Style(
-				s.FontSize(14),
-				s.FontWeight(s.Medium),
-				s.When(disabled, s.TextColor(s.Palette.TextMuted)),
-			)
-			if desc != "" {
-				descEl = ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+func (u *updateSettings) lastCheckLabel() string {
+	last := u.lastCheck.Get()
+	if last.IsZero() {
+		return locales.UpdatesNeverChecked()
+	}
+	return locales.UpdatesLastCheck(i18n.FormatDate(i18n.Locale(), last.Local(), i18n.DateOptions{Date: i18n.MediumStyle, Time: i18n.ShortStyle}))
+}
+
+func (u *updateSettings) pageStatus() string {
+	switch u.phase.Get() {
+	case updateReady:
+		return locales.UpdatesReady(formatVersion(u.version()))
+	case updateAvailable:
+		return locales.UpdatesAvailable(formatVersion(u.version()))
+	case updateIdle:
+		if !u.enabled.Get() {
+			return locales.UpdatesUnavailable()
+		}
+		return u.lastCheckLabel()
+	case updateUpToDate:
+		return locales.UpdatesUpToDate()
+	default:
+		return u.status()
+	}
+}
+
+func renderUpdateNotes(up *mygo.Update) {
+	if up == nil || strings.TrimSpace(up.Notes) == "" {
+		return
+	}
+	ui.Column().Style(
+		s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18, 20), s.Gap(12),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Text(locales.UpdatesNotes()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
+			ui.Text(formatVersion(up.Version)).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))
+			if !up.Date.IsZero() {
+				ui.Text(i18n.FormatDate(i18n.Locale(), up.Date.Local(), i18n.DateOptions{Date: i18n.MediumStyle})).
+					Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			}
 		})
-		sw := ui.Switch(sig, "").LabelledBy(titleEl).Disabled(disabled).OnChange(onChange)
-		if descEl.Valid() {
-			sw.DescribedBy(descEl)
-		}
+		ui.Divider()
+		markdown.View(up.Notes, &markdown.Options{Theme: &markdown.Theme{FontSize: 13}})
 	})
 }

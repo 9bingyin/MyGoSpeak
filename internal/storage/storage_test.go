@@ -181,6 +181,35 @@ func TestConfigStoreReadFailureDoesNotOverwrite(t *testing.T) {
 	}
 }
 
+func TestUpdatePreferences(t *testing.T) {
+	dir := t.TempDir()
+	store := NewStateStore(dir)
+	path := filepath.Join(dir, "updater.json")
+	if err := os.WriteFile(path, []byte(`{"automaticDownloads":true,"skippedVersion":"1.2.3","lastCheck":"2026-02-03T00:00:00Z"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	prefs, err := store.LoadUpdates()
+	if err != nil || !prefs.AutomaticChecks || !prefs.AutomaticDownloads || prefs.SkippedVersion != "1.2.3" || prefs.LastCheck.IsZero() {
+		t.Fatalf("load MyGo preferences: %+v, %v", prefs, err)
+	}
+	prefs.AutomaticChecks = false
+	if err := store.SaveUpdates(prefs); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := NewStateStore(dir).LoadUpdates(); err != nil || got != prefs {
+		t.Fatalf("reload preferences: %+v, %v", got, err)
+	}
+	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadUpdates(); err == nil {
+		t.Fatal("accepted invalid preferences")
+	}
+	if err := store.SaveUpdates(prefs); !errors.Is(err, ErrStateNotLoaded) {
+		t.Fatalf("save after failed read: %v", err)
+	}
+}
+
 func TestStateStoreRoundTripAndReadFailure(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStateStore(dir)

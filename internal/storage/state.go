@@ -33,18 +33,30 @@ type State struct {
 	MemberVolumes      map[string]MemberVolume `json:"member_volumes,omitempty"`
 }
 
-// StateStore persists mutable runtime state (state.json and speaker_levels.json) under dir.
+// UpdateState keeps the existing MyGo updater.json preferences across upgrades.
+type UpdateState struct {
+	AutomaticChecks    bool      `json:"automaticChecks"`
+	AutomaticDownloads bool      `json:"automaticDownloads,omitzero"`
+	SkippedVersion     string    `json:"skippedVersion,omitzero"`
+	LastCheck          time.Time `json:"lastCheck,omitzero"`
+}
+
+// StateStore persists mutable runtime state under dir.
 type StateStore struct {
-	mu         sync.Mutex
-	path       string
-	levelsPath string
-	loaded     bool
+	mu            sync.Mutex
+	path          string
+	levelsPath    string
+	updatesPath   string
+	updatesMu     sync.Mutex
+	updatesLoaded bool
+	loaded        bool
 }
 
 func NewStateStore(dir string) *StateStore {
 	return &StateStore{
-		path:       filepath.Join(dir, "state.json"),
-		levelsPath: filepath.Join(dir, "speaker_levels.json"),
+		path:        filepath.Join(dir, "state.json"),
+		levelsPath:  filepath.Join(dir, "speaker_levels.json"),
+		updatesPath: filepath.Join(dir, "updater.json"),
 	}
 }
 
@@ -81,6 +93,36 @@ func (s *StateStore) Save(state State) error {
 		return err
 	}
 	return writeFileAtomic(s.path, append(data, '\n'))
+}
+
+func (s *StateStore) LoadUpdates() (UpdateState, error) {
+	s.updatesMu.Lock()
+	defer s.updatesMu.Unlock()
+	state := UpdateState{AutomaticChecks: true}
+	data, err := os.ReadFile(s.updatesPath)
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	s.updatesLoaded = err == nil
+	if err != nil {
+		return UpdateState{}, err
+	}
+	return state, nil
+}
+
+func (s *StateStore) SaveUpdates(state UpdateState) error {
+	s.updatesMu.Lock()
+	defer s.updatesMu.Unlock()
+	if !s.updatesLoaded {
+		return ErrStateNotLoaded
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(s.updatesPath, data)
 }
 
 func (s *StateStore) LoadSpeakerLevels() ([]SpeakerLevel, error) {

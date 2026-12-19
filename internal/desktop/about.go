@@ -177,7 +177,7 @@ func (w *Window) renderAboutOverview() {
 				s.Padding(10, 12),
 				s.Radius(8),
 				s.Dynamic(func() s.Attr {
-					if w.updates.installed.Get() {
+					if w.updates.ready() {
 						return s.Background(colorOnlineGreen.Alpha(0.14))
 					}
 					return s.Background(colorActiveChannelFill)
@@ -187,15 +187,15 @@ func (w *Window) renderAboutOverview() {
 					s.FontSize(15),
 					s.NoShrink(true),
 					s.Dynamic(func() s.Attr {
-						if w.updates.installed.Get() {
+						if w.updates.ready() {
 							return s.TextColor(colorOnlineGreen)
 						}
 						return s.TextColor(s.Palette.Accent)
 					}),
 				)
 				ui.Text(func() string {
-					avail := w.updates.availableVersion.Get()
-					if w.updates.installed.Get() {
+					avail := w.updates.version()
+					if w.updates.ready() {
 						if avail != "" {
 							return locales.UpdatesReady(formatVersion(avail))
 						}

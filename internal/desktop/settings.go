@@ -174,14 +174,14 @@ func (w *Window) renderSettingsSidebar() {
 								entry.Children(func() {
 									ui.Show(w.hasUpdateAttention, func() {
 										ui.Badge(func() string {
-											if w.updates.installed.Get() {
+											if w.updates.ready() {
 												return locales.UpdatesReadyBadge()
 											}
 											return locales.UpdatesAvailableBadge()
 										}).Style(
 											s.TextColor(s.Palette.AccentText),
 											s.Dynamic(func() s.Attr {
-												if w.updates.installed.Get() {
+												if w.updates.ready() {
 													return s.Background(colorOnlineGreen)
 												}
 												return s.Background(s.Palette.Accent)
@@ -593,15 +593,24 @@ func renderDeviceOptions(sel *ui.SelectParts[string], device deviceSelector, max
 	})
 }
 
-func renderSettingsSwitchRow(title, desc string, sig *ui.Signal[bool], a11yLabel string, onChange func()) {
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+func renderSettingsSwitchRow(title, desc string, sig *ui.Signal[bool], a11yLabel string, onChange func()) ui.Element {
+	return ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+		var titleEl, descEl ui.Element
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
-			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Medium))
+			titleEl = ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Medium))
 			if desc != "" {
-				ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+				descEl = ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			}
 		})
-		sw := ui.Switch(sig, "").Label(a11yLabel)
+		sw := ui.Switch(sig, "")
+		if a11yLabel == "" {
+			sw.LabelledBy(titleEl)
+		} else {
+			sw.Label(a11yLabel)
+		}
+		if descEl.Valid() {
+			sw.DescribedBy(descEl)
+		}
 		if onChange != nil {
 			sw.OnChange(onChange)
 		}

@@ -706,18 +706,6 @@ func (msgs Messages) AudioKbps() string {
 	return Catalog.Format(msgs.locale, "audioKbps", nil)
 }
 
-// AudioNotReady says "音频引擎未就绪"
-// in the language the app shows.
-func AudioNotReady() string {
-	return Catalog.Say("audioNotReady", nil)
-}
-
-// AudioNotReady says "音频引擎未就绪"
-// in the language of msgs.
-func (msgs Messages) AudioNotReady() string {
-	return Catalog.Format(msgs.locale, "audioNotReady", nil)
-}
-
 // AudioPackets says "语音收包"
 // in the language the app shows.
 func AudioPackets() string {
@@ -3634,18 +3622,6 @@ func (msgs Messages) InvalidURL() string {
 	return Catalog.Format(msgs.locale, "invalidURL", nil)
 }
 
-// InvalidVolume says "应用音量无效"
-// in the language the app shows.
-func InvalidVolume() string {
-	return Catalog.Say("invalidVolume", nil)
-}
-
-// InvalidVolume says "应用音量无效"
-// in the language of msgs.
-func (msgs Messages) InvalidVolume() string {
-	return Catalog.Format(msgs.locale, "invalidVolume", nil)
-}
-
 // IpAddress says "IP 地址"
 // in the language the app shows.
 func IpAddress() string {
@@ -6274,18 +6250,6 @@ func (msgs Messages) Save() string {
 	return Catalog.Format(msgs.locale, "save", nil)
 }
 
-// SaveAudioFailed says "保存音频设置失败"
-// in the language the app shows.
-func SaveAudioFailed() string {
-	return Catalog.Say("saveAudioFailed", nil)
-}
-
-// SaveAudioFailed says "保存音频设置失败"
-// in the language of msgs.
-func (msgs Messages) SaveAudioFailed() string {
-	return Catalog.Format(msgs.locale, "saveAudioFailed", nil)
-}
-
 // SaveBookmark says "保存为服务器书签"
 // in the language the app shows.
 func SaveBookmark() string {
@@ -7966,6 +7930,30 @@ func (msgs Messages) UpdatesChannelHint() string {
 	return Catalog.Format(msgs.locale, "updatesChannelHint", nil)
 }
 
+// UpdatesCheckFailed says "检查更新失败"
+// in the language the app shows.
+func UpdatesCheckFailed() string {
+	return Catalog.Say("updatesCheckFailed", nil)
+}
+
+// UpdatesCheckFailed says "检查更新失败"
+// in the language of msgs.
+func (msgs Messages) UpdatesCheckFailed() string {
+	return Catalog.Format(msgs.locale, "updatesCheckFailed", nil)
+}
+
+// UpdatesChecking says "正在检查"
+// in the language the app shows.
+func UpdatesChecking() string {
+	return Catalog.Say("updatesChecking", nil)
+}
+
+// UpdatesChecking says "正在检查"
+// in the language of msgs.
+func (msgs Messages) UpdatesChecking() string {
+	return Catalog.Format(msgs.locale, "updatesChecking", nil)
+}
+
 // UpdatesCheckNow says "检查更新"
 // in the language the app shows.
 func UpdatesCheckNow() string {
@@ -7990,6 +7978,90 @@ func (msgs Messages) UpdatesDevelopment() string {
 	return Catalog.Format(msgs.locale, "updatesDevelopment", nil)
 }
 
+// UpdatesDismiss says "关闭更新提示"
+// in the language the app shows.
+func UpdatesDismiss() string {
+	return Catalog.Say("updatesDismiss", nil)
+}
+
+// UpdatesDismiss says "关闭更新提示"
+// in the language of msgs.
+func (msgs Messages) UpdatesDismiss() string {
+	return Catalog.Format(msgs.locale, "updatesDismiss", nil)
+}
+
+// UpdatesDownload says "下载"
+// in the language the app shows.
+func UpdatesDownload() string {
+	return Catalog.Say("updatesDownload", nil)
+}
+
+// UpdatesDownload says "下载"
+// in the language of msgs.
+func (msgs Messages) UpdatesDownload() string {
+	return Catalog.Format(msgs.locale, "updatesDownload", nil)
+}
+
+// UpdatesDownloading says "正在下载"
+// in the language the app shows.
+func UpdatesDownloading() string {
+	return Catalog.Say("updatesDownloading", nil)
+}
+
+// UpdatesDownloading says "正在下载"
+// in the language of msgs.
+func (msgs Messages) UpdatesDownloading() string {
+	return Catalog.Format(msgs.locale, "updatesDownloading", nil)
+}
+
+// UpdatesFailed says "更新失败"
+// in the language the app shows.
+func UpdatesFailed() string {
+	return Catalog.Say("updatesFailed", nil)
+}
+
+// UpdatesFailed says "更新失败"
+// in the language of msgs.
+func (msgs Messages) UpdatesFailed() string {
+	return Catalog.Format(msgs.locale, "updatesFailed", nil)
+}
+
+// UpdatesFound says "发现新版本"
+// in the language the app shows.
+func UpdatesFound() string {
+	return Catalog.Say("updatesFound", nil)
+}
+
+// UpdatesFound says "发现新版本"
+// in the language of msgs.
+func (msgs Messages) UpdatesFound() string {
+	return Catalog.Format(msgs.locale, "updatesFound", nil)
+}
+
+// UpdatesInstalled says "已就绪"
+// in the language the app shows.
+func UpdatesInstalled() string {
+	return Catalog.Say("updatesInstalled", nil)
+}
+
+// UpdatesInstalled says "已就绪"
+// in the language of msgs.
+func (msgs Messages) UpdatesInstalled() string {
+	return Catalog.Format(msgs.locale, "updatesInstalled", nil)
+}
+
+// UpdatesInstalling says "正在安装"
+// in the language the app shows.
+func UpdatesInstalling() string {
+	return Catalog.Say("updatesInstalling", nil)
+}
+
+// UpdatesInstalling says "正在安装"
+// in the language of msgs.
+func (msgs Messages) UpdatesInstalling() string {
+	return Catalog.Format(msgs.locale, "updatesInstalling", nil)
+}
+
 // UpdatesLastCheck says "上次成功检查 {time}"
 // in the language the app shows.
 func UpdatesLastCheck(time_ string) string {
@@ -8012,6 +8084,18 @@ func UpdatesNeverChecked() string {
 // in the language of msgs.
 func (msgs Messages) UpdatesNeverChecked() string {
 	return Catalog.Format(msgs.locale, "updatesNeverChecked", nil)
+}
+
+// UpdatesNotes says "更新内容"
+// in the language the app shows.
+func UpdatesNotes() string {
+	return Catalog.Say("updatesNotes", nil)
+}
+
+// UpdatesNotes says "更新内容"
+// in the language of msgs.
+func (msgs Messages) UpdatesNotes() string {
+	return Catalog.Format(msgs.locale, "updatesNotes", nil)
 }
 
 // UpdatesPreview says "预览版"
@@ -8050,16 +8134,28 @@ func (msgs Messages) UpdatesReadyBadge() string {
 	return Catalog.Format(msgs.locale, "updatesReadyBadge", nil)
 }
 
-// UpdatesReadyHint says "重启应用即可完成更新"
+// UpdatesRestart says "重启"
 // in the language the app shows.
-func UpdatesReadyHint() string {
-	return Catalog.Say("updatesReadyHint", nil)
+func UpdatesRestart() string {
+	return Catalog.Say("updatesRestart", nil)
 }
 
-// UpdatesReadyHint says "重启应用即可完成更新"
+// UpdatesRestart says "重启"
 // in the language of msgs.
-func (msgs Messages) UpdatesReadyHint() string {
-	return Catalog.Format(msgs.locale, "updatesReadyHint", nil)
+func (msgs Messages) UpdatesRestart() string {
+	return Catalog.Format(msgs.locale, "updatesRestart", nil)
+}
+
+// UpdatesRestartHint says "重启将断开当前语音连接。"
+// in the language the app shows.
+func UpdatesRestartHint() string {
+	return Catalog.Say("updatesRestartHint", nil)
+}
+
+// UpdatesRestartHint says "重启将断开当前语音连接。"
+// in the language of msgs.
+func (msgs Messages) UpdatesRestartHint() string {
+	return Catalog.Format(msgs.locale, "updatesRestartHint", nil)
 }
 
 // UpdatesRestartNow says "重启并更新"

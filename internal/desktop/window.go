@@ -416,20 +416,26 @@ func (w *Window) notifyError(prefix string, err error) {
 	if detail := errorText(err); detail != "" {
 		title = locales.ErrorDetail(title, detail)
 	}
-	w.dispatch(func() {
-		if w.mounted {
-			ui.Current().AddToast(ui.Toast{Title: title, Type: "error"})
-			return
-		}
-		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: title, Type: "error"})
-	})
+	w.dispatch(func() { w.showToast(ui.Toast{Title: title, Type: "error"}) })
+}
+
+func (w *Window) showToast(toast ui.Toast) {
+	if w.mounted {
+		ui.Current().AddToast(toast)
+	} else {
+		w.pendingToasts = append(w.pendingToasts, toast)
+	}
 }
 
 // View builds the native desktop interface once for MyGo 1.0.
 func (w *Window) View() {
 	c := ui.Current()
 	w.mounted = true
-	ui.OnCleanup(func() { w.mounted = false })
+	w.scheduleUpdateCheck(10 * time.Second)
+	ui.OnCleanup(func() {
+		w.mounted = false
+		w.updates.stopAutomaticCheck()
+	})
 	c.SetMenuPresentation(ui.PopoverMenus)
 	c.SetTooltipStyle(s.Of(panelMotion, s.Radius(7), s.Padding(6, 10)))
 	ui.Effect(w.applyTheme)
@@ -487,6 +493,7 @@ func (w *Window) View() {
 	w.renderDeleteBookmarkAlert()
 	w.renderMemberPrompt()
 	w.watchMemberGains()
+	w.renderUpdateNotice()
 	w.renderToastViewport()
 }
 
@@ -494,7 +501,12 @@ func (w *Window) renderToastViewport() {
 	ui.ToastViewport(func(viewport ui.Element) {
 		viewport.Style(
 			s.Position(s.Absolute),
-			s.Bottom(16),
+			s.Bottom(func() float32 {
+				if w.showUpdateNotice() {
+					return w.updateNoticeBottom() + 48
+				}
+				return 16
+			}),
 			s.Right(16),
 			s.Align(s.End),
 			s.Gap(8),

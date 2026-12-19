@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 
 	"mygospeak/internal/audioengine"
@@ -61,7 +60,6 @@ func main() {
 		stateStore := storage.NewStateStore(dirs.State)
 
 		cfg, cfgErr := configStore.Load()
-		mygo.Updater.SetPrereleases(cfg.UpdateChannel == storage.UpdatePreview)
 		if cfgErr != nil {
 			log.Printf("load config: %v", cfgErr)
 		} else if cfg.Language == storage.LanguageSystem {
@@ -137,7 +135,6 @@ func main() {
 			}
 		})
 	})
-	mygo.Use(updater.New(updater.Options{ErrorDetail: func(error) string { return "" }}))
 
 	err = mygo.App.Run()
 	images.close()
