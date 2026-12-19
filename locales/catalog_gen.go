@@ -4522,6 +4522,42 @@ func (msgs Messages) MoveChannel() string {
 	return Catalog.Format(msgs.locale, "moveChannel", nil)
 }
 
+// MoveMembers says "移动成员"
+// in the language the app shows.
+func MoveMembers() string {
+	return Catalog.Say("moveMembers", nil)
+}
+
+// MoveMembers says "移动成员"
+// in the language of msgs.
+func (msgs Messages) MoveMembers() string {
+	return Catalog.Format(msgs.locale, "moveMembers", nil)
+}
+
+// MoveMembersFailed says "移动成员失败"
+// in the language the app shows.
+func MoveMembersFailed() string {
+	return Catalog.Say("moveMembersFailed", nil)
+}
+
+// MoveMembersFailed says "移动成员失败"
+// in the language of msgs.
+func (msgs Messages) MoveMembersFailed() string {
+	return Catalog.Format(msgs.locale, "moveMembersFailed", nil)
+}
+
+// MoveMembersTo says "移动成员到“{channel}”"
+// in the language the app shows.
+func MoveMembersTo(channel string) string {
+	return Catalog.Say("moveMembersTo", map[string]any{"channel": channel})
+}
+
+// MoveMembersTo says "移动成员到“{channel}”"
+// in the language of msgs.
+func (msgs Messages) MoveMembersTo(channel string) string {
+	return Catalog.Format(msgs.locale, "moveMembersTo", map[string]any{"channel": channel})
+}
+
 // MoveFailed says "切换频道失败"
 // in the language the app shows.
 func MoveFailed() string {

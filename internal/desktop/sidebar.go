@@ -344,7 +344,7 @@ func (w *Window) renderTreeBody() {
 
 	ui.Show(hasRoots, func() {
 		ui.Box().Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Overflow(s.Clip)).Children(func() {
-			ui.TreeBase(
+			tree := ui.TreeBase(
 				w.channelRoots,
 				func(item treeNodeKey) treeNodeKey { return item },
 				w.treeChildren,
@@ -353,11 +353,10 @@ func (w *Window) renderTreeBody() {
 					case treeNodeChannel:
 						w.renderChannelRow(item.channelID, r)
 					case treeNodeMember:
-						w.renderMemberRow(item.clientID, r)
+						w.renderMemberRow(item, r)
 					}
 				},
 			).
-				Select(w.selectedTreeKey).
 				Expanded(w.treeExpanded).
 				RowLabel(func(item treeNodeKey) string {
 					view := w.snapshot.Peek().View
@@ -381,9 +380,10 @@ func (w *Window) renderTreeBody() {
 						w.requestJoinChannel(ch)
 					}
 				}).
-				SelectionColor(s.Transparent).
-				Label(locales.Channels()).
-				Style(s.Height(s.Fill), s.Width(s.Fill), s.Padding(8, 12), s.Gap(4))
+				Style(s.Height(s.Fill), s.Width(s.Fill), s.Padding(8, 12), s.Gap(treeRowGap))
+			w.bindMemberDrag(tree)
+			tree.SelectionColor(s.Transparent).
+				Label(locales.Channels())
 		})
 	}, func() {
 		ui.Column().Style(
@@ -401,11 +401,17 @@ func (w *Window) renderTreeBody() {
 	})
 }
 
+const (
+	treeRowGap      = 4
+	treeRowBorder   = 1
+	memberRowHeight = 38
+)
+
 func treeContentRow(r ui.TreeRow) ui.Element {
 	return ui.Row().Style(
 		s.MarginLeft(float32(r.Depth())*10), s.Grow(1), s.MinWidth(0),
 		s.Align(s.Center),
-		s.BorderWidth(1), s.BorderColor(s.Transparent),
+		s.BorderWidth(treeRowBorder), s.BorderColor(s.Transparent),
 		s.When(r.Selected, s.BorderColor(s.Palette.BorderStrong)),
 	)
 }
@@ -414,12 +420,10 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	isCurrent := func() bool {
 		return w.snapshot.Get().SelfChannelID == channelID
 	}
-	channelName := func() string {
-		if ch, ok := w.serverView.Get().Channel(channelID); ok {
-			return ch.Name
-		}
-		return ""
-	}
+	channel := ui.NewMemoFunc(func() ts.Channel {
+		ch, _ := w.serverView.Get().Channel(channelID)
+		return ch
+	}, nil)
 	memberCount := ui.NewMemo(func() int { return len(w.serverView.Get().ClientsIn(channelID)) })
 
 	row := treeContentRow(r).Style(
@@ -430,10 +434,11 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 		s.Hover(s.Background(s.Palette.SurfacePressed)),
 	)
 
+	w.bindChannelDrop(row, channel.Peek)
 	row.Children(func() {
-		ui.DynamicOn(func() ts.IconID { ch, _ := w.serverView.Get().Channel(channelID); return ch.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, locales.Channel(), 20) })
+		ui.DynamicOn(func() ts.IconID { return channel.Get().IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultChannel, locales.Channel(), 20) })
 
-		ui.Text(channelName).
+		ui.Text(func() string { return channel.Get().Name }).
 			TooltipTruncated().
 			Style(
 				s.FontSize(13),
@@ -443,10 +448,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 				s.FontWeight(s.Semibold),
 			)
 
-		ui.Show(func() bool {
-			ch, ok := w.serverView.Get().Channel(channelID)
-			return ok && ch.HasPassword
-		}, func() {
+		ui.Show(func() bool { return channel.Get().HasPassword }, func() {
 			ui.Icon(iconLock).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		})
 
@@ -482,7 +484,29 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	})
 }
 
-func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
+var memberRowStyle = s.Of(
+	s.Height(memberRowHeight), s.Padding(0, 9, 0, 5), s.Radius(memberRowHeight/2),
+	s.Gap(7), s.Align(s.Center), s.BorderWidth(treeRowBorder), s.BorderColor(s.Transparent),
+)
+
+func (w *Window) renderMemberRow(item treeNodeKey, r ui.TreeRow) {
+	ui.Row().Style(
+		s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
+		s.When(func() bool { return r.Selected() && w.memberDrag.Get() != nil }, s.Opacity(0.42)),
+	).Children(func() {
+		row := treeContentRow(r).Style(
+			memberRowStyle, s.Hover(s.Background(colorRowHoverSoft)),
+			s.When(r.Selected, s.Background(colorActiveChannelFill)),
+		)
+		w.memberMenu(row, item.clientID)
+		row.Children(func() {
+			w.memberDragSource(row, item)
+			w.renderMemberContent(item.clientID)
+		})
+	})
+}
+
+func (w *Window) renderMemberContent(clientID ts.ClientID) {
 	isSelf := func() bool {
 		return w.snapshot.Get().SelfID == clientID
 	}
@@ -505,79 +529,72 @@ func (w *Window) renderMemberRow(clientID ts.ClientID, r ui.TreeRow) {
 	}
 	nickname := func() string { return member.Get().Nickname }
 
-	row := treeContentRow(r).Style(
-		s.Height(38), s.Padding(0, 9, 0, 5), s.Radius(19), s.Gap(7),
-		s.Hover(s.Background(colorRowHoverSoft)),
-	)
-	w.memberMenu(row, clientID)
-	row.Children(func() {
-		ui.Box().Style(
-			s.Width(32), s.Height(32), s.Margin(-2), s.Radius(16), s.NoShrink(true),
-			s.Align(s.Center), s.Justify(s.Center), s.When(isSpeaking, s.Background(colorOnlineGreen)),
-		).Children(func() {
-			w.renderAvatar(28, func() avatarSource { return memberAvatar(member.Get()) })
-		})
+	ui.Box().Style(
+		s.Width(32), s.Height(32), s.Margin(-2), s.Radius(16), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Center), s.When(isSpeaking, s.Background(colorOnlineGreen)),
+	).Children(func() {
+		w.renderAvatar(28, func() avatarSource { return memberAvatar(member.Get()) })
+	})
 
-		ui.Text(nickname).
-			TooltipTruncated().
-			Style(
-				s.FontSize(13),
-				s.SingleLine(true),
-				s.Grow(1),
-				s.MinWidth(s.Percent(25)),
-				s.Dynamic(func() s.Attr {
-					if isSelf() {
-						return s.Of(s.TextColor(s.Palette.Accent), s.FontWeight(s.Medium))
-					}
-					if isAway() {
-						return s.TextColor(s.Palette.TextMuted)
-					}
-					return s.Attr{}
-				}),
-			)
+	ui.Text(nickname).
+		TooltipTruncated().
+		Style(
+			s.FontSize(13),
+			s.SingleLine(true),
+			s.Grow(1),
+			s.MinWidth(s.Percent(25)),
+			s.Dynamic(func() s.Attr {
+				if isSelf() {
+					return s.Of(s.TextColor(s.Palette.Accent), s.FontWeight(s.Medium))
+				}
+				if isAway() {
+					return s.TextColor(s.Palette.TextMuted)
+				}
+				return s.Attr{}
+			}),
+		)
 
-		ui.Show(isAway, func() {
-			ui.Show(func() bool { return awayMsg() != "" }, func() {
-				ui.Text(func() string { return "[" + awayMsg() + "]" }).
-					Tooltip(func() string { return locales.AwayReason(awayMsg()) }).
-					Style(
-						s.FontSize(11),
-						s.TextColor(s.Palette.TextMuted),
-						s.SingleLine(true),
-						s.MaxWidth(110),
-					)
-			})
-			ui.Icon(iconAFK).
-				Tooltip(func() string {
-					if msg := awayMsg(); msg != "" {
-						return locales.AwayReason(msg)
-					}
-					return locales.AwayAFK()
-				}).
-				Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+	ui.Show(isAway, func() {
+		ui.Show(func() bool { return awayMsg() != "" }, func() {
+			ui.Text(func() string { return "[" + awayMsg() + "]" }).
+				Tooltip(func() string { return locales.AwayReason(awayMsg()) }).
+				Style(
+					s.FontSize(11),
+					s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+					s.MaxWidth(110),
+				)
 		})
+		ui.Icon(iconAFK).
+			Tooltip(func() string {
+				if msg := awayMsg(); msg != "" {
+					return locales.AwayReason(msg)
+				}
+				return locales.AwayAFK()
+			}).
+			Style(s.FontSize(14), s.TextColor(s.Palette.Warning), s.NoShrink(true))
+	})
 
-		ui.Show(func() bool { v := member.Get().IsInputMuted; return v != nil && *v }, func() {
-			ui.Icon(iconMicOff).Tooltip(locales.MicMuted()).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
-		})
-		mutedLabel := ui.NewMemo(func() string {
-			m := member.Get()
-			if m.UID != nil && w.memberVolumes.Get()[string(*m.UID)].Muted {
-				return locales.LocallyMuted()
-			}
-			if m.IsOutputMuted != nil && *m.IsOutputMuted {
-				return locales.Muted()
-			}
-			return ""
-		})
-		ui.Show(func() bool { return mutedLabel.Get() != "" }, func() {
-			ui.Icon(iconHeadphonesOff).Tooltip(mutedLabel.Get).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
-		})
-		w.renderLiveBadge(clientID)
-		icons := ui.NewMemoFunc(func() []memberIcon { return memberIcons(w.serverView.Get(), member.Get()) }, slices.Equal[[]memberIcon])
-		ui.DynamicOn(func() string { return memberBadges(member.Get()) }, func(value string) {
-			w.renderMemberIcons(icons, displayedBadgeIDs(value))
-		})
+	ui.Show(func() bool { v := member.Get().IsInputMuted; return v != nil && *v }, func() {
+		ui.Icon(iconMicOff).Tooltip(locales.MicMuted()).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+	})
+	mutedLabel := ui.NewMemo(func() string {
+		m := member.Get()
+		if m.UID != nil && w.memberVolumes.Get()[string(*m.UID)].Muted {
+			return locales.LocallyMuted()
+		}
+		if m.IsOutputMuted != nil && *m.IsOutputMuted {
+			return locales.Muted()
+		}
+		return ""
+	})
+	ui.Show(func() bool { return mutedLabel.Get() != "" }, func() {
+		ui.Icon(iconHeadphonesOff).Tooltip(mutedLabel.Get).Style(s.FontSize(14), s.TextColor(colorMutedIcon), s.NoShrink(true))
+	})
+	w.renderLiveBadge(clientID)
+	icons := ui.NewMemoFunc(func() []memberIcon { return memberIcons(w.serverView.Get(), member.Get()) }, slices.Equal[[]memberIcon])
+	ui.DynamicOn(func() string { return memberBadges(member.Get()) }, func(value string) {
+		w.renderMemberIcons(icons, displayedBadgeIDs(value))
 	})
 }
 
@@ -606,7 +623,11 @@ func (w *Window) treeChildren(item treeNodeKey) []treeNodeKey {
 
 	out := make([]treeNodeKey, 0, len(clients)+len(subChannels))
 	for _, m := range clients {
-		out = append(out, treeNodeKey{kind: treeNodeMember, channelID: item.channelID, clientID: m.ID})
+		key := treeNodeKey{kind: treeNodeMember, channelID: item.channelID, clientID: m.ID}
+		if m.Type == ts.ClientTypeVoice && m.UID != nil {
+			key.uid = *m.UID
+		}
+		out = append(out, key)
 	}
 	for _, sub := range subChannels {
 		out = append(out, treeNodeKey{kind: treeNodeChannel, channelID: sub.ID})

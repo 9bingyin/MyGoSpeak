@@ -50,6 +50,36 @@ func TestShareConnectionInfo(t *testing.T) {
 	})
 }
 
+func TestMoveClientIDs(t *testing.T) {
+	targets := []MemberTarget{
+		{Generation: 1, Session: 2, ID: 3, UID: "alice", FromChannel: 10},
+		{Generation: 1, Session: 2, ID: 4, UID: "bob", FromChannel: 10},
+	}
+	clients := map[ts.ClientID]ts.ClientEntry{
+		3: {ID: 3, UID: new(ts.UID("alice")), ChannelID: 10},
+		4: {ID: 4, UID: new(ts.UID("bob")), ChannelID: 20},
+	}
+	lookup := func(id ts.ClientID) (ts.ClientEntry, bool) { m, ok := clients[id]; return m, ok }
+	ids, err := moveClientIDs(targets, 20, lookup)
+	if err != nil || !slices.Equal(ids, []ts.ClientID{3}) {
+		t.Fatalf("member already in the destination was not skipped: %v, %v", ids, err)
+	}
+	for _, stale := range []ts.ClientEntry{
+		{ID: 4, UID: new(ts.UID("other")), ChannelID: 10},
+		{ID: 4, UID: new(ts.UID("bob")), ChannelID: 30},
+		{ID: 4, ChannelID: 10},
+	} {
+		clients[4] = stale
+		if ids, err := moveClientIDs(targets, 20, lookup); !errors.Is(err, ErrMemberGone) || len(ids) != 0 {
+			t.Fatalf("stale move was not rejected: %v, %v", ids, err)
+		}
+	}
+	targets[1].Session++
+	if _, err := moveClientIDs(targets, 20, lookup); !errors.Is(err, ErrStaleSession) {
+		t.Fatalf("mixed sessions: %v", err)
+	}
+}
+
 func TestSessionAccountPolicyCanReadSession(t *testing.T) {
 	type provider struct {
 		ProfileProvider

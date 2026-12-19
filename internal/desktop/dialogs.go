@@ -153,38 +153,29 @@ func (w *Window) submitConnectForm() {
 }
 
 func (w *Window) renderChannelPasswordModal() {
-	ui.Dialog(w.passwordPrompt.open, func(panel ui.Element) {
-		panel.Label(locales.JoinProtected()).MaterialFunc(w.panelGlass)
+	ui.DialogFor(w.passwordPrompt, func(move *channelMove, panel ui.Element) {
+		title, action, label := locales.JoinNamed(move.name), locales.Join(), locales.JoinProtected()
+		if len(move.members) > 0 {
+			title, action = locales.MoveMembersTo(move.name), locales.MoveMembers()
+			label = title
+		}
+		password := ui.NewSignal("")
+		confirm := func() {
+			w.passwordPrompt.Set(nil)
+			w.moveToChannel(move, password.Peek())
+		}
+		panel.Label(label).MaterialFunc(w.panelGlass)
 		ui.Column().Style(dialogSlide, s.Width(360), s.Padding(22), s.Gap(14)).Children(func() {
-			ui.Text(func() string {
-				return locales.JoinNamed(w.passwordPrompt.channelName.Get())
-			}).Style(s.FontSize(17), s.FontWeight(s.Bold))
-
-			ui.TextInput(w.passwordPrompt.password).
-				Password(true).
-				Placeholder(locales.ChannelPassword()).
-				OnSubmit(w.confirmChannelPassword).
-				AutoFocus().
-				Style(s.Width(s.Fill))
-
+			ui.Text(title).Style(s.FontSize(17), s.FontWeight(s.Bold))
+			ui.TextInput(password).Password(true).Placeholder(locales.ChannelPassword()).
+				OnSubmit(confirm).AutoFocus().Style(s.Width(s.Fill))
 			ui.Row().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 				ui.Spacer()
-				ui.Button(locales.Cancel()).OnClick(func() {
-					w.passwordPrompt.open.Set(false)
-				})
-				ui.PrimaryButton(locales.Join()).OnClick(w.confirmChannelPassword)
+				ui.Button(locales.Cancel()).OnClick(func() { w.passwordPrompt.Set(nil) })
+				ui.PrimaryButton(action).OnClick(confirm)
 			})
 		})
 	})
-}
-
-func (w *Window) confirmChannelPassword() {
-	gen := w.passwordPrompt.sessionGen
-	cid := w.passwordPrompt.channelID
-	pwd := w.passwordPrompt.password.Peek()
-	w.passwordPrompt.open.Set(false)
-	w.passwordPrompt.password.Set("")
-	w.joinChannel(gen, cid, pwd)
 }
 
 func (w *Window) renderDeleteBookmarkAlert() {

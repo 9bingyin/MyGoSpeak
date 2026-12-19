@@ -89,6 +89,7 @@ type SessionService interface {
 	SetClientInfo(info string)
 	Disconnect(ctx context.Context) error
 	MoveToChannel(ctx context.Context, sessionGen uint64, channelID ts.ChannelID, password string) error
+	MoveMembers(ctx context.Context, targets []teamspeak.MemberTarget, channelID ts.ChannelID, password string) error
 	SendMessage(ctx context.Context, sessionGen uint64, target ts.TextMessageTarget, peerID ts.ClientID, message string) error
 	SetMuteState(ctx context.Context, manualMic, speaker bool) error
 	SetAway(ctx context.Context, away bool, message string) error
@@ -126,6 +127,7 @@ type treeNodeKey struct {
 	kind      treeNodeKind
 	channelID ts.ChannelID
 	clientID  ts.ClientID
+	uid       ts.UID
 }
 
 type connectFormState struct {
@@ -140,14 +142,6 @@ type connectFormState struct {
 	saveBookmark   *ui.Signal[bool]
 	shareAccount   *ui.Signal[bool]
 	connectNow     bool
-}
-
-type passwordPromptState struct {
-	open        *ui.Signal[bool]
-	sessionGen  uint64
-	channelID   ts.ChannelID
-	channelName *ui.Signal[string]
-	password    *ui.Signal[string]
 }
 
 type deleteBookmarkState struct {
@@ -213,9 +207,10 @@ type Window struct {
 	flushConfig           func()
 	flushState            func()
 
-	treeExpanded    *ui.Set[treeNodeKey]
-	selectedTreeKey *ui.Signal[treeNodeKey]
-	seenChannels    map[ts.ChannelID]bool
+	treeExpanded  *ui.Set[treeNodeKey]
+	treeSelection *ui.Set[treeNodeKey]
+	memberDrag    *ui.Signal[*memberDrag]
+	seenChannels  map[ts.ChannelID]bool
 
 	composerText                  *ui.Signal[string]
 	draftImage                    *ui.Signal[*draftImage]
@@ -237,7 +232,7 @@ type Window struct {
 	afkDraftMsg    *ui.Signal[string]
 
 	connectForm    connectFormState
-	passwordPrompt passwordPromptState
+	passwordPrompt *ui.Signal[*channelMove]
 	deleteConfirm  deleteBookmarkState
 	settings       settingsState
 	updates        updateSettings
@@ -278,29 +273,30 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		quickAddress:      ui.NewSignal(""),
 		quickNickname:     ui.NewSignal("TeamSpeakUser"),
 
-		language:        ui.NewSignal(""),
-		themeMode:       ui.NewSignal(0),
-		lightTheme:      ui.NewSignal(0),
-		darkTheme:       ui.NewSignal(0),
-		themeAccent:     ui.NewSignal(0),
-		liquidGlass:     ui.NewSignal(false),
-		treeExpanded:    ui.NewSet[treeNodeKey](),
-		selectedTreeKey: ui.NewSignal(treeNodeKey{}),
-		seenChannels:    make(map[ts.ChannelID]bool),
-		composerText:    ui.NewSignal(""),
-		draftImage:      ui.NewSignal[*draftImage](nil),
-		zoomImage:       ui.NewSignal[*chatImage](nil),
-		imageBusy:       ui.NewSignal(false),
-		memberVolumes:   ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
-		memberPrompt:    ui.NewSignal[*memberPrompt](nil),
-		manualMicMuted:  ui.NewSignal(false),
-		micMuted:        ui.NewSignal(false),
-		speakerMuted:    ui.NewSignal(false),
-		away:            ui.NewSignal(false),
-		awayMessage:     ui.NewSignal(""),
-		afkPopoverOpen:  ui.NewSignal(false),
-		afkEditingMsg:   ui.NewSignal(false),
-		afkDraftMsg:     ui.NewSignal(""),
+		language:       ui.NewSignal(""),
+		themeMode:      ui.NewSignal(0),
+		lightTheme:     ui.NewSignal(0),
+		darkTheme:      ui.NewSignal(0),
+		themeAccent:    ui.NewSignal(0),
+		liquidGlass:    ui.NewSignal(false),
+		treeExpanded:   ui.NewSet[treeNodeKey](),
+		treeSelection:  ui.NewSet[treeNodeKey](),
+		memberDrag:     ui.NewSignal[*memberDrag](nil),
+		seenChannels:   make(map[ts.ChannelID]bool),
+		composerText:   ui.NewSignal(""),
+		draftImage:     ui.NewSignal[*draftImage](nil),
+		zoomImage:      ui.NewSignal[*chatImage](nil),
+		imageBusy:      ui.NewSignal(false),
+		memberVolumes:  ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
+		memberPrompt:   ui.NewSignal[*memberPrompt](nil),
+		manualMicMuted: ui.NewSignal(false),
+		micMuted:       ui.NewSignal(false),
+		speakerMuted:   ui.NewSignal(false),
+		away:           ui.NewSignal(false),
+		awayMessage:    ui.NewSignal(""),
+		afkPopoverOpen: ui.NewSignal(false),
+		afkEditingMsg:  ui.NewSignal(false),
+		afkDraftMsg:    ui.NewSignal(""),
 		connectForm: connectFormState{
 			identityID:     ui.NewSignal(""),
 			open:           ui.NewSignal(false),
@@ -313,11 +309,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 			shareAccount:   ui.NewSignal(true),
 			saveBookmark:   ui.NewSignal(true),
 		},
-		passwordPrompt: passwordPromptState{
-			open:        ui.NewSignal(false),
-			channelName: ui.NewSignal(""),
-			password:    ui.NewSignal(""),
-		},
+		passwordPrompt: ui.NewSignal[*channelMove](nil),
 		deleteConfirm: deleteBookmarkState{
 			open:         ui.NewSignal(false),
 			bookmarkName: ui.NewSignal(""),
@@ -527,6 +519,11 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.clearImage()
 		w.zoomImage.Set(nil)
 	}
+	if newConnection || snap.Status != ts.StatusConnected {
+		w.treeSelection.Clear()
+		w.memberDrag.Set(nil)
+		w.passwordPrompt.Set(nil)
+	}
 	if newConnection {
 		w.memberPrompt.Set(nil)
 		w.cancelMedia()
@@ -534,10 +531,8 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		clear(w.artwork)
 	}
 	if newSession {
-		w.selectedTreeKey.Set(treeNodeKey{})
 		clear(w.seenChannels)
 		w.treeExpanded.Clear()
-		w.passwordPrompt.open.Set(false)
 
 		w.audio.appAudio.activeID.Set("")
 		w.audio.appAudio.activeName.Set("")
@@ -563,6 +558,15 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 
 	if newConnection || snap.View.Revision != previous.View.Revision || snap.View.Status != previous.View.Status || snap.SelfChannelID != previous.SelfChannelID {
 		w.serverView.Set(snap.View)
+		for _, key := range w.treeSelection.PeekKeys() {
+			if key.kind != treeNodeMember {
+				continue
+			}
+			m, ok := snap.View.Client(key.clientID)
+			if !ok || m.ChannelID != key.channelID || m.UID == nil || *m.UID != key.uid {
+				w.treeSelection.Delete(key)
+			}
+		}
 
 		channels := snap.View.Channels()
 		present := make(map[ts.ChannelID]bool, len(channels))
@@ -642,34 +646,6 @@ func (w *Window) disconnect() {
 	go func() {
 		if err := w.service.Disconnect(ctx); err != nil {
 			w.notifyError(locales.DisconnectFailed(), err)
-		}
-	}()
-}
-
-func (w *Window) requestJoinChannel(ch ts.Channel) {
-	snap := w.snapshot.Peek()
-	if snap.Status != ts.StatusConnected {
-		return
-	}
-	if ch.ID == snap.SelfChannelID {
-		return
-	}
-	if ch.HasPassword {
-		w.passwordPrompt.sessionGen = snap.SessionGen
-		w.passwordPrompt.channelID = ch.ID
-		w.passwordPrompt.channelName.Set(ch.Name)
-		w.passwordPrompt.password.Set("")
-		w.passwordPrompt.open.Set(true)
-		return
-	}
-	w.joinChannel(snap.SessionGen, ch.ID, "")
-}
-
-func (w *Window) joinChannel(sessionGen uint64, channelID ts.ChannelID, password string) {
-	ctx := w.ctx
-	go func() {
-		if err := w.service.MoveToChannel(ctx, sessionGen, channelID, password); err != nil {
-			w.notifyError(locales.MoveFailed(), err)
 		}
 	}()
 }

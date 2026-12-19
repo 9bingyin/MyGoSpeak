@@ -2,6 +2,7 @@ package teamspeak
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -14,6 +15,7 @@ type MemberTarget struct {
 	Generation, Session uint64
 	ID                  ts.ClientID
 	UID                 ts.UID
+	FromChannel         ts.ChannelID
 }
 
 type MemberAction int
@@ -25,6 +27,10 @@ const (
 	BanServer
 )
 
+func (target MemberTarget) matches(member ts.ClientEntry) bool {
+	return target.UID != "" && member.UID != nil && *member.UID == target.UID
+}
+
 func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 	cli, err := s.activeConnectedClient(target.Generation)
 	if err != nil {
@@ -34,10 +40,58 @@ func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
 		return nil, ErrStaleSession
 	}
 	member, ok := cli.View().Client(target.ID)
-	if !ok || member.UID == nil || *member.UID != target.UID || target.UID == "" {
+	if !ok || !target.matches(member) {
 		return nil, ErrMemberGone
 	}
 	return cli, nil
+}
+
+// MoveMembers validates the entire selection before sending one server command.
+func (s *Session) MoveMembers(ctx context.Context, targets []MemberTarget, channelID ts.ChannelID, password string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	first := targets[0]
+	cli, err := s.activeConnectedClient(first.Generation)
+	if err != nil {
+		return err
+	}
+	ids, err := moveClientIDs(targets, channelID, cli.View().Client)
+	if cli.Session() != first.Session {
+		return ErrStaleSession
+	}
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	self := cli.ClientID()
+	if err := cli.MoveClients(ctx, ids, channelID, ts.MoveClientsOptions{Password: password}); err != nil {
+		return err
+	}
+	if slices.Contains(ids, self) {
+		s.rememberChannel(cli, first.Session, channelID, password)
+	}
+	return nil
+}
+
+func moveClientIDs(targets []MemberTarget, channelID ts.ChannelID, lookup func(ts.ClientID) (ts.ClientEntry, bool)) ([]ts.ClientID, error) {
+	ids := make([]ts.ClientID, 0, len(targets))
+	for _, target := range targets {
+		if target.Generation != targets[0].Generation || target.Session != targets[0].Session {
+			return nil, ErrStaleSession
+		}
+		member, ok := lookup(target.ID)
+		if !ok || !target.matches(member) || member.Type != ts.ClientTypeVoice {
+			return nil, ErrMemberGone
+		}
+		if member.ChannelID == channelID {
+			continue
+		}
+		if member.ChannelID != target.FromChannel {
+			return nil, ErrMemberGone
+		}
+		ids = append(ids, target.ID)
+	}
+	return ids, nil
 }
 
 const ConnectionInfoInterval = 5 * time.Second

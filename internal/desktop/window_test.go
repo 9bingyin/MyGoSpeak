@@ -121,6 +121,7 @@ type fakeSessionService struct {
 	rtt            time.Duration
 	awayChanges    []awayRecord
 	moveCalls      []ts.ChannelID
+	moveMembers    func([]teamspeak.MemberTarget, ts.ChannelID, string) error
 	sendErr        error
 
 	connectedCh  chan struct{}
@@ -233,6 +234,13 @@ func (f *fakeSessionService) Disconnect(_ context.Context) error {
 	f.mu.Unlock()
 	f.publish(snap)
 	return nil
+}
+
+func (f *fakeSessionService) MoveMembers(_ context.Context, members []teamspeak.MemberTarget, channel ts.ChannelID, password string) error {
+	if f.moveMembers == nil {
+		return errors.ErrUnsupported
+	}
+	return f.moveMembers(members, channel, password)
 }
 
 func (f *fakeSessionService) MoveToChannel(_ context.Context, _ uint64, channelID ts.ChannelID, _ string) error {

@@ -608,13 +608,17 @@ func (s *Session) MoveToChannel(ctx context.Context, sessionGen uint64, channelI
 	if err := cli.MoveClient(ctx, cli.ClientID(), channelID, ts.ClientMoveOptions{Password: password}); err != nil {
 		return err
 	}
+	s.rememberChannel(cli, session, channelID, password)
+	return nil
+}
+
+func (s *Session) rememberChannel(cli *tsclient.Client, session uint64, channelID ts.ChannelID, password string) {
 	s.mu.Lock()
 	if s.client == cli && s.syncedSession == session && cli.Session() == session && cli.ChannelID() == channelID {
 		s.lastChannel = voiceChannel{s.serverUID, channelID, password}
 	}
 	s.mu.Unlock()
 	s.notify()
-	return nil
 }
 
 // SendMessage sends a text message to the current channel, virtual server, or a peer client for sessionGen.
