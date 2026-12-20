@@ -311,6 +311,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 	}
 
 	measureOpusLoopback := func(name string) {
+		poll := func(buf *native.Buffer) (int, error) { return engine.PollCaptureOpus(buf, audioengine.MicVAD) }
 		_ = engine.SetEchoCancellation(false)
 		_ = engine.SetNoiseSuppression(audioengine.NoiseRNNoise)
 		_ = engine.SetAutoLeveling(true)
@@ -325,7 +326,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			// Wait until any previous trial's hangover tail finishes (nBytes == 0 or quiet).
 			drainCtx, drainCancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
 			for {
-				n, err := readCapture(drainCtx, engine.PollCaptureOpus, opusBuf)
+				n, err := readCapture(drainCtx, poll, opusBuf)
 				if err != nil || n == 0 {
 					break
 				}
@@ -343,7 +344,7 @@ func TestHardwareLoopbackLatencyReport(t *testing.T) {
 			waitCtx, waitCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 			detected := false
 			for {
-				nBytes, err := readCapture(waitCtx, engine.PollCaptureOpus, opusBuf)
+				nBytes, err := readCapture(waitCtx, poll, opusBuf)
 				if err != nil {
 					break
 				}

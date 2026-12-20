@@ -106,6 +106,8 @@ type AudioService interface {
 	OutputDevices() ([]audioengine.Device, error)
 	Settings() storage.AudioConfig
 	ApplySettings(settings storage.AudioConfig) error
+	SetTransmission(mode string)
+	SetPTT(down bool, tail time.Duration)
 	MonitorMicrophone(context.Context, func(float64)) error
 	SetDiagnostics(bool) error
 	Stats() (audioengine.Stats, error)
@@ -164,6 +166,7 @@ type Stores struct {
 // Window holds the desktop UI signals and builds the MyGo 1.0 retained native view.
 type Window struct {
 	audio         audioController
+	ptt           pttState
 	live          liveController
 	memberVolumes *ui.Signal[map[string]storage.MemberVolume]
 	memberPrompt  *ui.Signal[*memberPrompt]
@@ -256,6 +259,7 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 	defaults := storage.DefaultAudioConfig()
 	w := &Window{
 		service:      service,
+		ptt:          newPTTState(),
 		store:        stores.Profiles,
 		chatImageDir: stores.ChatImageDir,
 		configStore:  stores.Config,
@@ -377,6 +381,7 @@ func (w *Window) Close() {
 		w.flushState()
 	}
 	w.closed.Store(true)
+	w.ptt.stop()
 	w.sounds.stopSpeech()
 	w.sounds.stopEffects()
 	w.stopLive()
@@ -459,6 +464,7 @@ func (w *Window) View() {
 		}, func(theme, _ mygo.ThemeSource) { win.SetWindowButtonsTheme(theme) })
 	}
 	w.watchVoiceProfile()
+	w.watchPTT()
 	if w.configLoaded {
 		w.watchConfig()
 	}
@@ -519,6 +525,9 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.soundChanges(previous, snap, newConnection)
 	}
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
+		if w.audio.service != nil {
+			w.audio.service.SetPTT(false, 0)
+		}
 		w.stopLive()
 		w.live.picker.Set(nil)
 		w.clearImage()
@@ -902,6 +911,8 @@ func liveToConfig(s live.Settings) storage.LiveConfig {
 func (w *Window) loadConfig() {
 	cfg, err := w.configStore.Load()
 	if err != nil {
+		// Do not fall back to voice activation if saved preferences are unreadable.
+		w.ptt.mode.Set("")
 		w.pendingToasts = append(w.pendingToasts, ui.Toast{Title: locales.ReadPrefsFailed(errorText(err)), Type: "error"})
 		return
 	}
@@ -916,6 +927,7 @@ func (w *Window) loadConfig() {
 	w.themeAccent.Set(accentIndex(cfg.Appearance.Accent))
 	w.liquidGlass.Set(cfg.Appearance.LiquidGlass)
 	w.audio.syncConfig(cfg.Audio)
+	w.ptt.load(cfg.Transmission)
 	w.sounds.load(cfg.Sounds)
 
 }
@@ -937,9 +949,10 @@ func (w *Window) watchConfig() {
 				Accent:      strings.ToLower(accentNames[w.themeAccent.Get()]),
 				LiquidGlass: w.liquidGlass.Get(),
 			},
-			Audio:  w.audio.appliedAudio.Get(),
-			Sounds: w.sounds.config(),
-			Live:   liveToConfig(w.live.settings.Get()),
+			Audio:        w.audio.appliedAudio.Get(),
+			Transmission: w.ptt.config(),
+			Sounds:       w.sounds.config(),
+			Live:         liveToConfig(w.live.settings.Get()),
 		}
 	}, func(next, prev storage.Config) {
 		if first {
@@ -950,7 +963,7 @@ func (w *Window) watchConfig() {
 			w.flushConfig = nil
 			w.notifyError(locales.SavePrefsFailed(), w.configStore.Save(next))
 		}
-		if next.Sounds.Volume != prev.Sounds.Volume {
+		if next.Sounds.Volume != prev.Sounds.Volume || next.Transmission.ReleaseMS != prev.Transmission.ReleaseMS {
 			cancel := c.After(200*time.Millisecond, save)
 			ui.OnCleanup(cancel)
 			w.flushConfig = save

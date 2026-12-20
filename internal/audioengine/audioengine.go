@@ -86,6 +86,15 @@ const (
 	NoiseOff            NoiseMode = "off"
 )
 
+// MicGate controls only the microphone, before mixing shared audio.
+type MicGate string
+
+const (
+	MicVAD    MicGate = "vad"
+	MicClosed MicGate = "closed"
+	MicOpen   MicGate = "open"
+)
+
 // Speech uses the system voice independently of the call audio device.
 //
 //mygo:native
@@ -168,7 +177,7 @@ type Engine interface {
 	ResetSpeakers() error
 	// PollCaptureOpus encodes within the packet budget given by buf.Len().
 	// A negative count means no packet yet, zero ends speech.
-	PollCaptureOpus(buf *native.Buffer) (int, error)
+	PollCaptureOpus(buf *native.Buffer, gate MicGate) (int, error)
 	// PollCapturePCM returns a 20ms mono float32 LE frame or a negative count if none is ready.
 	PollCapturePCM(buf *native.Buffer) (int, error)
 	// SetMicMonitor routes the processed microphone to local playback instead of the encoder.

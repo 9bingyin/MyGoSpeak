@@ -92,6 +92,7 @@ func TestConfigStoreDefaultsPartialMergeAndRoundTrip(t *testing.T) {
 		merged.Appearance.DarkTheme != "mocha" ||
 		merged.Audio.NoiseSuppression != NoiseOff ||
 		merged.Audio.TargetLUFS != -23 ||
+		merged.Transmission.Mode != TransmitVAD || merged.Transmission.ReleaseMS != 200 ||
 		!merged.Audio.EchoCancellation ||
 		!merged.Audio.AutoLeveling ||
 		merged.Sounds.Volume != 100 ||
@@ -104,6 +105,7 @@ func TestConfigStoreDefaultsPartialMergeAndRoundTrip(t *testing.T) {
 	merged.Audio.OutputDevice = "spk-1"
 	merged.Audio.InputGainDB = -6
 	merged.Audio.OutputGainDB = 3
+	merged.Transmission = TransmissionConfig{Mode: TransmitPTT, Platform: "linux", KeyCode: 42, KeyName: "Shift", ReleaseMS: 0}
 	merged.Sounds.Disabled = []string{"join", "leave", "join"}
 	merged.Live.Codec = CodecH265
 	merged.Live.Backends.H265.Encoder = "libx265"
@@ -115,7 +117,7 @@ func TestConfigStoreDefaultsPartialMergeAndRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load saved: %v", err)
 	}
-	if reloaded.Audio != merged.Audio ||
+	if reloaded.Audio != merged.Audio || reloaded.Transmission != merged.Transmission ||
 		reloaded.Privacy != merged.Privacy ||
 		reloaded.Appearance != merged.Appearance ||
 		reloaded.Live != merged.Live ||

@@ -32,6 +32,10 @@ const (
 	MinTargetLUFS     = -30
 	MaxTargetLUFS     = -12
 
+	TransmitVAD        = "vad"
+	TransmitPTT        = "ptt"
+	TransmitContinuous = "continuous"
+
 	CodecH264 = "h264"
 	CodecH265 = "h265"
 	CodecAV1  = "av1"
@@ -45,13 +49,14 @@ var (
 // It is intentionally separated from mutable runtime state so it can be managed as a read-only
 // NixOS / Home Manager symlink without conflicting with runtime UI updates.
 type Config struct {
-	Language      string           `json:"language"`
-	UpdateChannel string           `json:"update_channel"`
-	Privacy       PrivacyConfig    `json:"privacy"`
-	Appearance    AppearanceConfig `json:"appearance"`
-	Audio         AudioConfig      `json:"audio"`
-	Sounds        SoundsConfig     `json:"sounds"`
-	Live          LiveConfig       `json:"live"`
+	Language      string             `json:"language"`
+	UpdateChannel string             `json:"update_channel"`
+	Privacy       PrivacyConfig      `json:"privacy"`
+	Appearance    AppearanceConfig   `json:"appearance"`
+	Audio         AudioConfig        `json:"audio"`
+	Transmission  TransmissionConfig `json:"transmission"`
+	Sounds        SoundsConfig       `json:"sounds"`
+	Live          LiveConfig         `json:"live"`
 }
 
 type PrivacyConfig struct {
@@ -77,6 +82,15 @@ type AudioConfig struct {
 	AutoLeveling     bool    `json:"auto_leveling"`
 	TargetLUFS       float64 `json:"target_lufs"`
 	AppAudioVolume   float64 `json:"app_audio_volume"`
+}
+
+type TransmissionConfig struct {
+	Mode      string `json:"mode"`
+	ReleaseMS int    `json:"release_ms"`
+	Platform  string `json:"platform,omitempty"`
+	KeyCode   uint32 `json:"key_code,omitempty"`
+	Modifiers uint8  `json:"modifiers,omitempty"`
+	KeyName   string `json:"key_name,omitempty"`
 }
 
 type SoundsConfig struct {
@@ -143,7 +157,8 @@ func DefaultConfig() Config {
 		Appearance: AppearanceConfig{
 			Mode: ThemeModeSystem,
 		},
-		Audio: DefaultAudioConfig(),
+		Audio:        DefaultAudioConfig(),
+		Transmission: TransmissionConfig{Mode: TransmitVAD, ReleaseMS: 200},
 		Sounds: SoundsConfig{
 			Volume: 100,
 		},
@@ -225,6 +240,14 @@ func (c Config) Normalized() Config {
 	c.Appearance.DarkTheme = strings.ToLower(strings.TrimSpace(c.Appearance.DarkTheme))
 	c.Appearance.Accent = strings.ToLower(strings.TrimSpace(c.Appearance.Accent))
 	c.Audio = c.Audio.Normalized()
+	switch c.Transmission.Mode {
+	case "", TransmitVAD:
+		c.Transmission.Mode = TransmitVAD
+	case TransmitPTT, TransmitContinuous:
+	default:
+		c.Transmission.Mode = TransmitPTT
+	}
+	c.Transmission.ReleaseMS = max(0, min(1000, c.Transmission.ReleaseMS))
 	if math.IsNaN(c.Sounds.Volume) || math.IsInf(c.Sounds.Volume, 0) {
 		c.Sounds.Volume = 100
 	} else {

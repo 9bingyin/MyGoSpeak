@@ -6334,6 +6334,234 @@ func (msgs Messages) ProfileSummary(source string, bookmarks int, identities int
 	return Catalog.Format(msgs.locale, "profileSummary", map[string]any{"source": source, "bookmarks": bookmarks, "identities": identities})
 }
 
+// Ptt says "按键说话"
+// in the language the app shows.
+func Ptt() string {
+	return Catalog.Say("ptt", nil)
+}
+
+// Ptt says "按键说话"
+// in the language of msgs.
+func (msgs Messages) Ptt() string {
+	return Catalog.Format(msgs.locale, "ptt", nil)
+}
+
+// PttAssign says "设置快捷键"
+// in the language the app shows.
+func PttAssign() string {
+	return Catalog.Say("pttAssign", nil)
+}
+
+// PttAssign says "设置快捷键"
+// in the language of msgs.
+func (msgs Messages) PttAssign() string {
+	return Catalog.Format(msgs.locale, "pttAssign", nil)
+}
+
+// PttBinding says "说话快捷键"
+// in the language the app shows.
+func PttBinding() string {
+	return Catalog.Say("pttBinding", nil)
+}
+
+// PttBinding says "说话快捷键"
+// in the language of msgs.
+func (msgs Messages) PttBinding() string {
+	return Catalog.Format(msgs.locale, "pttBinding", nil)
+}
+
+// PttCanceled says "已取消快捷键设置。"
+// in the language the app shows.
+func PttCanceled() string {
+	return Catalog.Say("pttCanceled", nil)
+}
+
+// PttCanceled says "已取消快捷键设置。"
+// in the language of msgs.
+func (msgs Messages) PttCanceled() string {
+	return Catalog.Format(msgs.locale, "pttCanceled", nil)
+}
+
+// PttClosed says "系统快捷键会话已结束，请重试以恢复按键说话。"
+// in the language the app shows.
+func PttClosed() string {
+	return Catalog.Say("pttClosed", nil)
+}
+
+// PttClosed says "系统快捷键会话已结束，请重试以恢复按键说话。"
+// in the language of msgs.
+func (msgs Messages) PttClosed() string {
+	return Catalog.Format(msgs.locale, "pttClosed", nil)
+}
+
+// PttContinuous says "持续传输"
+// in the language the app shows.
+func PttContinuous() string {
+	return Catalog.Say("pttContinuous", nil)
+}
+
+// PttContinuous says "持续传输"
+// in the language of msgs.
+func (msgs Messages) PttContinuous() string {
+	return Catalog.Format(msgs.locale, "pttContinuous", nil)
+}
+
+// PttContinuousHint says "麦克风未静音时会持续发送声音，包括背景音。"
+// in the language the app shows.
+func PttContinuousHint() string {
+	return Catalog.Say("pttContinuousHint", nil)
+}
+
+// PttContinuousHint says "麦克风未静音时会持续发送声音，包括背景音。"
+// in the language of msgs.
+func (msgs Messages) PttContinuousHint() string {
+	return Catalog.Format(msgs.locale, "pttContinuousHint", nil)
+}
+
+// PttDelay says "松开延迟"
+// in the language the app shows.
+func PttDelay() string {
+	return Catalog.Say("pttDelay", nil)
+}
+
+// PttDelay says "松开延迟"
+// in the language of msgs.
+func (msgs Messages) PttDelay() string {
+	return Catalog.Format(msgs.locale, "pttDelay", nil)
+}
+
+// PttFailed says "无法启用按键说话"
+// in the language the app shows.
+func PttFailed() string {
+	return Catalog.Say("pttFailed", nil)
+}
+
+// PttFailed says "无法启用按键说话"
+// in the language of msgs.
+func (msgs Messages) PttFailed() string {
+	return Catalog.Format(msgs.locale, "pttFailed", nil)
+}
+
+// PttHint says "按住快捷键说话。连续 2 分钟后会自动停止，请松开再按。"
+// in the language the app shows.
+func PttHint() string {
+	return Catalog.Say("pttHint", nil)
+}
+
+// PttHint says "按住快捷键说话。连续 2 分钟后会自动停止，请松开再按。"
+// in the language of msgs.
+func (msgs Messages) PttHint() string {
+	return Catalog.Format(msgs.locale, "pttHint", nil)
+}
+
+// PttMode says "语音传输模式"
+// in the language the app shows.
+func PttMode() string {
+	return Catalog.Say("pttMode", nil)
+}
+
+// PttMode says "语音传输模式"
+// in the language of msgs.
+func (msgs Messages) PttMode() string {
+	return Catalog.Format(msgs.locale, "pttMode", nil)
+}
+
+// PttPaused says "已暂停传输"
+// in the language the app shows.
+func PttPaused() string {
+	return Catalog.Say("pttPaused", nil)
+}
+
+// PttPaused says "已暂停传输"
+// in the language of msgs.
+func (msgs Messages) PttPaused() string {
+	return Catalog.Format(msgs.locale, "pttPaused", nil)
+}
+
+// PttPausedHint says "偏好设置读取失败。请选择语音传输模式以恢复麦克风传输，本次选择不会保存。"
+// in the language the app shows.
+func PttPausedHint() string {
+	return Catalog.Say("pttPausedHint", nil)
+}
+
+// PttPausedHint says "偏好设置读取失败。请选择语音传输模式以恢复麦克风传输，本次选择不会保存。"
+// in the language of msgs.
+func (msgs Messages) PttPausedHint() string {
+	return Catalog.Format(msgs.locale, "pttPausedHint", nil)
+}
+
+// PttPermission says "请在系统设置中允许输入监控，然后重试。"
+// in the language the app shows.
+func PttPermission() string {
+	return Catalog.Say("pttPermission", nil)
+}
+
+// PttPermission says "请在系统设置中允许输入监控，然后重试。"
+// in the language of msgs.
+func (msgs Messages) PttPermission() string {
+	return Catalog.Format(msgs.locale, "pttPermission", nil)
+}
+
+// PttRecord says "按下并松开按键、组合键或鼠标侧键"
+// in the language the app shows.
+func PttRecord() string {
+	return Catalog.Say("pttRecord", nil)
+}
+
+// PttRecord says "按下并松开按键、组合键或鼠标侧键"
+// in the language of msgs.
+func (msgs Messages) PttRecord() string {
+	return Catalog.Format(msgs.locale, "pttRecord", nil)
+}
+
+// PttSystem says "系统快捷键设置"
+// in the language the app shows.
+func PttSystem() string {
+	return Catalog.Say("pttSystem", nil)
+}
+
+// PttSystem says "系统快捷键设置"
+// in the language of msgs.
+func (msgs Messages) PttSystem() string {
+	return Catalog.Format(msgs.locale, "pttSystem", nil)
+}
+
+// PttUnavailable says "当前桌面不支持全局快捷键，麦克风不会发送语音。"
+// in the language the app shows.
+func PttUnavailable() string {
+	return Catalog.Say("pttUnavailable", nil)
+}
+
+// PttUnavailable says "当前桌面不支持全局快捷键，麦克风不会发送语音。"
+// in the language of msgs.
+func (msgs Messages) PttUnavailable() string {
+	return Catalog.Format(msgs.locale, "pttUnavailable", nil)
+}
+
+// PttUnbound says "未设置快捷键"
+// in the language the app shows.
+func PttUnbound() string {
+	return Catalog.Say("pttUnbound", nil)
+}
+
+// PttUnbound says "未设置快捷键"
+// in the language of msgs.
+func (msgs Messages) PttUnbound() string {
+	return Catalog.Format(msgs.locale, "pttUnbound", nil)
+}
+
+// PttVAD says "语音激活"
+// in the language the app shows.
+func PttVAD() string {
+	return Catalog.Say("pttVAD", nil)
+}
+
+// PttVAD says "语音激活"
+// in the language of msgs.
+func (msgs Messages) PttVAD() string {
+	return Catalog.Format(msgs.locale, "pttVAD", nil)
+}
+
 // Public says "公开"
 // in the language the app shows.
 func Public() string {
@@ -10282,13 +10510,13 @@ func (msgs Messages) VoiceProbability() string {
 	return Catalog.Format(msgs.locale, "voiceProbability", nil)
 }
 
-// VoiceSearch says "语音 音频 麦克风 扬声器 输入 输出 音量 调试 监听 增益 dB RNNoise DeepFilterNet 3 DFN3 WebRTC …"
+// VoiceSearch says "PTT 按键说话 语音激活 持续传输 说话快捷键 语音 音频 麦克风 扬声器 输入 输出 音量 …"
 // in the language the app shows.
 func VoiceSearch() string {
 	return Catalog.Say("voiceSearch", nil)
 }
 
-// VoiceSearch says "语音 音频 麦克风 扬声器 输入 输出 音量 调试 监听 增益 dB RNNoise DeepFilterNet 3 DFN3 WebRTC …"
+// VoiceSearch says "PTT 按键说话 语音激活 持续传输 说话快捷键 语音 音频 麦克风 扬声器 输入 输出 音量 …"
 // in the language of msgs.
 func (msgs Messages) VoiceSearch() string {
 	return Catalog.Format(msgs.locale, "voiceSearch", nil)

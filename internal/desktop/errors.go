@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/hotkey"
 	"mygospeak/internal/live"
 	"mygospeak/internal/storage"
 	"mygospeak/internal/teamspeak"
@@ -11,6 +12,11 @@ import (
 )
 
 var errorLabels = map[error]func() string{
+	hotkey.ErrCanceled:            locales.PttCanceled,
+	hotkey.ErrSessionClosed:       locales.PttClosed,
+	hotkey.ErrUnsupported:         locales.PttUnavailable,
+	hotkey.ErrPermission:          locales.PttPermission,
+	hotkey.ErrUnbound:             locales.PttUnbound,
 	live.ErrNoPreview:             locales.NoPreview,
 	live.ErrNoCapture:             locales.NoCapture,
 	live.ErrCameraTimeout:         locales.CameraTimeout,

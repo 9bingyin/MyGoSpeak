@@ -156,7 +156,7 @@ func (p *Pipeline) MonitorMicrophone(ctx context.Context, level func(float64)) e
 	defer ticker.Stop()
 	for ctx.Err() == nil {
 		if offline {
-			if _, err := p.engine.PollCaptureOpus(buf); err != nil {
+			if _, err := p.engine.PollCaptureOpus(buf, audioengine.MicClosed); err != nil {
 				return err
 			}
 			select {

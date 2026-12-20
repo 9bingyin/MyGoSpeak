@@ -32,12 +32,7 @@ func (p *Pipeline) runSpeakerExpiry(ctx context.Context, gen, session uint64) {
 			p.recoverDevices()
 		case now := <-ticker.C:
 			p.pruneSpeakers(now)
-			wanted := p.detectMuted.Load() && !p.speakerMuted.Load()
-			if wanted {
-				p.sendMu.Lock()
-				wanted = p.micMuted
-				p.sendMu.Unlock()
-			}
+			wanted := p.detectMuted.Load() && !p.speakerMuted.Load() && p.micMuted.Load()
 			if wanted != detecting {
 				if err := p.engine.SetMutedSpeechDetection(wanted); err != nil {
 					p.emitError(err)

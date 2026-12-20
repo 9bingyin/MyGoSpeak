@@ -12,6 +12,7 @@ use crate::denoise::{Denoiser, NoiseMode, VoiceEstimate};
 use crate::dsp::{BusLimiter, FRAME_SAMPLES, rms_dbfs};
 use crate::error::AudioError;
 use crate::leveler::{DEFAULT_TARGET_LUFS, ShortTermProtection};
+use crate::mygo::MicGate;
 use crate::state::{MixerEvent, SharedState};
 use crate::stats::Stats;
 use opus_codec::Encoder;
@@ -379,6 +380,7 @@ impl CapturePipeline {
         shared: &SharedState,
         out: &mut [u8],
         now: Instant,
+        gate: MicGate,
     ) -> Option<Result<usize, AudioError>> {
         if self.app_audio.as_ref().is_some_and(AppAudio::ended) {
             if let Err(err) = self.detach_app_audio() {
@@ -430,7 +432,11 @@ impl CapturePipeline {
                 });
                 false
             } else {
-                active
+                match gate {
+                    MicGate::MicVAD => active,
+                    MicGate::MicClosed => false,
+                    MicGate::MicOpen => shared.input_volume() > 0.0,
+                }
             }
         } else {
             self.hangover = 0;
@@ -496,6 +502,29 @@ mod tests {
     }
 
     #[test]
+    fn manual_gate_overrides_vad_but_not_mute() -> Result<(), AudioError> {
+        let shared = SharedState::new();
+        let mut cap = CapturePipeline::new()?;
+        let (mut mic, consumer) = HeapRb::new(FRAME_SAMPLES * 2).split();
+        cap.attach_consumer(consumer)?;
+        let mut out = [0; 1024];
+        let mut tick = |gate, frame: &[f32]| {
+            mic.push_slice(frame);
+            cap.step_opus_at(&shared, &mut out, Instant::now(), gate)
+                .transpose()
+        };
+        let silence = [0.0; FRAME_SAMPLES];
+        let loud = sine_frame(440.0, 0.5);
+        assert_eq!(tick(MicGate::MicVAD, &silence)?, None);
+        assert!(tick(MicGate::MicOpen, &silence)?.is_some_and(|n| n > 0));
+        assert_eq!(tick(MicGate::MicClosed, &loud)?, Some(0));
+        assert_eq!(tick(MicGate::MicClosed, &loud)?, None);
+        shared.input_muted.store(true, Ordering::Relaxed);
+        assert_eq!(tick(MicGate::MicOpen, &loud)?, None);
+        Ok(())
+    }
+
+    #[test]
     fn app_audio_bypasses_vad_decodes_signal_and_mute_cuts_everything() -> Result<(), AudioError> {
         let shared = SharedState::new();
         shared.set_app_audio_volume(0.8);
@@ -509,7 +538,9 @@ mod tests {
         let mut tick = |out: &mut [u8]| {
             mic.push_slice(&[0.0; FRAME_SAMPLES]);
             now += Duration::from_millis(20);
-            pipeline.step_opus_at(&shared, out, now).transpose()
+            pipeline
+                .step_opus_at(&shared, out, now, MicGate::MicClosed)
+                .transpose()
         };
 
         // Opposite channels would cancel if either capture or playback collapsed to mono.
@@ -567,7 +598,10 @@ mod tests {
         for gain in [1.0, 2.0, 10.0] {
             state.set_input_volume(gain);
             mic.push_slice(&frame);
-            assert!(cap.step_opus_at(&state, &mut out, Instant::now()).is_none());
+            assert!(
+                cap.step_opus_at(&state, &mut out, Instant::now(), MicGate::MicOpen)
+                    .is_none()
+            );
             let Ok(MixerEvent::Pcm {
                 speaker_key: 0,
                 samples,
@@ -581,7 +615,10 @@ mod tests {
         }
         mic.push_slice(&frame);
         cap.set_monitor(None);
-        assert!(cap.step_opus_at(&state, &mut out, Instant::now()).is_none());
+        assert!(
+            cap.step_opus_at(&state, &mut out, Instant::now(), MicGate::MicVAD)
+                .is_none()
+        );
         Ok(())
     }
 
@@ -678,7 +715,7 @@ mod tests {
                 app.push_slice(&[[0.1; 2]; FRAME_SAMPLES]);
             }
             let n = cap
-                .step_opus_at(&state, &mut out, now)
+                .step_opus_at(&state, &mut out, now, MicGate::MicVAD)
                 .transpose()?
                 .unwrap_or_default();
             assert_eq!(packet_channels(&out[..n]), Some(Channels::Stereo));
@@ -693,7 +730,8 @@ mod tests {
         cap.attach_consumer(input)?;
         replacement.push_slice(&[0.0; FRAME_SAMPLES]);
         assert_eq!(
-            cap.step_opus_at(&state, &mut out, now).transpose()?,
+            cap.step_opus_at(&state, &mut out, now, MicGate::MicVAD)
+                .transpose()?,
             Some(0)
         );
         Ok(())
@@ -717,7 +755,7 @@ mod tests {
 
         // Mic is attached but produces zero frames; after stall fallback, app audio must still send.
         app_prod.push_slice(&sine_frame(523.25, 0.35).map(|v| [v; 2]));
-        match pipeline.step_opus_at(&shared, &mut out, t_stalled) {
+        match pipeline.step_opus_at(&shared, &mut out, t_stalled, MicGate::MicVAD) {
             Some(Ok(n)) => assert!(n > 0, "expected app audio frame during mic stall"),
             other => panic!("expected app audio frame during mic stall, got {other:?}"),
         }
@@ -726,7 +764,10 @@ mod tests {
         alive.store(false, Ordering::Release);
         let t_end = t_stalled + SILENCE_END_TIMEOUT + Duration::from_millis(5);
         assert!(
-            matches!(pipeline.step_opus_at(&shared, &mut out, t_end), Some(Ok(0))),
+            matches!(
+                pipeline.step_opus_at(&shared, &mut out, t_end, MicGate::MicVAD),
+                Some(Ok(0))
+            ),
             "expected end-of-speech marker once both streams stop producing frames"
         );
         assert!(

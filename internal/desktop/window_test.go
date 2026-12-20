@@ -27,6 +27,8 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"mygospeak/internal/audioengine"
+	"mygospeak/internal/errutil"
+	"mygospeak/internal/hotkey"
 	"mygospeak/internal/live"
 	"mygospeak/internal/myteamspeak"
 	"mygospeak/internal/storage"
@@ -54,6 +56,24 @@ func TestProbeErrorText(t *testing.T) {
 	start := errors.New("engine unavailable")
 	if got := probeErrorText(start); got != locales.ErrorDetail(locales.ActionFailed(locales.DeviceProbe()), start.Error()) {
 		t.Fatalf("startup cause lost: %q", got)
+	}
+}
+
+func TestPTTHintPreservesCleanupErrors(t *testing.T) {
+	cleanup := errors.New("close failed")
+	for err, want := range map[error]string{
+		hotkey.ErrUnsupported:   locales.PttUnavailable(),
+		hotkey.ErrSessionClosed: locales.PttClosed(),
+		hotkey.ErrCanceled:      locales.PttCanceled(),
+		hotkey.ErrPermission:    locales.PttPermission(),
+		hotkey.ErrUnbound:       locales.PttUnbound(),
+	} {
+		if got := pttHint(errutil.Join(err, cleanup)); got != want+"\n"+cleanup.Error() {
+			t.Errorf("%v: %q", err, got)
+		}
+	}
+	if got := pttHint(cleanup); got != locales.ErrorDetail(locales.PttFailed(), cleanup.Error()) {
+		t.Fatalf("unexpected failure hint: %q", got)
 	}
 }
 
@@ -394,7 +414,22 @@ func TestWindowPreservesUnreadableConfigAndState(t *testing.T) {
 	if err := os.WriteFile(statePath, []byte("{broken-state"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	w, _, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	w, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), newTestStores(dir))
+	audio := &fakeAudioService{transmission: storage.TransmitVAD}
+	w.SetAudioControls(audio)
+	flush()
+	if audio.transmission != "" {
+		t.Fatalf("unreadable config enabled %q", audio.transmission)
+	}
+	for _, name := range []string{"音频设置", "语音传输模式", "语音激活"} {
+		if err := tester.Click(name); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+	}
+	if audio.transmission != storage.TransmitVAD {
+		t.Fatal("explicit mode selection did not resume transmission")
+	}
 	w.themeMode.Set(1)
 	w.bookmarksExpanded.Set(false)
 	flush()
@@ -1089,6 +1124,7 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 }
 
 type fakeAudioService struct {
+	transmission   string
 	mu             sync.Mutex
 	settings       storage.AudioConfig
 	stats          audioengine.Stats
@@ -1256,6 +1292,8 @@ func (f *fakeAudioService) AppAudioState() (string, float64) {
 	return f.appAudioID, f.settings.AppAudioVolume
 }
 
+func (f *fakeAudioService) SetTransmission(mode string)                              { f.transmission = mode }
+func (f *fakeAudioService) SetPTT(bool, time.Duration)                               {}
 func (f *fakeAudioService) SetVoiceNotifications(bool, func(uint64, uint64, string)) {}
 func (f *fakeAudioService) SetAppAudioCallback(fn func(string)) {
 	f.mu.Lock()
@@ -1376,6 +1414,52 @@ func TestChannelSpeech(t *testing.T) {
 	})
 	if !slices.Equal(spoken, []string{"小明离开当前频道", "Alex离开当前频道", "Alice进入当前频道", "小白进入当前频道"}) {
 		t.Fatalf("speech: %v", spoken)
+	}
+}
+
+func TestWindowTransmissionModes(t *testing.T) {
+	t.Setenv("WAYLAND_DISPLAY", "")
+	t.Setenv("WAYLAND_SOCKET", "")
+	t.Setenv("XDG_SESSION_TYPE", "x11")
+	stores := newTestStores(t.TempDir())
+	win, tester, flush := newTestHarnessWithStores(t, newFakeSessionService(teamspeak.ServerSnapshot{}), stores)
+	click := func(label string) {
+		t.Helper()
+		if err := tester.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		flush()
+	}
+	click("音频设置")
+	click("语音传输模式")
+	click("按键说话")
+	if delay, ok := tester.AccessByRole(ui.RoleSlider, "松开延迟"); !ok || delay.Now != 200 {
+		t.Fatalf("release delay: %+v", delay)
+	}
+	click("设置快捷键")
+	if !win.ptt.recording.Peek() {
+		t.Fatal("not recording")
+	}
+	click("取消")
+	if win.ptt.recording.Peek() {
+		t.Fatal("cancel did not stop recording")
+	}
+	click("设置快捷键")
+	tester.SetWindowActive(false)
+	flush()
+	tester.SetWindowActive(true)
+	flush()
+	if win.ptt.recording.Peek() {
+		t.Fatal("still recording")
+	}
+	click("语音传输模式")
+	click("持续传输")
+	if _, ok := tester.Find("松开延迟"); ok {
+		t.Fatal("unexpected PTT controls")
+	}
+	cfg, err := stores.Config.Load()
+	if err != nil || cfg.Transmission.Mode != storage.TransmitContinuous {
+		t.Fatalf("config: %+v, %v", cfg.Transmission, err)
 	}
 }
 

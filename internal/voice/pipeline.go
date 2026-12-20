@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	maxPTTHoldDuration  = 2 * time.Minute
 	maxOpusFrameBytes   = tsclient.MaxVoiceFrameSize
 	speakerExpiryWindow = 450 * time.Millisecond
 	speakerPollInterval = 150 * time.Millisecond
@@ -49,6 +50,7 @@ type activeRun struct {
 	cancel      context.CancelFunc
 	done        chan struct{}
 	unsubscribe func()
+	pttUntil    time.Time
 }
 
 // SpeakerLevelStore persists learned per-speaker loudness calibration.
@@ -64,7 +66,7 @@ type Pipeline struct {
 	store       SpeakerLevelStore
 	savedLevels []audioengine.SpeakerLevel
 
-	micMuted     bool
+	micMuted     atomic.Bool
 	speakerMuted atomic.Bool
 
 	// opMu serializes Attach, Detach, ApplySettings, Start/StopAppAudio, and Close transitions.
@@ -81,6 +83,7 @@ type Pipeline struct {
 	speakingPubMu sync.Mutex
 
 	mu               sync.Mutex
+	transmission     string
 	settings         storage.AudioConfig
 	run              *activeRun
 	onSpeaking       func(map[ts.ClientID]bool)
@@ -107,6 +110,7 @@ func NewPipeline(engine audioengine.Engine, store SpeakerLevelStore) *Pipeline {
 		engine:          engine,
 		store:           store,
 		settings:        storage.DefaultAudioConfig(),
+		transmission:    storage.TransmitVAD,
 		speakingLastAt:  make(map[ts.ClientID]time.Time),
 		publishedActive: make(map[ts.ClientID]bool),
 	}
@@ -172,10 +176,55 @@ func (p *Pipeline) voiceNotification(gen, session uint64, kind string) {
 	}
 }
 
+// SetTransmission resets any held key without changing the server mute state.
+func (p *Pipeline) SetTransmission(mode string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.transmission = mode
+	if p.run != nil {
+		p.run.pttUntil = time.Time{}
+	}
+}
+
+func (p *Pipeline) SetPTT(down bool, tail time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.transmission != storage.TransmitPTT || p.run == nil {
+		return
+	}
+	now := time.Now()
+	if down && !p.micMuted.Load() {
+		p.run.pttUntil = now.Add(maxPTTHoldDuration)
+	} else if end := now.Add(tail); end.Before(p.run.pttUntil) {
+		p.run.pttUntil = end
+	}
+}
+
+func (p *Pipeline) micGate() audioengine.MicGate {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.transmission {
+	case storage.TransmitPTT:
+		if p.run == nil || !time.Now().Before(p.run.pttUntil) {
+			return audioengine.MicClosed
+		}
+		return audioengine.MicOpen
+	case storage.TransmitContinuous:
+		return audioengine.MicOpen
+	case storage.TransmitVAD:
+		return audioengine.MicVAD
+	default:
+		return audioengine.MicClosed
+	}
+}
+
 // SetMicrophoneMuted updates capture mute state immediately in Go and Rust.
 func (p *Pipeline) SetMicrophoneMuted(muted bool) {
 	p.sendMu.Lock()
-	p.micMuted = muted
+	p.micMuted.Store(muted)
+	if muted {
+		p.SetPTT(false, 0)
+	}
 	err := p.engine.SetInputMuted(muted)
 	p.sendMu.Unlock()
 	p.emitError(err)
@@ -245,7 +294,7 @@ func (p *Pipeline) attachWithOwner(gen, session uint64, owner any, transport Tra
 	p.mu.Unlock()
 
 	p.sendMu.Lock()
-	muteErr := errutil.Join(p.engine.SetInputMuted(p.micMuted), p.engine.SetOutputMuted(p.speakerMuted.Load()))
+	muteErr := errutil.Join(p.engine.SetInputMuted(p.micMuted.Load()), p.engine.SetOutputMuted(p.speakerMuted.Load()))
 	p.sendMu.Unlock()
 	p.emitError(muteErr)
 	p.emitError(p.applyDSP(&settings, settings, true))

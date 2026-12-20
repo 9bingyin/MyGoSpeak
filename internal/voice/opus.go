@@ -167,8 +167,13 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport, sent *at
 	}
 	defer stopSpeech()
 
+	var gate audioengine.MicGate
+	poll := func(buf *native.Buffer) (int, error) {
+		gate = p.micGate()
+		return p.engine.PollCaptureOpus(buf, gate)
+	}
 	for {
-		nBytes, err := readCapture(ctx, p.engine.PollCaptureOpus, sharedBuf)
+		nBytes, err := readCapture(ctx, poll, sharedBuf)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -194,7 +199,14 @@ func (p *Pipeline) runCapture(ctx context.Context, transport Transport, sent *at
 			codec = ts.CodecOpusMusic
 		}
 		p.sendMu.Lock()
-		if p.micMuted || ctx.Err() != nil {
+		// A key release or mode change can race the native 20 ms read.
+		if gate != audioengine.MicClosed && gate != p.micGate() {
+			// Discard stale microphone audio. Let the next poll decide whether
+			// to end speech, since a shared application may still be playing.
+			p.sendMu.Unlock()
+			continue
+		}
+		if p.micMuted.Load() || ctx.Err() != nil {
 			p.sendMu.Unlock()
 			stopSpeech()
 			continue

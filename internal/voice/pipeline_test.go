@@ -236,7 +236,7 @@ func (f *fakeAudioEngine) SetOutputVolume(volume float64) error {
 	return nil
 }
 
-func (f *fakeAudioEngine) PollCaptureOpus(buf *native.Buffer) (int, error) {
+func (f *fakeAudioEngine) PollCaptureOpus(buf *native.Buffer, _ audioengine.MicGate) (int, error) {
 	select {
 	case <-time.After(20 * time.Millisecond):
 		return -1, nil
@@ -367,6 +367,84 @@ func TestPipelineForwardsOpusPacketsAndEndOfSpeechMarker(t *testing.T) {
 			t.Fatal("timed out waiting for forwarded packet")
 		}
 	}
+}
+
+func TestMicTransmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewPipeline(newFakeAudioEngine(), nil)
+		p.run = &activeRun{}
+		want := func(gate audioengine.MicGate) {
+			t.Helper()
+			if got := p.micGate(); got != gate {
+				t.Fatalf("got %s, want %s", got, gate)
+			}
+		}
+		want(audioengine.MicVAD)
+		p.SetTransmission("")
+		want(audioengine.MicClosed)
+		p.SetTransmission(storage.TransmitVAD)
+		want(audioengine.MicVAD)
+		p.SetTransmission(storage.TransmitPTT)
+		want(audioengine.MicClosed)
+		p.SetPTT(true, 0)
+		p.SetPTT(false, 200*time.Millisecond)
+		time.Sleep(190 * time.Millisecond)
+		want(audioengine.MicOpen)
+		p.SetPTT(true, 0)
+		time.Sleep(time.Second)
+		want(audioengine.MicOpen)
+		p.SetMicrophoneMuted(true)
+		p.SetMicrophoneMuted(false)
+		want(audioengine.MicClosed)
+		p.SetMicrophoneMuted(true)
+		p.SetPTT(true, 0)
+		p.SetMicrophoneMuted(false)
+		want(audioengine.MicClosed)
+		p.SetPTT(true, 0)
+		time.Sleep(2 * time.Minute)
+		want(audioengine.MicClosed)
+		p.SetPTT(true, 0)
+		p.run = &activeRun{}
+		want(audioengine.MicClosed)
+		p.SetTransmission(storage.TransmitContinuous)
+		want(audioengine.MicOpen)
+		p.SetTransmission(storage.TransmitPTT)
+		p.SetPTT(true, 0)
+		p.SetPTT(false, 100*time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
+		want(audioengine.MicClosed)
+	})
+}
+
+func TestPTTReleaseDropsInFlightMixWithoutEndingShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		eng := newFakeAudioEngine()
+		eng.captureQueue = make(chan []byte)
+		tr := newFakeTransport(42)
+		p := NewPipeline(eng, nil)
+		p.run = &activeRun{}
+		p.SetTransmission(storage.TransmitPTT)
+		p.SetPTT(true, 0)
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		wg.Go(func() { p.runCapture(ctx, tr, new(atomic.Bool)) })
+		defer wg.Wait()
+		defer cancel()
+
+		eng.captureQueue <- []byte{0x04, 1}
+		if got := <-tr.sentCh; !bytes.Equal(got.Data, []byte{0x04, 1}) {
+			t.Fatalf("first mixed frame: %x", got.Data)
+		}
+		// Pause at ClientID after encoding, before the send-side gate check.
+		tr.mu.Lock()
+		eng.captureQueue <- []byte{0x04, 2}
+		p.SetPTT(false, 0)
+		tr.mu.Unlock()
+		eng.captureQueue <- []byte{0x04, 3}
+		if got := <-tr.sentCh; !bytes.Equal(got.Data, []byte{0x04, 3}) {
+			t.Fatalf("expected app audio without a stale mix or end marker, got %x", got.Data)
+		}
+	})
 }
 
 func TestPipelineMuteDropsInFlightCapturedFrame(t *testing.T) {

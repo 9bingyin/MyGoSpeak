@@ -79,7 +79,12 @@ func (a *audioController) close() {
 }
 
 func (w *Window) SetAudioControls(audio AudioService) {
+	w.ptt.stop()
 	w.audio.setService(audio)
+	if audio != nil {
+		audio.SetTransmission(w.ptt.mode.Peek())
+	}
+	w.ptt.retry.Set(w.ptt.retry.Peek() + 1)
 	if w.mounted != nil {
 		w.bindVoiceNotifications(ui.Untrack(w.sounds.detectMutedSpeech))
 	}

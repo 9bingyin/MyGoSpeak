@@ -301,6 +301,7 @@ func (w *Window) renderSettingsVoiceTab() {
 			w.renderAudioDevice(locales.Speakers(), w.audio.outputDevice, w.settings.outputDB)
 		})
 		ui.Dynamic(w.renderMicMonitor)
+		w.renderTransmission()
 	})
 
 	ui.Divider()

@@ -506,9 +506,9 @@ impl Engine for AudioEngine {
         self.send_mixer(MixerEvent::ResetAll)
     }
 
-    fn poll_capture_opus(&self, buf: Buffer) -> Result<i64, Error> {
+    fn poll_capture_opus(&self, buf: Buffer, gate: mygo::MicGate) -> Result<i64, Error> {
         self.poll_capture(buf, 1, |cap, out| {
-            cap.step_opus_at(&self.shared, out, Instant::now())
+            cap.step_opus_at(&self.shared, out, Instant::now(), gate)
         })
     }
 
