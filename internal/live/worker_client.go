@@ -20,11 +20,8 @@ import (
 )
 
 type Manager struct {
-	mu         sync.Mutex
-	probeCache struct {
-		sync.Mutex
-		items map[probeReq][3]Options
-	}
+	mu          sync.Mutex
+	probes      probeCache
 	activePeers atomic.Int64
 	workers     map[int]string
 	lastCleanup time.Time
@@ -76,6 +73,7 @@ type workerProc struct {
 	in        *ipcWriter
 	out       *ipcReader
 	done      chan struct{}
+	waitErr   error
 	once      sync.Once
 	stderrMu  sync.Mutex
 	stderrBuf []byte
@@ -130,8 +128,9 @@ func (m *Manager) startWorker(extraFD *os.File, label string, preview *os.File, 
 	}
 	m.trackWorker(cmd.Process.Pid, label)
 	go func() {
-		if err := cmd.Wait(); err != nil {
-			_, _ = fmt.Fprintf(wp, "\n%v", err)
+		wp.waitErr = cmd.Wait()
+		if wp.waitErr != nil {
+			_, _ = fmt.Fprintf(wp, "\n%v", wp.waitErr)
 		}
 		m.trackWorker(cmd.Process.Pid, "")
 		close(wp.done)
@@ -155,8 +154,12 @@ func (w *workerProc) stderrTail() string {
 	return strings.TrimSpace(string(w.stderrBuf))
 }
 
+func workerEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (w *workerProc) exitError(err error) error {
-	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	if !workerEOF(err) {
 		return err
 	}
 	// Wait briefly for stderr pipe to flush if the worker just crashed.
@@ -180,53 +183,52 @@ func (w *workerProc) close() {
 	})
 }
 
-func (m *Manager) ProbeContext(ctx context.Context, softwareOnly bool) ([3]Options, error) {
-	key := probeReq{SoftwareOnly: softwareOnly}
-	m.probeCache.Lock()
-	if opts, ok := m.probeCache.items[key]; ok {
-		m.probeCache.Unlock()
-		return opts, nil
-	}
-	m.probeCache.Unlock()
+func (m *Manager) ProbeContext(ctx context.Context, softwareOnly bool) (CodecOptions, error) {
+	return m.probes.probe(ctx, softwareOnly, m.runProbe)
+}
 
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
+func (m *Manager) runProbe(ctx context.Context, group string, ready func()) (probeResp, error) {
 	wp, err := m.spawnWorker(nil, "probe")
 	if err != nil {
-		return [3]Options{}, err
+		return probeResp{}, err
 	}
 	defer wp.close()
+	stop := context.AfterFunc(ctx, func() { _ = wp.cmd.Process.Kill() })
+	defer stop()
 
-	stopWatch := context.AfterFunc(ctx, wp.close)
-	defer stopWatch()
-
-	if err := wp.in.sendJSON(msgProbeReq, key); err != nil {
-		return [3]Options{}, err
+	if err := wp.in.sendJSON(msgProbeReq, probeReq{Group: group}); err != nil {
+		return probeResp{}, err
 	}
-	if kind, payload, err := wp.out.recv(); err != nil {
+	kind, payload, err := wp.out.recv()
+	started := group != "" && kind == msgProbeReady && err == nil
+	if started {
+		ready()
+		kind, payload, err = wp.out.recv()
+	}
+	if err != nil {
 		if ctx.Err() != nil {
-			return [3]Options{}, ctx.Err()
+			return probeResp{}, ctx.Err()
 		}
-		return [3]Options{}, wp.exitError(err)
-	} else {
-		if kind != msgProbeResp {
-			return [3]Options{}, fmt.Errorf("unexpected probe response kind %d", kind)
+		// Only cache an abnormal exit after the engine entered the driver probe.
+		if started && workerEOF(err) {
+			wp.close()
+			if wp.waitErr != nil {
+				return probeResp{}, wp.waitErr
+			}
 		}
-		var resp probeResp
-		if err := json.Unmarshal(payload, &resp); err != nil {
-			return [3]Options{}, err
-		}
-		if resp.Err != "" {
-			return [3]Options{}, errors.New(resp.Err)
-		}
-		m.probeCache.Lock()
-		if m.probeCache.items == nil {
-			m.probeCache.items = make(map[probeReq][3]Options)
-		}
-		m.probeCache.items[key] = resp.Options
-		m.probeCache.Unlock()
-		return resp.Options, nil
+		return probeResp{}, wp.exitError(err)
 	}
+	if kind != msgProbeResp {
+		return probeResp{}, fmt.Errorf("unexpected probe response kind %d", kind)
+	}
+	var resp probeResp
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		return probeResp{}, err
+	}
+	if resp.Err != "" {
+		return probeResp{}, errors.New(resp.Err)
+	}
+	return resp, nil
 }
 
 // AudioApps enumerates capturable applications inside a short-lived worker subprocess

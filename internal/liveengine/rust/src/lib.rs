@@ -74,8 +74,8 @@ impl Engine for LiveEngine {
         Ok(())
     }
 
-    fn probe_codecs(&self, software_only: bool) -> Result<CodecInventory, Error> {
-        Ok(ffmpeg::probe_codecs(software_only))
+    fn probe_codecs(&self, group: String) -> Result<CodecInventory, Error> {
+        Ok(ffmpeg::probe_codecs(&group))
     }
 
     fn audio_apps(&self, exclude_pid: u32) -> Result<Vec<AudioApp>, Error> {

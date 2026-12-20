@@ -194,6 +194,8 @@
   "deny": "拒绝",
   "details": "详细信息",
   "deviceProbe": "编解码器探测",
+  "deviceProbeExited": "编解码器探测进程异常退出",
+  "deviceProbeTimeout": "编解码器探测超时",
   "deviceUnavailable": "{name} (当前不可用)",
   "deviceVolume": "{device}音量",
   "directHint": "直连的观众可能看到你的 IP 地址",

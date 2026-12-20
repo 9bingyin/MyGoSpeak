@@ -14,9 +14,9 @@
 let
   inherit (stdenv.hostPlatform) isLinux isWindows isDarwin;
   linux = callPackage ./linux-compat.nix { };
-  withExternalCodecs = isLinux || isWindows;
+  withGPLCodecs = isLinux || isWindows;
   codecs = if isLinux then linux else { inherit x264 dav1d; };
-  licenseFile = if withExternalCodecs then "COPYING.GPLv3" else "COPYING.LGPLv2.1";
+  licenseFile = if withGPLCodecs then "COPYING.GPLv3" else "COPYING.LGPLv2.1";
   sources = builtins.readFile ../internal/desktop/licenses/SOURCES;
   revisions = [
     ffmpeg-headless.src.rev
@@ -38,7 +38,7 @@ let
         libva-minimal
         ;
     }
-    // lib.optionalAttrs withExternalCodecs {
+    // lib.optionalAttrs withGPLCodecs {
       # Liveengine only sends 8-bit I420 or NV12 to the encoder.
       x264 = (codecs.x264.override { enableShared = false; }).overrideAttrs (prev: {
         configureFlags = prev.configureFlags ++ [
@@ -49,6 +49,8 @@ let
         ];
         makeFlags = [ "install-lib-static" ];
       });
+    }
+    // {
       dav1d = codecs.dav1d.overrideAttrs (prev: {
         mesonFlags = prev.mesonFlags ++ [
           "-Ddefault_library=static"
@@ -56,16 +58,14 @@ let
           "-Denable_tests=false"
         ];
       });
-    }
-    // {
       withHeadlessDeps = false;
-      withGPL = withExternalCodecs;
-      withVersion3 = withExternalCodecs;
+      withGPL = withGPLCodecs;
+      withVersion3 = withGPLCodecs;
       buildAvcodec = true;
       buildAvutil = true;
       buildSwscale = true;
-      withX264 = withExternalCodecs;
-      withDav1d = withExternalCodecs;
+      withX264 = withGPLCodecs;
+      withDav1d = true;
       withNvcodec = isLinux || isWindows;
       withNvenc = isLinux || isWindows;
       withVaapi = isLinux;
@@ -86,7 +86,7 @@ let
       prev.configureFlags
       ++ [
         "--disable-everything"
-        "--enable-decoder=h264,hevc,av1,mjpeg"
+        "--enable-decoder=h264,hevc,av1,libdav1d,vp8,vp9,mjpeg"
         "--enable-parser=h264,hevc,av1"
         "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,dump_extradata"
       ]
@@ -97,17 +97,15 @@ let
         "--extra-libs=-lc++ -lm -lpthread"
         # Only build-time executables link the sandbox's newer libdrm/libva against Zig's libc stubs.
         "--extra-ldexeflags=-Wl,--allow-shlib-undefined"
-        "--enable-decoder=libdav1d"
         "--enable-encoder=libx264,libx265,libsvtav1,h264_vaapi,hevc_vaapi,av1_vaapi,h264_nvenc,hevc_nvenc,av1_nvenc"
-        "--enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi"
+        "--enable-hwaccel=h264_vaapi,hevc_vaapi,av1_vaapi,vp8_vaapi,vp9_vaapi"
       ]
       ++ lib.optionals isWindows [
         "--enable-d3d11va"
         "--enable-dxva2"
         "--enable-mediafoundation"
-        "--enable-decoder=libdav1d"
         "--enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf,h264_mf,hevc_mf,libx264"
-        "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,h264_dxva2,hevc_dxva2"
+        "--enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,h264_dxva2,hevc_dxva2,vp9_d3d11va,vp9_d3d11va2,vp9_dxva2"
       ]
       ++ lib.optional (isWindows && !stdenv.cc.isClang) "--extra-ldflags=-static-libgcc"
       ++ lib.optionals (isWindows && stdenv.cc.isClang) [
@@ -118,7 +116,7 @@ let
         "--disable-autodetect"
         "--enable-videotoolbox"
         "--enable-encoder=h264_videotoolbox,hevc_videotoolbox"
-        "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox"
+        "--enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox,vp9_videotoolbox"
       ];
     env =
       (prev.env or { })
@@ -128,6 +126,13 @@ let
     # Zig's glibc stubs expose the obsolete sysctl symbol without the header.
     postPatch =
       (prev.postPatch or "")
+      # VideoToolbox may silently decode HEVC in software. Leave software
+      # fallback to the normal FFmpeg decoder rather than advertising it as VT.
+      + lib.optionalString isDarwin ''
+        substituteInPlace libavcodec/videotoolbox.c \
+          --replace-fail 'avctx->codec_id == AV_CODEC_ID_HEVC
+                                || avctx->codec_id == AV_CODEC_ID_PRORES' 'avctx->codec_id == AV_CODEC_ID_PRORES'
+      ''
       + lib.optionalString isLinux ''
         substituteInPlace configure --replace-fail 'check_func  sysctl' 'check_func_headers sys/sysctl.h sysctl'
       '';
@@ -156,9 +161,7 @@ symlinkJoin {
   postBuild = ''
     # About embeds the licenses from the bundled sources.
     cmp ${libs.src}/${licenseFile} ${../internal/desktop/licenses + "/${licenseFile}"}
-    ${lib.optionalString withExternalCodecs ''
-      cmp ${codecs.dav1d.src}/COPYING ${../internal/desktop/licenses/dav1d-LICENSE.txt}
-    ''}
+    cmp ${codecs.dav1d.src}/COPYING ${../internal/desktop/licenses/dav1d-LICENSE.txt}
     dest="$out/share/mygospeak"
     mkdir -p "$dest"
   ''

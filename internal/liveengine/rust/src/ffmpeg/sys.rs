@@ -45,8 +45,15 @@ pub(super) struct LeYuvFrameMeta {
 unsafe extern "C" {
     pub(super) fn le_has_encoder(name: *const c_char) -> c_int;
     pub(super) fn le_has_decoder(name: *const c_char) -> c_int;
-    pub(super) fn le_has_hw_type(hw_name: *const c_char) -> c_int;
-    pub(super) fn le_probe_vaapi_available() -> c_int;
+    pub(super) fn le_has_hw_decoder(codec: *const c_char, group: *const c_char) -> c_int;
+    pub(super) fn le_probe_device(group: *const c_char) -> c_int;
+    pub(super) fn le_probe_encoder(codec: *const c_char, backend: *const c_char) -> c_int;
+    pub(super) fn le_probe_decoder(
+        codec: *const c_char,
+        backend: *const c_char,
+        data: *const u8,
+        size: usize,
+    ) -> c_int;
 
     pub(super) fn le_scaler_open() -> *mut LeScaler;
     pub(super) fn le_scaler_close(scaler: *mut LeScaler);

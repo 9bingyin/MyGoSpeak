@@ -1,143 +1,153 @@
-use super::sys::{le_has_decoder, le_has_encoder, le_has_hw_type, le_probe_vaapi_available};
-use crate::mygo::CodecInventory;
-use std::ffi::CString;
+use super::sys::{
+    le_has_decoder, le_has_encoder, le_has_hw_decoder, le_probe_decoder, le_probe_device,
+    le_probe_encoder,
+};
+use crate::mygo::{CodecInventory, HardwareGroup};
+use std::ffi::{CStr, CString};
 
-fn has_encoder(name: &str) -> bool {
-    let Ok(c) = CString::new(name) else {
-        return false;
-    };
-    // SAFETY: c is a valid NUL-terminated string.
-    unsafe { le_has_encoder(c.as_ptr()) != 0 }
+const GROUPS: &[&str] = &[
+    "nvenc",
+    "amf",
+    "qsv",
+    "mf",
+    "d3d11va",
+    "dxva2",
+    "videotoolbox",
+    "vaapi",
+];
+
+type Sample = (&'static CStr, &'static CStr, &'static [u8]);
+const H264: Sample = (c"H264", c"h264", include_bytes!("probe.h264"));
+const HEVC: Sample = (c"H265", c"hevc", include_bytes!("probe.hevc"));
+const AV1: Sample = (c"AV1", c"av1", include_bytes!("probe.obu"));
+const VP8: Sample = (c"VP8", c"vp8", include_bytes!("probe.vp8"));
+const VP9: Sample = (c"VP9", c"vp9", include_bytes!("probe.vp9"));
+
+fn software(
+    names: &[&str],
+    has: unsafe extern "C" fn(*const std::ffi::c_char) -> i32,
+) -> Vec<String> {
+    names
+        .iter()
+        .filter_map(|&name| {
+            let c = CString::new(name).ok()?;
+            // SAFETY: the lookup only reads the NUL-terminated name.
+            (unsafe { has(c.as_ptr()) } != 0).then(|| name.to_owned())
+        })
+        .collect()
 }
 
-fn has_decoder(name: &str) -> bool {
-    let Ok(c) = CString::new(name) else {
-        return false;
-    };
-    // SAFETY: c is a valid NUL-terminated string.
-    unsafe { le_has_decoder(c.as_ptr()) != 0 }
-}
-
-fn has_hw_type(name: &str) -> bool {
-    let Ok(c) = CString::new(name) else {
-        return false;
-    };
-    // SAFETY: c is a valid NUL-terminated string.
-    unsafe { le_has_hw_type(c.as_ptr()) != 0 }
-}
-
-pub fn probe_codecs(software_only: bool) -> CodecInventory {
-    let vaapi_ok = if cfg!(target_os = "linux") && !software_only {
-        // SAFETY: stateless probe into libavutil hwdevice.
-        unsafe { le_probe_vaapi_available() != 0 }
-    } else {
-        false
-    };
-
-    let push_enc = |out: &mut Vec<String>, names: &[&str]| {
-        for &n in names {
-            if n.ends_with("_vaapi") && !vaapi_ok {
+pub fn probe_codecs(group: &str) -> CodecInventory {
+    let enumerate = group.is_empty();
+    let mut inv = CodecInventory::default();
+    if enumerate {
+        inv.h264_encoders = software(&["libx264"], le_has_encoder);
+        inv.h265_encoders = software(&["libx265"], le_has_encoder);
+        inv.av1_encoders = software(&["libsvtav1", "libaom-av1"], le_has_encoder);
+        inv.h264_decoders = software(&["h264"], le_has_decoder);
+        inv.h265_decoders = software(&["hevc"], le_has_decoder);
+        // FFmpeg's native "av1" decoder requires a hardware acceleration context.
+        inv.av1_decoders = software(&["libdav1d"], le_has_decoder);
+        inv.vp8_decoders = software(&["vp8"], le_has_decoder);
+        inv.vp9_decoders = software(&["vp9"], le_has_decoder);
+    }
+    for &name in GROUPS {
+        if !enumerate && group != name {
+            continue;
+        }
+        let Ok(device) = CString::new(name) else {
+            continue;
+        };
+        // Encoder-only backends select their own adapter when opening the codec.
+        let uses_device = matches!(name, "d3d11va" | "dxva2" | "videotoolbox" | "vaapi");
+        // SAFETY: only the dedicated worker opens its device, using a static group name.
+        if !enumerate && uses_device && unsafe { le_probe_device(device.as_ptr()) } == 0 {
+            break;
+        }
+        let mut candidates = HardwareGroup::default();
+        for ((codec, base, sample), encoders, decoders) in [
+            (H264, Some(&mut inv.h264_encoders), &mut inv.h264_decoders),
+            (HEVC, Some(&mut inv.h265_encoders), &mut inv.h265_decoders),
+            (AV1, Some(&mut inv.av1_encoders), &mut inv.av1_decoders),
+            (VP8, None, &mut inv.vp8_decoders),
+            (VP9, None, &mut inv.vp9_decoders),
+        ] {
+            let backend = format!("{}_{name}", base.to_string_lossy());
+            let Ok(c) = CString::new(backend.as_str()) else {
                 continue;
-            }
-            if has_encoder(n) {
-                out.push(n.to_string());
+            };
+            // SAFETY: strings and the complete sample remain valid for these synchronous calls.
+            unsafe {
+                let encode = encoders.filter(|_| le_has_encoder(c.as_ptr()) != 0);
+                let decode = uses_device && le_has_hw_decoder(base.as_ptr(), device.as_ptr()) != 0;
+                if enumerate {
+                    if encode.is_some() {
+                        candidates
+                            .encoders
+                            .push(codec.to_string_lossy().into_owned());
+                    }
+                    if decode {
+                        candidates
+                            .decoders
+                            .push(codec.to_string_lossy().into_owned());
+                    }
+                    continue;
+                }
+                if let Some(encoders) =
+                    encode.filter(|_| le_probe_encoder(codec.as_ptr(), c.as_ptr()) != 0)
+                {
+                    encoders.push(backend.clone());
+                }
+                if decode
+                    && le_probe_decoder(codec.as_ptr(), c.as_ptr(), sample.as_ptr(), sample.len())
+                        != 0
+                {
+                    decoders.push(backend);
+                }
             }
         }
-    };
-
-    let push_hw_dec = |out: &mut Vec<String>, base_codec: &str, prefix: &str| {
-        if software_only || !has_decoder(base_codec) {
-            return;
+        if !candidates.encoders.is_empty() || !candidates.decoders.is_empty() {
+            inv.hardware_groups.push(HardwareGroup {
+                name: name.to_owned(),
+                ..candidates
+            });
         }
-        if cfg!(target_os = "windows") {
-            if has_hw_type("d3d11va") {
-                out.push(format!("{prefix}_d3d11va"));
-            }
-            if base_codec != "av1" && has_hw_type("dxva2") {
-                out.push(format!("{prefix}_dxva2"));
-            }
-        } else if cfg!(target_os = "macos") {
-            if has_hw_type("videotoolbox") {
-                out.push(format!("{prefix}_videotoolbox"));
-            }
-        } else if cfg!(target_os = "linux") && vaapi_ok {
-            out.push(format!("{prefix}_vaapi"));
-        }
-    };
-
-    let mut inv = CodecInventory {
-        h264_encoders: Vec::new(),
-        h264_decoders: Vec::new(),
-        h265_encoders: Vec::new(),
-        h265_decoders: Vec::new(),
-        av1_encoders: Vec::new(),
-        av1_decoders: Vec::new(),
-    };
-
-    // H.264
-    if !software_only {
-        push_enc(
-            &mut inv.h264_encoders,
-            &[
-                "h264_nvenc",
-                "h264_amf",
-                "h264_qsv",
-                "h264_mf",
-                "h264_videotoolbox",
-                "h264_vaapi",
-            ],
-        );
     }
-    push_enc(&mut inv.h264_encoders, &["libx264"]);
-
-    push_hw_dec(&mut inv.h264_decoders, "h264", "h264");
-    if has_decoder("h264") {
-        inv.h264_decoders.push("h264".to_string());
-    }
-
-    // H.265 / HEVC
-    if !software_only {
-        push_enc(
-            &mut inv.h265_encoders,
-            &[
-                "hevc_nvenc",
-                "hevc_amf",
-                "hevc_qsv",
-                "hevc_mf",
-                "hevc_videotoolbox",
-                "hevc_vaapi",
-            ],
-        );
-    }
-    push_enc(&mut inv.h265_encoders, &["libx265"]);
-
-    push_hw_dec(&mut inv.h265_decoders, "hevc", "hevc");
-    if has_decoder("hevc") {
-        inv.h265_decoders.push("hevc".to_string());
-    }
-
-    // AV1
-    if !software_only {
-        push_enc(
-            &mut inv.av1_encoders,
-            &[
-                "av1_nvenc",
-                "av1_amf",
-                "av1_qsv",
-                "av1_videotoolbox",
-                "av1_vaapi",
-            ],
-        );
-    }
-    push_enc(&mut inv.av1_encoders, &["libsvtav1", "libaom-av1"]);
-
-    push_hw_dec(&mut inv.av1_decoders, "av1", "av1");
-    if has_decoder("libdav1d") {
-        inv.av1_decoders.push("libdav1d".to_string());
-    }
-    if has_decoder("av1") {
-        inv.av1_decoders.push("av1".to_string());
-    }
-
     inv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{error::LiveError, ffmpeg::Decoder, mygo::VideoDecoderConfig};
+
+    #[test]
+    fn samples_decode_but_software_output_never_passes_a_hardware_probe() -> Result<(), LiveError> {
+        let inv = probe_codecs("");
+        let mut dst = vec![0; 256 * 144 * 3 / 2];
+        for ((codec, _, data), decoders) in [
+            (H264, inv.h264_decoders),
+            (HEVC, inv.h265_decoders),
+            (AV1, inv.av1_decoders),
+            (VP8, inv.vp8_decoders),
+            (VP9, inv.vp9_decoders),
+        ] {
+            for backend in decoders {
+                let decoder = Decoder::open(VideoDecoderConfig {
+                    codec: codec.to_string_lossy().into_owned(),
+                    backend: backend.clone(),
+                })?;
+                let out = decoder.decode(data, 0, &mut dst)?;
+                assert!(out.has_frame, "{backend}");
+                assert_eq!((out.width, out.height), (256, 144));
+                let name = CString::new(backend).map_err(|_| LiveError::Invalid("backend"))?;
+                // SAFETY: the C strings and keyframe live through the probe.
+                let accepted = unsafe {
+                    le_probe_decoder(codec.as_ptr(), name.as_ptr(), data.as_ptr(), data.len())
+                };
+                assert_eq!(accepted, 0);
+            }
+        }
+        Ok(())
+    }
 }

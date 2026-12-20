@@ -16,10 +16,13 @@ const (
 	H264 = "H264"
 	HEVC = "H265"
 	AV1  = "AV1"
+	VP8  = "VP8"
+	VP9  = "VP9"
 )
 
 var (
-	Codecs        = []string{H264, HEVC, AV1}
+	ReceiveCodecs = [...]string{H264, HEVC, AV1, VP8, VP9}
+	PublishCodecs = ReceiveCodecs[:3:3]
 	Heights       = []int{360, 480, 720, 1080, 1440, -1}
 	FrameRates    = []int{5, 30, 60}
 	AudioBitrates = []int{64, 96, 128, 192, 256, 320}
@@ -29,15 +32,17 @@ var (
 	}
 )
 
+type Backends [len(ReceiveCodecs)]struct{ Encoder, Decoder string }
+
 type Settings struct {
 	SoftwareOnly                        bool
-	Backends                            [3]struct{ Encoder, Decoder string }
+	Backends                            Backends
 	Codec                               string
 	Height, FPS, Kbps, AudioKbps, Limit int
 }
 
 func (s Settings) Normalized() Settings {
-	if !slices.Contains(Codecs, s.Codec) {
+	if !slices.Contains(PublishCodecs, s.Codec) {
 		s.Codec = H264
 	}
 	if !slices.Contains(Heights, s.Height) {
@@ -65,13 +70,20 @@ func (s Settings) Normalized() Settings {
 	return s
 }
 
-type Options struct{ Encoders, Decoders []string }
+type Options struct {
+	Encoders, Decoders     []string
+	EncoderErr, DecoderErr error `json:"-"`
+}
 
-func optionsFromInventory(inv liveengine.CodecInventory) [3]Options {
-	return [3]Options{
+type CodecOptions [len(ReceiveCodecs)]Options
+
+func optionsFromInventory(inv liveengine.CodecInventory) CodecOptions {
+	return CodecOptions{
 		{Encoders: inv.H264Encoders, Decoders: inv.H264Decoders},
 		{Encoders: inv.H265Encoders, Decoders: inv.H265Decoders},
 		{Encoders: inv.AV1Encoders, Decoders: inv.AV1Decoders},
+		{Decoders: inv.VP8Decoders},
+		{Decoders: inv.VP9Decoders},
 	}
 }
 

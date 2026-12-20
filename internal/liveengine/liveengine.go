@@ -9,14 +9,24 @@ import (
 	"github.com/egoist/mygo/native"
 )
 
-// CodecInventory lists available encoders and decoders for H.264, HEVC, and AV1.
+// HardwareGroup lists the codecs a compiled backend can probe.
+type HardwareGroup struct {
+	Name     string
+	Encoders []string
+	Decoders []string
+}
+
+// CodecInventory lists broadcast encoders and playback decoders.
 type CodecInventory struct {
-	H264Encoders []string
-	H264Decoders []string
-	H265Encoders []string
-	H265Decoders []string
-	AV1Encoders  []string
-	AV1Decoders  []string
+	HardwareGroups []HardwareGroup
+	H264Encoders   []string
+	H264Decoders   []string
+	H265Encoders   []string
+	H265Decoders   []string
+	AV1Encoders    []string
+	AV1Decoders    []string
+	VP8Decoders    []string
+	VP9Decoders    []string
 }
 
 // VideoEncoderConfig configures a video encoder instance.
@@ -139,7 +149,7 @@ type VideoEncoder interface {
 	Drain(out *native.Buffer) (EncodedBatch, error)
 }
 
-// VideoDecoder decodes Annex-B H.264/HEVC or AV1 OBU access units into a shared YUV buffer.
+// VideoDecoder decodes Annex-B H.264/HEVC, AV1 OBU, VP8 or VP9 access units into a shared YUV buffer.
 type VideoDecoder interface {
 	io.Closer
 	// Decode submits an encoded access unit in src and writes the first decoded frame into dst.
@@ -166,7 +176,8 @@ type LiveAudio interface {
 //mygo:native
 type Engine interface {
 	io.Closer
-	ProbeCodecs(softwareOnly bool) (CodecInventory, error)
+	// An empty group enumerates software codecs and compiled hardware groups without opening devices.
+	ProbeCodecs(group string) (CodecInventory, error)
 	AudioApps(excludePID uint32) ([]AudioApp, error)
 	OpenVideoEncoder(cfg VideoEncoderConfig) (VideoEncoder, error)
 	OpenVideoDecoder(cfg VideoDecoderConfig) (VideoDecoder, error)

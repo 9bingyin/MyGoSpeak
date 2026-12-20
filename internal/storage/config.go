@@ -101,6 +101,8 @@ type LiveBackends struct {
 	H264 CodecBackend `json:"h264"`
 	H265 CodecBackend `json:"h265"`
 	AV1  CodecBackend `json:"av1"`
+	VP8  CodecBackend `json:"vp8,omitzero"`
+	VP9  CodecBackend `json:"vp9,omitzero"`
 }
 
 type LiveConfig struct {

@@ -194,6 +194,8 @@
   "deny": "Deny",
   "details": "Details",
   "deviceProbe": "Codec probe",
+  "deviceProbeExited": "Codec probe process exited unexpectedly",
+  "deviceProbeTimeout": "Codec probe timed out",
   "deviceUnavailable": "{name} (unavailable)",
   "deviceVolume": "{device} volume",
   "directHint": "Viewers who connect directly may see your IP address",

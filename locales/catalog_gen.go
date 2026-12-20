@@ -2362,6 +2362,30 @@ func (msgs Messages) DeviceProbe() string {
 	return Catalog.Format(msgs.locale, "deviceProbe", nil)
 }
 
+// DeviceProbeExited says "编解码器探测进程异常退出"
+// in the language the app shows.
+func DeviceProbeExited() string {
+	return Catalog.Say("deviceProbeExited", nil)
+}
+
+// DeviceProbeExited says "编解码器探测进程异常退出"
+// in the language of msgs.
+func (msgs Messages) DeviceProbeExited() string {
+	return Catalog.Format(msgs.locale, "deviceProbeExited", nil)
+}
+
+// DeviceProbeTimeout says "编解码器探测超时"
+// in the language the app shows.
+func DeviceProbeTimeout() string {
+	return Catalog.Say("deviceProbeTimeout", nil)
+}
+
+// DeviceProbeTimeout says "编解码器探测超时"
+// in the language of msgs.
+func (msgs Messages) DeviceProbeTimeout() string {
+	return Catalog.Format(msgs.locale, "deviceProbeTimeout", nil)
+}
+
 // DeviceUnavailable says "{name} (当前不可用)"
 // in the language the app shows.
 func DeviceUnavailable(name string) string {

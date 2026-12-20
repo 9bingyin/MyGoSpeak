@@ -856,10 +856,12 @@ func liveFromConfig(c storage.LiveConfig) live.Settings {
 	}
 	return live.Settings{
 		SoftwareOnly: c.SoftwareOnly,
-		Backends: [3]struct{ Encoder, Decoder string }{
+		Backends: live.Backends{
 			{Encoder: c.Backends.H264.Encoder, Decoder: c.Backends.H264.Decoder},
 			{Encoder: c.Backends.H265.Encoder, Decoder: c.Backends.H265.Decoder},
 			{Encoder: c.Backends.AV1.Encoder, Decoder: c.Backends.AV1.Decoder},
+			{Decoder: c.Backends.VP8.Decoder},
+			{Decoder: c.Backends.VP9.Decoder},
 		},
 		Codec:     codec,
 		Height:    c.Height,
@@ -891,6 +893,8 @@ func liveToConfig(s live.Settings) storage.LiveConfig {
 			H264: storage.CodecBackend{Encoder: s.Backends[0].Encoder, Decoder: s.Backends[0].Decoder},
 			H265: storage.CodecBackend{Encoder: s.Backends[1].Encoder, Decoder: s.Backends[1].Decoder},
 			AV1:  storage.CodecBackend{Encoder: s.Backends[2].Encoder, Decoder: s.Backends[2].Decoder},
+			VP8:  storage.CodecBackend{Decoder: s.Backends[3].Decoder},
+			VP9:  storage.CodecBackend{Decoder: s.Backends[4].Decoder},
 		},
 	}
 }

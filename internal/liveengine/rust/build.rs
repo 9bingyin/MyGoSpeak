@@ -43,6 +43,7 @@ fn main() {
         ff_build.define("LIVEENGINE_OS_LINUX", "1");
     } else if target_os == "macos" {
         ff_build.define("LIVEENGINE_OS_MACOS", "1");
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
     }
 
     ff_build.compile("liveengine_ffmpeg_shim");

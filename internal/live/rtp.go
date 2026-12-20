@@ -8,6 +8,7 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/rtp/codecs/av1/obu"
+	"github.com/pion/rtp/codecs/vp9"
 )
 
 const (
@@ -127,6 +128,7 @@ type videoReassembler struct {
 	ticks                    int64
 	lastTS                   uint32
 	frameTS                  uint32
+	vp9SID                   uint8
 	frameStarted             time.Time
 	frameBytes, framePackets int
 	discard                  bool
@@ -149,6 +151,10 @@ func (r *videoReassembler) beginFrame(ts uint32, now time.Time) {
 		r.depacketizer = &codecs.H265Depacketizer{}
 	case AV1:
 		r.depacketizer = &codecs.AV1Depacketizer{}
+	case VP8:
+		r.depacketizer = &codecs.VP8Packet{}
+	case VP9:
+		r.depacketizer = &codecs.VP9Packet{}
 	default:
 		r.depacketizer = &codecs.H264Packet{}
 	}
@@ -219,7 +225,7 @@ func (r *videoReassembler) push(pkt *rtp.Packet, now time.Time) (frames []assemb
 
 		p := entry.pkt
 		if r.frameStarted.IsZero() || p.Timestamp != r.frameTS {
-			if !r.frameStarted.IsZero() {
+			if !r.frameStarted.IsZero() && !r.discard {
 				r.needKey, requestPLI = true, true
 			}
 			r.beginFrame(p.Timestamp, now)
@@ -234,21 +240,47 @@ func (r *videoReassembler) push(pkt *rtp.Packet, now time.Time) (frames []assemb
 			requestPLI = true
 			continue
 		}
+		if vp, ok := r.depacketizer.(*codecs.VP9Packet); ok {
+			// Pion appends references and scalability metadata on each Unmarshal.
+			*vp = codecs.VP9Packet{}
+		}
 		chunk, err := r.depacketizer.Unmarshal(p.Payload)
 		if err != nil || len(r.frameData)+len(chunk) > maxFrameBytes {
 			r.dropFrame()
 			requestPLI = true
 			continue
 		}
-		if len(chunk) > 0 {
-			r.frameData = append(r.frameData, chunk...)
+		switch vp := r.depacketizer.(type) {
+		case *codecs.VP8Packet:
+			if r.framePackets == 1 && vp.PID != 0 {
+				r.dropFrame()
+				requestPLI = true
+				continue
+			}
+		case *codecs.VP9Packet:
+			// A forwarder may send only an independent nonzero spatial layer.
+			// Never concatenate layers sharing the same RTP timestamp.
+			if r.framePackets == 1 {
+				if vp.D {
+					r.dropFrame()
+					requestPLI = true
+					continue
+				}
+				r.vp9SID = vp.SID
+			}
+			if vp.SID != r.vp9SID {
+				chunk = nil
+			}
 		}
+		r.frameData = append(r.frameData, chunk...)
 		if p.Marker {
 			data, key := r.headers.prepare(r.codec, r.frameData)
-			if key {
+			if len(data) == 0 {
+				r.needKey = true
+			} else if key {
 				r.needKey = false
 			}
-			if r.needKey || len(data) == 0 {
+			if r.needKey {
 				requestPLI = true
 			} else {
 				r.ticks += int64(int32(p.Timestamp - r.lastTS))
@@ -270,8 +302,24 @@ type parameterSets struct {
 }
 
 func (sets *parameterSets) prepare(codec string, data []byte) ([]byte, bool) {
-	if codec == AV1 {
+	switch codec {
+	case AV1:
 		return sets.prepareAV1(data)
+	case VP8:
+		if len(data) < 3 {
+			return nil, false
+		}
+		key := data[0]&1 == 0
+		if key && (len(data) < 10 || !bytes.Equal(data[3:6], []byte{0x9d, 0x01, 0x2a})) {
+			return nil, false
+		}
+		return data, key
+	case VP9:
+		var h vp9.Header
+		if h.Unmarshal(data) != nil {
+			return nil, false
+		}
+		return data, !h.ShowExistingFrame && !h.NonKeyFrame
 	}
 	count := 2
 	if codec == HEVC {

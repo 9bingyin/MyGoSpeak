@@ -8,6 +8,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -41,6 +42,18 @@ func TestNotifyFailureKeepsIndependentErrors(t *testing.T) {
 	flush()
 	if tt.HasText("ignored") || !tt.HasExactText(locales.ErrorDetail("failed", context.DeadlineExceeded.Error())) {
 		t.Fatalf("unexpected notifications: %v", tt.Texts())
+	}
+}
+
+func TestProbeErrorText(t *testing.T) {
+	crash := &exec.ExitError{}
+	err := errors.Join(errors.Join(context.DeadlineExceeded, crash), context.DeadlineExceeded)
+	if got, want := probeErrorText(err), locales.DeviceProbeTimeout()+"\n"+locales.DeviceProbeExited(); got != want {
+		t.Fatalf("probe errors: %q, want %q", got, want)
+	}
+	start := errors.New("engine unavailable")
+	if got := probeErrorText(start); got != locales.ErrorDetail(locales.ActionFailed(locales.DeviceProbe()), start.Error()) {
+		t.Fatalf("startup cause lost: %q", got)
 	}
 }
 
@@ -606,7 +619,7 @@ func TestWindowAboutPage(t *testing.T) {
 	}
 	for title, included := range map[string]bool{
 		"x264 · GPLv3":                       runtime.GOOS != "darwin",
-		"dav1d · BSD-2-Clause":               runtime.GOOS != "darwin",
+		"dav1d · BSD-2-Clause":               true,
 		"x265 · GPLv3":                       runtime.GOOS == "linux",
 		"SVT-AV1 · BSD-3-Clause-Clear / AOM": runtime.GOOS == "linux",
 	} {
@@ -2549,6 +2562,21 @@ func TestChatImageDraft(t *testing.T) {
 	wait()
 	if w.draftImage.Peek() != nil || w.composer.Text().Len() != 0 || len(svc.sentMessages) != 1 {
 		t.Fatal("retry did not send exactly once")
+	}
+}
+
+func TestLiveDecoderPreferencesRoundTrip(t *testing.T) {
+	cfg := storage.DefaultLiveConfig()
+	cfg.Codec = storage.CodecAV1
+	cfg.Backends = storage.LiveBackends{
+		H264: storage.CodecBackend{Encoder: "libx264", Decoder: "h264"},
+		H265: storage.CodecBackend{Decoder: "hevc"},
+		AV1:  storage.CodecBackend{Decoder: "libdav1d"},
+		VP8:  storage.CodecBackend{Decoder: "vp8"},
+		VP9:  storage.CodecBackend{Decoder: "vp9_vaapi"},
+	}
+	if got := liveToConfig(liveFromConfig(cfg)); got != cfg {
+		t.Fatalf("live config changed: %+v", got)
 	}
 }
 

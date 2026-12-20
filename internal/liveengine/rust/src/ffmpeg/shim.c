@@ -18,6 +18,10 @@
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
 
+#ifdef LIVEENGINE_OS_MACOS
+#include <VideoToolbox/VideoToolbox.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,30 +64,35 @@ int le_has_decoder(const char *name) {
     return avcodec_find_decoder_by_name(name) != NULL ? 1 : 0;
 }
 
-int le_has_hw_type(const char *hw_name) {
-    init_av_log_once();
-    if (!hw_name || !hw_name[0]) return 0;
-    return av_hwdevice_find_type_by_name(hw_name) != AV_HWDEVICE_TYPE_NONE ? 1 : 0;
+static enum AVPixelFormat hw_format(const AVCodec *codec, enum AVHWDeviceType type) {
+    if (!codec || type == AV_HWDEVICE_TYPE_NONE) return AV_PIX_FMT_NONE;
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg) return AV_PIX_FMT_NONE;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == type)
+            return cfg->pix_fmt;
+    }
 }
 
-int le_probe_vaapi_available(void) {
-#ifdef LIVEENGINE_OS_LINUX
+int le_has_hw_decoder(const char *codec, const char *group) {
+    return hw_format(avcodec_find_decoder_by_name(codec), av_hwdevice_find_type_by_name(group)) != AV_PIX_FMT_NONE;
+}
+
+static int create_device(AVBufferRef **dev, enum AVHWDeviceType type) {
+    int ret = av_hwdevice_ctx_create(dev, type, NULL, NULL, 0);
+    if (ret < 0 && type == AV_HWDEVICE_TYPE_VAAPI)
+        ret = av_hwdevice_ctx_create(dev, type, "/dev/dri/renderD128", NULL, 0);
+    return ret;
+}
+
+int le_probe_device(const char *group) {
     init_av_log_once();
-    enum AVHWDeviceType type = av_hwdevice_find_type_by_name("vaapi");
+    enum AVHWDeviceType type = av_hwdevice_find_type_by_name(group);
     if (type == AV_HWDEVICE_TYPE_NONE) return 0;
     AVBufferRef *dev = NULL;
-    int ret = av_hwdevice_ctx_create(&dev, type, NULL, NULL, 0);
-    if (ret < 0 || !dev) {
-        ret = av_hwdevice_ctx_create(&dev, type, "/dev/dri/renderD128", NULL, 0);
-    }
-    if (ret >= 0 && dev) {
-        av_buffer_unref(&dev);
-        return 1;
-    }
-    return 0;
-#else
-    return 0;
-#endif
+    int ret = create_device(&dev, type);
+    av_buffer_unref(&dev);
+    return ret >= 0;
 }
 
 /* ---------------- Cached BGRA -> I420 Scaler ---------------- */
@@ -431,10 +440,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
     if (enc->use_vaapi) {
         enc->sw_fmt = AV_PIX_FMT_NV12;
         enc->ctx->pix_fmt = AV_PIX_FMT_VAAPI;
-        int ret = av_hwdevice_ctx_create(&enc->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, NULL, NULL, 0);
-        if (ret < 0) {
-            ret = av_hwdevice_ctx_create(&enc->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI, "/dev/dri/renderD128", NULL, 0);
-        }
+        int ret = create_device(&enc->hw_device_ctx, AV_HWDEVICE_TYPE_VAAPI);
         if (ret < 0) {
             set_av_err(err_buf, err_cap, "vaapi hwdevice init failed", ret);
             encoder_destroy_ctx(enc);
@@ -521,7 +527,10 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
             av_opt_set(enc->ctx->priv_data, "header_insertion_mode", mode, 0);
         }
     } else if (strstr(enc->backend, "_mf")) {
-        av_opt_set_int(enc->ctx->priv_data, "hw_encoding", mf_hw, 0);
+        if (av_opt_set_int(enc->ctx->priv_data, "hw_encoding", mf_hw, 0) < 0 && mf_hw) {
+            encoder_destroy_ctx(enc);
+            return -1;
+        }
         av_opt_set(enc->ctx->priv_data, "rate_control", "cbr", 0);
         av_opt_set(enc->ctx->priv_data, "scenario", "live_streaming", 0);
     } else if (strstr(enc->backend, "_qsv")) {
@@ -700,6 +709,24 @@ static int encoder_append_pending(LeEncoder *enc, const uint8_t *data, size_t le
     return 0;
 }
 
+static int encoder_receive_packet(LeEncoder *enc, char *err_buf, size_t err_cap) {
+    int ret = avcodec_receive_packet(enc->ctx, enc->pkt);
+    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) return 0;
+    if (ret < 0) {
+        set_av_err(err_buf, err_cap, "avcodec_receive_packet failed", ret);
+        return -1;
+    }
+    if (enc->filter) {
+        ret = av_bsf_send_packet(enc->filter, enc->pkt);
+        if (ret >= 0) ret = av_bsf_receive_packet(enc->filter, enc->pkt);
+        if (ret < 0) {
+            set_av_err(err_buf, err_cap, "filter encoded packet", ret);
+            return -1;
+        }
+    }
+    return 1;
+}
+
 static int encoder_drain(
     LeEncoder *enc,
     int64_t pts_us,
@@ -755,26 +782,12 @@ static int encoder_drain(
     size_t written = 0;
     int overflow = 0;
     while (1) {
-        av_packet_unref(enc->pkt);
-        ret = avcodec_receive_packet(enc->ctx, enc->pkt);
-        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) {
-            break;
-        }
+        ret = encoder_receive_packet(enc, err_buf, err_cap);
+        if (ret == 0) break;
         if (ret < 0) {
             enc->metas_count = 0;
             enc->pending_len = 0;
-            set_av_err(err_buf, err_cap, "avcodec_receive_packet failed", ret);
             return -1;
-        }
-        if (enc->filter) {
-            ret = av_bsf_send_packet(enc->filter, enc->pkt);
-            if (ret >= 0) ret = av_bsf_receive_packet(enc->filter, enc->pkt);
-            if (ret < 0) {
-                enc->metas_count = 0;
-                enc->pending_len = 0;
-                set_av_err(err_buf, err_cap, "filter encoded packet", ret);
-                return -1;
-            }
         }
         if (enc->metas_count == enc->metas_cap) {
             size_t next_cap = enc->metas_cap ? enc->metas_cap * 2 : 8;
@@ -829,6 +842,27 @@ static int encoder_drain(
     *out_metas = enc->metas;
     *out_count = enc->metas_count;
     return 0;
+}
+
+int le_probe_encoder(const char *codec, const char *backend) {
+    LeEncoder *enc = le_encoder_open(codec, backend, 0, 0, 30, 1000, NULL, 0);
+    if (!enc) return 0;
+    int ok = 0;
+    // Do not retry with the software MFT on a hardware probe.
+    if (encoder_try_init_ctx(enc, 256, 144, 1, NULL, NULL, 0) < 0) goto done;
+    AVFrame *frame = enc->sw_frame;
+    ptrdiff_t strides[4] = { frame->linesize[0], frame->linesize[1], frame->linesize[2], 0 };
+    if (av_image_fill_black(frame->data, strides, enc->sw_fmt, AVCOL_RANGE_MPEG, 256, 144) < 0) goto done;
+
+    const LePacketMeta *metas;
+    size_t count, bytes;
+    if (encoder_drain(enc, 0, 1, NULL, 0, &metas, &count, &bytes, NULL, 0) < 0) goto done;
+    ok = bytes > 0;
+    if (!ok && avcodec_send_frame(enc->ctx, NULL) == 0)
+        ok = encoder_receive_packet(enc, NULL, 0) > 0 && enc->pkt->size > 0;
+done:
+    le_encoder_close(enc);
+    return ok;
 }
 
 int le_encoder_drain_into(
@@ -1012,8 +1046,8 @@ int le_encoder_encode_d3d11_into(
 
 struct LeDecoder {
     AVCodecContext *ctx;
-    AVBufferRef *hw_device_ctx;
     enum AVPixelFormat hw_pix_fmt;
+    int require_hw;
     AVFrame *frame;
     AVFrame *sw_frame;
     AVPacket *pkt;
@@ -1036,6 +1070,7 @@ static enum AVPixelFormat get_hw_format(AVCodecContext *ctx, const enum AVPixelF
         for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++) {
             if (*p == dec->hw_pix_fmt) return *p;
         }
+        if (dec->require_hw) return AV_PIX_FMT_NONE;
     }
     return pix_fmts[0];
 }
@@ -1045,6 +1080,8 @@ static enum AVCodecID codec_id_from_name(const char *codec) {
     if (strcmp(codec, "H264") == 0) return AV_CODEC_ID_H264;
     if (strcmp(codec, "H265") == 0) return AV_CODEC_ID_HEVC;
     if (strcmp(codec, "AV1") == 0) return AV_CODEC_ID_AV1;
+    if (strcmp(codec, "VP8") == 0) return AV_CODEC_ID_VP8;
+    if (strcmp(codec, "VP9") == 0) return AV_CODEC_ID_VP9;
     return AV_CODEC_ID_NONE;
 }
 
@@ -1075,7 +1112,10 @@ LeDecoder *le_decoder_open(
 
     if (!codec) {
         enum AVCodecID cid = codec_id_from_name(codec_name);
-        if (cid == AV_CODEC_ID_AV1 && !hw_type_name) {
+        if (hw_type_name) {
+            // The default AV1 decoder may be libdav1d, which has no hardware configs.
+            codec = avcodec_find_decoder_by_name(avcodec_get_name(cid));
+        } else if (cid == AV_CODEC_ID_AV1) {
             codec = avcodec_find_decoder_by_name("libdav1d");
         }
         if (!codec) codec = avcodec_find_decoder(cid);
@@ -1104,29 +1144,18 @@ LeDecoder *le_decoder_open(
             le_decoder_close(dec);
             return NULL;
         }
-        for (int i = 0;; i++) {
-            const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
-            if (!cfg) break;
-            if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == type) {
-                dec->hw_pix_fmt = cfg->pix_fmt;
-                break;
-            }
-        }
+        dec->hw_pix_fmt = hw_format(codec, type);
         if (dec->hw_pix_fmt == AV_PIX_FMT_NONE) {
             set_err(err_buf, err_cap, "decoder does not support requested hwaccel");
             le_decoder_close(dec);
             return NULL;
         }
-        int ret = av_hwdevice_ctx_create(&dec->hw_device_ctx, type, NULL, NULL, 0);
-        if (ret < 0 && strcmp(hw_type_name, "vaapi") == 0) {
-            ret = av_hwdevice_ctx_create(&dec->hw_device_ctx, type, "/dev/dri/renderD128", NULL, 0);
-        }
+        int ret = create_device(&dec->ctx->hw_device_ctx, type);
         if (ret < 0) {
             set_av_err(err_buf, err_cap, "hwdevice init failed", ret);
             le_decoder_close(dec);
             return NULL;
         }
-        dec->ctx->hw_device_ctx = av_buffer_ref(dec->hw_device_ctx);
         dec->ctx->opaque = dec;
         dec->ctx->get_format = get_hw_format;
     }
@@ -1157,7 +1186,6 @@ void le_decoder_close(LeDecoder *dec) {
     if (dec->sw_frame) av_frame_free(&dec->sw_frame);
     if (dec->pkt) av_packet_free(&dec->pkt);
     if (dec->ctx) avcodec_free_context(&dec->ctx);
-    if (dec->hw_device_ctx) av_buffer_unref(&dec->hw_device_ctx);
     av_free(dec->in_buf);
     free(dec);
 }
@@ -1331,6 +1359,24 @@ int le_decoder_decode_into(
     }
     dec->pending_pts_us = pts_us;
     return decoder_receive_next(dec, pts_us, dst, dst_cap, out, err_buf, err_cap);
+}
+
+int le_probe_decoder(const char *codec, const char *backend, const uint8_t *data, size_t size) {
+#ifdef LIVEENGINE_OS_MACOS
+    // VideoToolbox permits software HEVC even with a hardware pixel format.
+    if (!strcmp(codec, "H265") && !VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) return 0;
+#endif
+    LeDecoder *dec = le_decoder_open(codec, backend, NULL, 0);
+    if (!dec) return 0;
+    dec->require_hw = 1;
+    // A zero-sized destination keeps the transferred frame in pending_src.
+    LeYuvFrameMeta out;
+    int ret = le_decoder_decode_into(dec, data, size, 0, NULL, 0, &out, NULL, 0);
+    if (ret == 0 && avcodec_send_packet(dec->ctx, NULL) == 0)
+        ret = decoder_receive_next(dec, 0, NULL, 0, &out, NULL, 0);
+    int ok = ret == 2 && dec->pending_src == dec->sw_frame && out.width == 256 && out.height == 144;
+    le_decoder_close(dec);
+    return ok;
 }
 
 int le_decoder_drain_into(

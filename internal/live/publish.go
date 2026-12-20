@@ -36,12 +36,15 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	if err != nil {
 		return err
 	}
-	i := slices.Index(Codecs, c.Codec)
+	i := slices.Index(PublishCodecs, c.Codec)
 	if i < 0 {
 		return ErrUnknownFormat
 	}
 	encoders := prefer(opts[i].Encoders, c.Backends[i].Encoder)
 	if len(encoders) == 0 {
+		if opts[i].EncoderErr != nil {
+			return opts[i].EncoderErr
+		}
 		return &CodecError{Codec: c.Codec, Decoder: false}
 	}
 	var fallbackEncoders []string

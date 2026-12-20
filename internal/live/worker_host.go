@@ -48,8 +48,8 @@ func runWorkerProbe(payload []byte, out *ipcWriter) {
 		_ = out.sendJSON(msgProbeResp, probeResp{Err: err.Error()})
 		return
 	}
-	opts, err := probeDirect(req.SoftwareOnly)
-	resp := probeResp{Options: opts}
+	inv, err := probeDirect(req.Group, out)
+	resp := probeResp{Options: optionsFromInventory(inv), Groups: inv.HardwareGroups}
 	if err != nil {
 		resp.Err = err.Error()
 	}
@@ -719,15 +719,16 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 }
 
-func probeDirect(softwareOnly bool) ([3]Options, error) {
+func probeDirect(group string, out *ipcWriter) (liveengine.CodecInventory, error) {
 	eng, err := liveengine.NewEngine()
 	if err != nil {
-		return [3]Options{}, err
+		return liveengine.CodecInventory{}, err
 	}
 	defer func() { _ = eng.Close() }()
-	inv, err := eng.ProbeCodecs(softwareOnly)
-	if err != nil {
-		return [3]Options{}, err
+	if group != "" {
+		if err := out.send(msgProbeReady); err != nil {
+			return liveengine.CodecInventory{}, err
+		}
 	}
-	return optionsFromInventory(inv), nil
+	return eng.ProbeCodecs(group)
 }

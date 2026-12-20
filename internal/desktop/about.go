@@ -259,13 +259,13 @@ func renderLicenses() {
 			})
 			licenseItem("DeepFilterNet · MIT", "https://github.com/Rikorose/DeepFilterNet", deepFilterLicense)
 			licenseItem("Opus · BSD-3-Clause", "https://opus-codec.org", opusLicense)
+			licenseItem("dav1d · BSD-2-Clause", "https://code.videolan.org/videolan/dav1d", dav1dLicense)
 			if runtime.GOOS == "darwin" {
 				licenseItem("FFmpeg · LGPLv2.1", "https://ffmpeg.org", lgpl21)
 				return
 			}
 			licenseItem("FFmpeg · GPLv3", "https://ffmpeg.org", gpl3)
 			licenseItem("x264 · GPLv3", "https://www.videolan.org/developers/x264.html", "Copyright (C) 2003-2025 x264 project\n\n"+gpl3)
-			licenseItem("dav1d · BSD-2-Clause", "https://code.videolan.org/videolan/dav1d", dav1dLicense)
 			if runtime.GOOS == "linux" {
 				licenseItem("x265 · GPLv3", "https://www.videolan.org/developers/x265.html", "Copyright (C) 2013-2020 MulticoreWare, Inc\n\n"+gpl3)
 				licenseItem("SVT-AV1 · BSD-3-Clause-Clear / AOM", "https://gitlab.com/AOMediaCodec/SVT-AV1", svtAV1License)

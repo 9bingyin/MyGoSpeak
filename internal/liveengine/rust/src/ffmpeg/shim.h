@@ -38,8 +38,10 @@ typedef struct LeYuvFrameMeta {
 
 int le_has_encoder(const char *name);
 int le_has_decoder(const char *name);
-int le_has_hw_type(const char *hw_name);
-int le_probe_vaapi_available(void);
+int le_has_hw_decoder(const char *codec, const char *group);
+int le_probe_device(const char *group);
+int le_probe_encoder(const char *codec, const char *backend);
+int le_probe_decoder(const char *codec, const char *backend, const uint8_t *data, size_t size);
 
 LeScaler *le_scaler_open(void);
 void le_scaler_close(LeScaler *scaler);

@@ -118,7 +118,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
 	choosing := ui.NewSignal(false)
-	loadLiveOptions(locales.FindingSources(), func(context.Context) ([]live.Source, error) {
+	loadLiveOptions(locales.FindingSources(), errorText, func(context.Context) ([]live.Source, error) {
 		return live.Sources(kind)
 	}, func(list []live.Source) {
 		if len(list) == 0 {
@@ -251,7 +251,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	heightLabels := streamLabels(live.Heights)
 	height := ui.NewSignal(max(0, slices.Index(live.Heights, settings.Height)))
 	fps := ui.NewSignal(slices.Index(live.FrameRates, settings.FPS))
-	codec := ui.NewSignal(slices.Index(live.Codecs, settings.Codec))
+	codec := ui.NewSignal(slices.Index(live.PublishCodecs, settings.Codec))
 	kbps := ui.NewSignal(float64(settings.Kbps))
 	audio := ui.NewSignal(max(0, slices.Index(live.AudioBitrates, settings.AudioKbps)))
 	limit := ui.NewSignal(float64(settings.Limit))
@@ -355,7 +355,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				w.notifyError(locales.CannotShareAudio(), err)
 				return
 			}
-			settings.Codec = live.Codecs[codec.Peek()]
+			settings.Codec = live.PublishCodecs[codec.Peek()]
 			settings.Height = live.Heights[height.Peek()]
 			settings.FPS = live.FrameRates[fps.Peek()]
 			settings.Kbps = int(kbps.Peek())
@@ -423,7 +423,7 @@ func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.Aud
 		var previous map[string]audioSource
 		var revision uint64
 		edited := false
-		refresh = loadLiveOptions(locales.FindingApps(), fetch, func(list []live.AudioApp) {
+		refresh = loadLiveOptions(locales.FindingApps(), errorText, fetch, func(list []live.AudioApp) {
 			revision++
 			current := revision
 			ui.OnCleanup(func() {

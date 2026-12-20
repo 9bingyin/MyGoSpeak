@@ -34,7 +34,7 @@ func BenchmarkConvertBGRAToI420_1080p(b *testing.B) {
 }
 
 func BenchmarkDecodeH264_720p(b *testing.B) {
-	opts, err := probeDirect(true)
+	opts, err := probeSoftware()
 	if err != nil || len(opts[0].Encoders) == 0 || len(opts[0].Decoders) == 0 {
 		b.Skipf("H.264 encoder/decoder unavailable: %v", err)
 	}

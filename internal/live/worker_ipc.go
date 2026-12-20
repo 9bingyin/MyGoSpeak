@@ -33,6 +33,7 @@ const (
 	msgLog
 	msgError
 	msgDone
+	msgProbeReady
 )
 
 const maxIPCMessageSize = 64 << 20
@@ -291,12 +292,13 @@ func decodeWatchPacketPayload(buf []byte) (assembledFrame, error) {
 }
 
 type probeReq struct {
-	SoftwareOnly bool `json:"software_only"`
+	Group string `json:"group"`
 }
 
 type probeResp struct {
-	Options [3]Options `json:"options"`
-	Err     string     `json:"err,omitempty"`
+	Groups  []liveengine.HardwareGroup `json:"groups,omitempty"`
+	Options CodecOptions               `json:"options"`
+	Err     string                     `json:"err,omitempty"`
 }
 
 type audioAppsReq struct {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
 	"mygospeak/internal/liveengine"
@@ -17,6 +18,14 @@ import (
 
 func TestMain(m *testing.M) {
 	if len(os.Args) == 2 && os.Args[1] == MediaWorkerArg {
+		if os.Getenv("MYGOSPEAK_TEST_PROBE_CRASH") == "1" {
+			if _, _, err := newIPCReader(os.Stdin).recv(); err != nil {
+				os.Exit(1)
+			}
+			_ = newIPCWriter(os.Stdout).send(msgProbeReady)
+			_, _ = os.Stdout.Write([]byte{msgProbeResp, 3, 0, 0, 0, '{'})
+			os.Exit(23)
+		}
 		RunMediaWorker()
 		return
 	}
@@ -39,13 +48,16 @@ func TestBroadcastDefaults(t *testing.T) {
 	}
 }
 
+func probeSoftware() (CodecOptions, error) {
+	inv, err := probeDirect("", nil)
+	return optionsFromInventory(inv), err
+}
+
 func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
-	// Clear cache to force a real subprocess probe.
 	m := new(Manager)
-
 	opts, err := m.ProbeContext(ctx, true)
 	if err != nil {
 		t.Fatalf("subprocess probe failed: %v", err)
@@ -74,11 +86,11 @@ func TestSoftwareVideoRoundTrip(t *testing.T) {
 
 func forEachSoftwareCodec(t *testing.T, test func(*testing.T, string, Options)) {
 	t.Helper()
-	opts, err := probeDirect(true)
+	opts, err := probeSoftware()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i, codec := range Codecs {
+	for i, codec := range PublishCodecs {
 		t.Run(codec, func(t *testing.T) {
 			if len(opts[i].Encoders) == 0 {
 				t.Skip("no software encoder")
@@ -319,7 +331,7 @@ func TestReadbackFailureKeepsEncoderForCPURecovery(t *testing.T) {
 }
 
 func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
-	opts, err := probeDirect(true)
+	opts, err := probeSoftware()
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
@@ -386,7 +398,7 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 }
 
 func TestH264KeyframeOnRequest(t *testing.T) {
-	opts, err := probeDirect(true)
+	opts, err := probeSoftware()
 	if err != nil || len(opts[0].Encoders) == 0 {
 		t.Skipf("H.264 encoder unavailable: %v", err)
 	}
@@ -451,6 +463,114 @@ func TestH264KeyframeOnRequest(t *testing.T) {
 	}
 	if keyframes < 2 {
 		t.Fatalf("got %d keyframes with forced request, want >= 2", keyframes)
+	}
+}
+
+func TestVPReceive(t *testing.T) {
+	opts, err := probeSoftware()
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng, err := liveengine.NewEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	for i, codec := range ReceiveCodecs {
+		if codec != VP8 && codec != VP9 {
+			continue
+		}
+		t.Run(codec, func(t *testing.T) {
+			if len(opts[i].Decoders) == 0 || len(opts[i].Encoders) != 0 || (Settings{Codec: codec}).Normalized().Codec == codec {
+				t.Fatalf("expected receive-only codec: %+v", opts[i])
+			}
+			sample, err := os.ReadFile("../liveengine/rust/src/ffmpeg/probe." + strings.ToLower(codec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pay rtp.Payloader = &codecs.VP8Payloader{EnablePictureID: true}
+			delta := []byte{0x10, 1, 0, 0}
+			if codec == VP9 {
+				pay = &codecs.VP9Payloader{}
+				delta = []byte{0x4c, 0x86}
+			}
+			r := newVideoReassembler(codec)
+			now := time.Now()
+			if frames, pli := r.push(&rtp.Packet{SequenceNumber: 1, Marker: true, Payload: delta}, now); len(frames) != 0 || !pli {
+				t.Fatal("accepted predicted frame before keyframe")
+			}
+			parts := pay.Payload(16, sample)
+			if len(parts) < 3 {
+				t.Fatal("expected fragmented keyframe")
+			}
+			var frames []assembledFrame
+			for j := range parts {
+				seq := j
+				if j < 2 {
+					seq = 1 - j
+				}
+				got, pli := r.push(&rtp.Packet{SequenceNumber: uint16(seq + 2), Timestamp: 3000, Marker: seq == len(parts)-1, Payload: parts[seq]}, now)
+				if pli {
+					t.Fatal("requested keyframe despite complete RTP frame")
+				}
+				frames = append(frames, got...)
+			}
+			if len(frames) != 1 || !frames[0].keyframe || !bytes.Equal(frames[0].data, sample) {
+				t.Fatalf("bad keyframe after RTP reassembly: %v", frames)
+			}
+			dec, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{Codec: codec, Backend: opts[i].Decoders[0]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = dec.Close() }()
+			in := native.NewBuffer(len(sample))
+			copy(in.Bytes(), frames[0].data)
+			out, err := dec.Decode(in, in.Len(), 0, native.NewBuffer(256*144*3/2))
+			if err != nil || !out.HasFrame || out.Width != 256 || out.Height != 144 {
+				t.Fatalf("decoded frame: %+v, %v", out, err)
+			}
+		})
+	}
+}
+
+func TestVP9SpatialLayers(t *testing.T) {
+	sample, err := os.ReadFile("../liveengine/rust/src/ffmpeg/probe.vp9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newVideoReassembler(VP9)
+	now := time.Now()
+	push := func(seq uint16, ts uint32, marker bool, payload []byte) ([]assembledFrame, bool) {
+		return r.push(&rtp.Packet{SequenceNumber: seq, Timestamp: ts, Marker: marker, Payload: payload}, now)
+	}
+	// SID 1 with D=1 cannot be decoded without the lower layer.
+	if got, pli := push(1, 1, true, append([]byte{0x2c, 3, 0}, sample...)); len(got) != 0 || !pli {
+		t.Fatal("accepted a dependent layer alone")
+	}
+	// An independent SID 1 may be the only layer forwarded. Repeat the
+	// scalability structure to check that Pion metadata stays packet-local.
+	for i := range 2 {
+		header := []byte{0x22, 2, 0, 0x28, 1, 0}
+		if i == 0 {
+			header[0] |= 0x08
+		}
+		if got, pli := push(uint16(2+i), 2, false, append(header, sample[i])); len(got) != 0 || pli {
+			t.Fatal("dropped independent spatial layer")
+		}
+		vp := r.depacketizer.(*codecs.VP9Packet)
+		if len(vp.PGTID) != 1 || len(vp.PGU) != 1 {
+			t.Fatal("scalability metadata accumulated across packets")
+		}
+	}
+	got, pli := push(4, 2, true, append([]byte{0x24, 2, 0}, sample[2:]...))
+	if pli || len(got) != 1 || !bytes.Equal(got[0].data, sample) {
+		t.Fatal("failed to reassemble independent SID 1")
+	}
+	push(5, 3, false, append([]byte{0x2c, 0, 0}, sample...))
+	got, pli = push(6, 3, true, append([]byte{0x2c, 3, 0}, sample...))
+	if pli || len(got) != 1 || !bytes.Equal(got[0].data, sample) {
+		t.Fatal("concatenated spatial layers or lost the base layer")
 	}
 }
 
@@ -853,7 +973,7 @@ func TestOpusPacketizerClockFollowsSamples(t *testing.T) {
 
 func TestTS6AnswerMatchesOfferVersion(t *testing.T) {
 	var log DebugLog
-	sender, err := log.connection([]string{AV1, H264})
+	sender, err := log.connection([]string{AV1, H264, VP9, VP8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -869,7 +989,7 @@ func TestTS6AnswerMatchesOfferVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	viewer, err := log.connection(Codecs)
+	viewer, err := log.connection(ReceiveCodecs[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -895,11 +1015,13 @@ func TestTS6AnswerMatchesOfferVersion(t *testing.T) {
 		if reply.Origin.SessionVersion != version || reply.Origin.SessionID != local.Origin.SessionID {
 			t.Fatalf("invalid TS6 answer for offer version %d", version)
 		}
-		if !strings.Contains(answer, "profile-level-id=640c1f") || !strings.Contains(answer, "AV1/90000") {
-			t.Fatal("expected both constrained high H.264 and AV1")
+		for _, want := range []string{"profile-level-id=640c1f", "AV1/90000", "VP8/90000", "VP9/90000", "profile-id=0", "profile-id=2"} {
+			if !strings.Contains(answer, want) {
+				t.Fatalf("missing %q in answer: %s", want, answer)
+			}
 		}
-		if strings.Count(answer, " rtx/90000") != 2 {
-			t.Fatal("missing RTX for AV1 or H.264")
+		if strings.Count(answer, " rtx/90000") != 5 {
+			t.Fatal("missing RTX for negotiated video codecs")
 		}
 	}
 }

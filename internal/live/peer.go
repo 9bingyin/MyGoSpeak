@@ -61,13 +61,26 @@ func (log DebugLog) connection(codecs []string) (*webrtc.PeerConnection, error) 
 	if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: opus, PayloadType: 111}, webrtc.RTPCodecTypeAudio); err != nil {
 		return nil, err
 	}
-	for i, codec := range codecs {
-		pt := webrtc.PayloadType(96 + i*2)
-		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: videoCodec(codec), PayloadType: pt}, webrtc.RTPCodecTypeVideo); err != nil {
-			return nil, err
+	pt := webrtc.PayloadType(96)
+	register := func(capability webrtc.RTPCodecCapability) error {
+		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: capability, PayloadType: pt}, webrtc.RTPCodecTypeVideo); err != nil {
+			return err
 		}
 		rtx := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeRTX, ClockRate: 90000, SDPFmtpLine: fmt.Sprintf("apt=%d", pt)}
-		if err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: rtx, PayloadType: pt + 1}, webrtc.RTPCodecTypeVideo); err != nil {
+		err := engine.RegisterCodec(webrtc.RTPCodecParameters{RTPCodecCapability: rtx, PayloadType: pt + 1}, webrtc.RTPCodecTypeVideo)
+		pt += 2
+		return err
+	}
+	for _, codec := range codecs {
+		capability := videoCodec(codec)
+		if codec == VP9 {
+			capability.SDPFmtpLine = "profile-id=0"
+			if err := register(capability); err != nil {
+				return nil, err
+			}
+			capability.SDPFmtpLine = "profile-id=2"
+		}
+		if err := register(capability); err != nil {
 			return nil, err
 		}
 	}
@@ -307,13 +320,18 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 	}
 	var codecs []string
 	decoders := map[string][]string{}
-	for i, c := range Codecs {
+	for i, c := range ReceiveCodecs {
 		if len(opts[i].Decoders) > 0 {
 			codecs = append(codecs, c)
 			decoders[c] = prefer(opts[i].Decoders, settings.Backends[i].Decoder)
 		}
 	}
 	if len(codecs) == 0 {
+		for _, o := range opts {
+			if o.DecoderErr != nil {
+				return o.DecoderErr
+			}
+		}
 		return ErrNoDecoder
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
