@@ -23,52 +23,22 @@ import (
 	"mygospeak/locales"
 )
 
-var chatLink = regexp.MustCompile(`(?i)\[url(?:=([^\]\s]+))?\]([^\[]+)\[/url\]|(?:https?://|www\.)[^\s<>"\[\]，。！？、；：”’]+`)
+func chatURL(target string) string {
+	target = strings.TrimSpace(target)
+	if strings.HasPrefix(strings.ToLower(target), "www.") {
+		target = "https://" + target
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return ""
+	}
+	return u.String()
+}
 
-func renderChatText(text string) {
-	if text == "" {
-		return
+func openChatLink(target string) {
+	if link := chatURL(target); link != "" {
+		ui.Current().OpenURL(link)
 	}
-	matches := chatLink.FindAllStringSubmatchIndex(text, -1)
-	if len(matches) == 0 {
-		ui.Text(text).Selectable().Style(s.FontSize(13), s.LineHeight(1.45))
-		return
-	}
-	ui.RichText(func() {
-		cursor := 0
-		for _, m := range matches {
-			label := text[m[0]:m[1]]
-			end := m[1]
-			if m[4] >= 0 {
-				label = text[m[4]:m[5]]
-			} else {
-				label = strings.TrimRight(label, ".,;!?。）》】")
-				for strings.HasSuffix(label, ")") && strings.Count(label, ")") > strings.Count(label, "(") {
-					label = strings.TrimSuffix(label, ")")
-				}
-				end = m[0] + len(label)
-			}
-			target := label
-			if m[2] >= 0 {
-				target = text[m[2]:m[3]]
-			}
-			if strings.HasPrefix(strings.ToLower(target), "www.") {
-				target = "https://" + target
-			}
-			u, err := url.Parse(target)
-			if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
-				continue
-			}
-			if cursor < m[0] {
-				ui.Text(text[cursor:m[0]])
-			}
-			ui.Link(label, u.String()).Tooltip(u.String())
-			cursor = end
-		}
-		if cursor < len(text) {
-			ui.Text(text[cursor:])
-		}
-	}).Selectable().Style(s.FontSize(13), s.LineHeight(1.45))
 }
 
 var channelPicture = regexp.MustCompile(`(?i)\[img\]\s*ts3image://([^?\[\]]+)\?([^\[\]]+)\s*\[/img\]`)
@@ -112,20 +82,26 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 		}
 		return
 	}
+	if oversizedChatText(text) || !channelPicture.MatchString(text) {
+		renderChatText(strings.TrimSpace(text))
+		return
+	}
+	// Only bare channel attachments trigger downloads, never examples in code.
+	text, restore := protectChatLiterals(text)
 	for _, m := range channelPicture.FindAllStringSubmatchIndex(text, -1) {
 		name := channelImagePath(text[m[2]:m[3]], text[m[4]:m[5]], channel)
 		if name == "" {
 			continue
 		}
 		gen := w.snapshot.Peek().SessionGen
-		renderChatText(strings.TrimSpace(text[:m[0]]))
+		renderChatMarkdown(strings.TrimSpace(text[:m[0]]), restore)
 		w.renderChatImage(path.Base(name), func(ctx context.Context) ([]byte, error) {
 			return w.service.DownloadChannelImage(ctx, gen, channel, name)
 		})
 		text = text[m[1]:]
 		break
 	}
-	renderChatText(strings.TrimSpace(text))
+	renderChatMarkdown(strings.TrimSpace(text), restore)
 }
 
 func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, error) {

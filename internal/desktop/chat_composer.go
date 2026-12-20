@@ -12,6 +12,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/richtext"
 	ts "github.com/honeybbq/teamspeak-go"
 	_ "golang.org/x/image/webp"
 
@@ -99,12 +100,12 @@ func (w *Window) clearImage() {
 }
 
 func (w *Window) sendImage(snap teamspeak.ServerSnapshot, draft *draftImage) {
-	text := w.composerText.Peek()
+	draftVersion := w.composer.Version()
 	image := draft.upload
 	if user := w.account.user.Peek(); user != nil {
 		image.Account = user
 	}
-	image.Caption = strings.TrimSpace(text)
+	image.Caption = chatMarkdown(w.composer.Text())
 	if base := w.account.base.Peek(); base != nil {
 		image.ChatUserID = base.ChatUserID
 	}
@@ -127,8 +128,8 @@ func (w *Window) sendImage(snap teamspeak.ServerSnapshot, draft *draftImage) {
 				return
 			}
 			w.draftImage.Set(nil)
-			if w.composerText.Peek() == text {
-				w.composerText.Set("")
+			if w.composer.Version() == draftVersion {
+				w.composer.SetText(richtext.Text{})
 			}
 		})
 	}()
@@ -136,17 +137,10 @@ func (w *Window) sendImage(snap teamspeak.ServerSnapshot, draft *draftImage) {
 
 func (w *Window) renderComposer() {
 	canSend := func() bool { return w.snapshot.Get().Status == ts.StatusConnected && !w.imageBusy.Get() }
-	hasContent := func() bool { return w.draftImage.Get() != nil || strings.TrimSpace(w.composerText.Get()) != "" }
-	placeholder := func() string {
-		if w.snapshot.Get().Status != ts.StatusConnected {
-			return locales.ConnectToSend()
-		}
-		if w.draftImage.Get() != nil {
-			return locales.AddComment()
-		}
-		return locales.SendMessage()
-	}
-	ui.Box().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12, 10, 12)).Children(func() {
+	hasContent := func() bool { return w.draftImage.Get() != nil || strings.TrimSpace(w.composer.Text().String()) != "" }
+	box := ui.Box().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 12, 10, 12))
+	ui.AfterFrame(func() { w.composerHeight.Set(box.Bounds().H) })
+	box.Children(func() {
 		ui.Column().MaterialFunc(w.barGlass).Style(
 			s.Width(s.Fill), s.Radius(10), s.Background(colorComposerBg),
 			s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
@@ -167,19 +161,15 @@ func (w *Window) renderComposer() {
 					).Children(func() { ui.Icon(iconClose).Style(s.FontSize(15), s.TextColor(s.Hex("#ffffff"))) })
 				})
 			})
-			ui.Row().Style(s.Width(s.Fill), s.Height(44), s.Padding(0, 10, 0, 16), s.Align(s.Center), s.Gap(4)).Children(func() {
-				ui.TextInput(w.composerText).
-					Placeholder(placeholder).
-					OnPaste(w.pasteImage).
-					OnSubmit(w.sendCurrentMessage).
-					Disabled(func() bool { return w.snapshot.Get().Status != ts.StatusConnected }).
-					Label(locales.SendMessage()).FocusRing(false).
-					Style(s.Grow(1), s.MinWidth(0), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0), s.FontSize(13.5))
+			var editor ui.Element
+			openLink := w.renderFormatToolbar(func() { editor.Focus() })
+			ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(6, 10, 7, 16), s.Align(s.Center), s.Gap(4)).Children(func() {
+				editor = w.renderChatEditor(openLink)
 				ui.Show(w.imageBusy.Get, func() { ui.Spinner() }, func() {
 					ui.ButtonBase().Label(locales.ChooseImage()).Tooltip(locales.ChooseImage()).
 						Disabled(func() bool { return !canSend() }).OnClick(w.chooseImage).
 						Style(chatButtonStyle...).Children(func() {
-						ui.Icon(iconPaperclip).Style(s.FontSize(17), s.TextColor(s.Palette.TextMuted))
+						ui.Icon(iconImage).Style(s.FontSize(18), s.TextColor(s.Palette.TextMuted))
 					})
 				})
 				ui.ButtonBase().Label(locales.Send()).Tooltip(locales.SendEnter()).

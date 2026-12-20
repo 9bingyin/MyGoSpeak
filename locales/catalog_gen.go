@@ -2818,6 +2818,510 @@ func (msgs Messages) Establishing() string {
 	return Catalog.Format(msgs.locale, "establishing", nil)
 }
 
+// FormatAlign says "对齐"
+// in the language the app shows.
+func FormatAlign() string {
+	return Catalog.Say("formatAlign", nil)
+}
+
+// FormatAlign says "对齐"
+// in the language of msgs.
+func (msgs Messages) FormatAlign() string {
+	return Catalog.Format(msgs.locale, "formatAlign", nil)
+}
+
+// FormatBlock says "代码块"
+// in the language the app shows.
+func FormatBlock() string {
+	return Catalog.Say("formatBlock", nil)
+}
+
+// FormatBlock says "代码块"
+// in the language of msgs.
+func (msgs Messages) FormatBlock() string {
+	return Catalog.Format(msgs.locale, "formatBlock", nil)
+}
+
+// FormatBody says "正文"
+// in the language the app shows.
+func FormatBody() string {
+	return Catalog.Say("formatBody", nil)
+}
+
+// FormatBody says "正文"
+// in the language of msgs.
+func (msgs Messages) FormatBody() string {
+	return Catalog.Format(msgs.locale, "formatBody", nil)
+}
+
+// FormatBold says "加粗"
+// in the language the app shows.
+func FormatBold() string {
+	return Catalog.Say("formatBold", nil)
+}
+
+// FormatBold says "加粗"
+// in the language of msgs.
+func (msgs Messages) FormatBold() string {
+	return Catalog.Format(msgs.locale, "formatBold", nil)
+}
+
+// FormatBullets says "无序列表"
+// in the language the app shows.
+func FormatBullets() string {
+	return Catalog.Say("formatBullets", nil)
+}
+
+// FormatBullets says "无序列表"
+// in the language of msgs.
+func (msgs Messages) FormatBullets() string {
+	return Catalog.Format(msgs.locale, "formatBullets", nil)
+}
+
+// FormatCenter says "居中"
+// in the language the app shows.
+func FormatCenter() string {
+	return Catalog.Say("formatCenter", nil)
+}
+
+// FormatCenter says "居中"
+// in the language of msgs.
+func (msgs Messages) FormatCenter() string {
+	return Catalog.Format(msgs.locale, "formatCenter", nil)
+}
+
+// FormatClear says "清除格式"
+// in the language the app shows.
+func FormatClear() string {
+	return Catalog.Say("formatClear", nil)
+}
+
+// FormatClear says "清除格式"
+// in the language of msgs.
+func (msgs Messages) FormatClear() string {
+	return Catalog.Format(msgs.locale, "formatClear", nil)
+}
+
+// FormatCode says "行内代码"
+// in the language the app shows.
+func FormatCode() string {
+	return Catalog.Say("formatCode", nil)
+}
+
+// FormatCode says "行内代码"
+// in the language of msgs.
+func (msgs Messages) FormatCode() string {
+	return Catalog.Format(msgs.locale, "formatCode", nil)
+}
+
+// FormatColumn says "列"
+// in the language the app shows.
+func FormatColumn() string {
+	return Catalog.Say("formatColumn", nil)
+}
+
+// FormatColumn says "列"
+// in the language of msgs.
+func (msgs Messages) FormatColumn() string {
+	return Catalog.Format(msgs.locale, "formatColumn", nil)
+}
+
+// FormatDetails says "折叠内容"
+// in the language the app shows.
+func FormatDetails() string {
+	return Catalog.Say("formatDetails", nil)
+}
+
+// FormatDetails says "折叠内容"
+// in the language of msgs.
+func (msgs Messages) FormatDetails() string {
+	return Catalog.Format(msgs.locale, "formatDetails", nil)
+}
+
+// FormatDiagram says "Mermaid 图表"
+// in the language the app shows.
+func FormatDiagram() string {
+	return Catalog.Say("formatDiagram", nil)
+}
+
+// FormatDiagram says "Mermaid 图表"
+// in the language of msgs.
+func (msgs Messages) FormatDiagram() string {
+	return Catalog.Format(msgs.locale, "formatDiagram", nil)
+}
+
+// FormatFootnote says "脚注"
+// in the language the app shows.
+func FormatFootnote() string {
+	return Catalog.Say("formatFootnote", nil)
+}
+
+// FormatFootnote says "脚注"
+// in the language of msgs.
+func (msgs Messages) FormatFootnote() string {
+	return Catalog.Format(msgs.locale, "formatFootnote", nil)
+}
+
+// FormatPreview says "预览消息"
+// in the language the app shows.
+func FormatPreview() string {
+	return Catalog.Say("formatPreview", nil)
+}
+
+// FormatPreview says "预览消息"
+// in the language of msgs.
+func (msgs Messages) FormatPreview() string {
+	return Catalog.Format(msgs.locale, "formatPreview", nil)
+}
+
+// FormatToolbar says "文本格式"
+// in the language the app shows.
+func FormatToolbar() string {
+	return Catalog.Say("formatToolbar", nil)
+}
+
+// FormatToolbar says "文本格式"
+// in the language of msgs.
+func (msgs Messages) FormatToolbar() string {
+	return Catalog.Format(msgs.locale, "formatToolbar", nil)
+}
+
+// FormatHeading says "标题"
+// in the language the app shows.
+func FormatHeading() string {
+	return Catalog.Say("formatHeading", nil)
+}
+
+// FormatHeading says "标题"
+// in the language of msgs.
+func (msgs Messages) FormatHeading() string {
+	return Catalog.Format(msgs.locale, "formatHeading", nil)
+}
+
+// FormatHighlight says "高亮"
+// in the language the app shows.
+func FormatHighlight() string {
+	return Catalog.Say("formatHighlight", nil)
+}
+
+// FormatHighlight says "高亮"
+// in the language of msgs.
+func (msgs Messages) FormatHighlight() string {
+	return Catalog.Format(msgs.locale, "formatHighlight", nil)
+}
+
+// FormatInvalidLink says "请输入有效的 HTTP 或 HTTPS 链接"
+// in the language the app shows.
+func FormatInvalidLink() string {
+	return Catalog.Say("formatInvalidLink", nil)
+}
+
+// FormatInvalidLink says "请输入有效的 HTTP 或 HTTPS 链接"
+// in the language of msgs.
+func (msgs Messages) FormatInvalidLink() string {
+	return Catalog.Format(msgs.locale, "formatInvalidLink", nil)
+}
+
+// FormatItalic says "斜体"
+// in the language the app shows.
+func FormatItalic() string {
+	return Catalog.Say("formatItalic", nil)
+}
+
+// FormatItalic says "斜体"
+// in the language of msgs.
+func (msgs Messages) FormatItalic() string {
+	return Catalog.Format(msgs.locale, "formatItalic", nil)
+}
+
+// FormatJustify says "两端对齐"
+// in the language the app shows.
+func FormatJustify() string {
+	return Catalog.Say("formatJustify", nil)
+}
+
+// FormatJustify says "两端对齐"
+// in the language of msgs.
+func (msgs Messages) FormatJustify() string {
+	return Catalog.Format(msgs.locale, "formatJustify", nil)
+}
+
+// FormatLeft says "左对齐"
+// in the language the app shows.
+func FormatLeft() string {
+	return Catalog.Say("formatLeft", nil)
+}
+
+// FormatLeft says "左对齐"
+// in the language of msgs.
+func (msgs Messages) FormatLeft() string {
+	return Catalog.Format(msgs.locale, "formatLeft", nil)
+}
+
+// FormatLink says "链接"
+// in the language the app shows.
+func FormatLink() string {
+	return Catalog.Say("formatLink", nil)
+}
+
+// FormatLink says "链接"
+// in the language of msgs.
+func (msgs Messages) FormatLink() string {
+	return Catalog.Format(msgs.locale, "formatLink", nil)
+}
+
+// FormatList says "列表"
+// in the language the app shows.
+func FormatList() string {
+	return Catalog.Say("formatList", nil)
+}
+
+// FormatList says "列表"
+// in the language of msgs.
+func (msgs Messages) FormatList() string {
+	return Catalog.Format(msgs.locale, "formatList", nil)
+}
+
+// FormatMath says "行内公式"
+// in the language the app shows.
+func FormatMath() string {
+	return Catalog.Say("formatMath", nil)
+}
+
+// FormatMath says "行内公式"
+// in the language of msgs.
+func (msgs Messages) FormatMath() string {
+	return Catalog.Format(msgs.locale, "formatMath", nil)
+}
+
+// FormatMathBlock says "公式块"
+// in the language the app shows.
+func FormatMathBlock() string {
+	return Catalog.Say("formatMathBlock", nil)
+}
+
+// FormatMathBlock says "公式块"
+// in the language of msgs.
+func (msgs Messages) FormatMathBlock() string {
+	return Catalog.Format(msgs.locale, "formatMathBlock", nil)
+}
+
+// FormatMore says "更多格式"
+// in the language the app shows.
+func FormatMore() string {
+	return Catalog.Say("formatMore", nil)
+}
+
+// FormatMore says "更多格式"
+// in the language of msgs.
+func (msgs Messages) FormatMore() string {
+	return Catalog.Format(msgs.locale, "formatMore", nil)
+}
+
+// FormatNote says "提示块"
+// in the language the app shows.
+func FormatNote() string {
+	return Catalog.Say("formatNote", nil)
+}
+
+// FormatNote says "提示块"
+// in the language of msgs.
+func (msgs Messages) FormatNote() string {
+	return Catalog.Format(msgs.locale, "formatNote", nil)
+}
+
+// FormatNumber says "有序列表"
+// in the language the app shows.
+func FormatNumber() string {
+	return Catalog.Say("formatNumber", nil)
+}
+
+// FormatNumber says "有序列表"
+// in the language of msgs.
+func (msgs Messages) FormatNumber() string {
+	return Catalog.Format(msgs.locale, "formatNumber", nil)
+}
+
+// FormatQuote says "引用"
+// in the language the app shows.
+func FormatQuote() string {
+	return Catalog.Say("formatQuote", nil)
+}
+
+// FormatQuote says "引用"
+// in the language of msgs.
+func (msgs Messages) FormatQuote() string {
+	return Catalog.Format(msgs.locale, "formatQuote", nil)
+}
+
+// FormatRemoveLink says "移除链接"
+// in the language the app shows.
+func FormatRemoveLink() string {
+	return Catalog.Say("formatRemoveLink", nil)
+}
+
+// FormatRemoveLink says "移除链接"
+// in the language of msgs.
+func (msgs Messages) FormatRemoveLink() string {
+	return Catalog.Format(msgs.locale, "formatRemoveLink", nil)
+}
+
+// FormatReveal says "点击查看剧透"
+// in the language the app shows.
+func FormatReveal() string {
+	return Catalog.Say("formatReveal", nil)
+}
+
+// FormatReveal says "点击查看剧透"
+// in the language of msgs.
+func (msgs Messages) FormatReveal() string {
+	return Catalog.Format(msgs.locale, "formatReveal", nil)
+}
+
+// FormatRight says "右对齐"
+// in the language the app shows.
+func FormatRight() string {
+	return Catalog.Say("formatRight", nil)
+}
+
+// FormatRight says "右对齐"
+// in the language of msgs.
+func (msgs Messages) FormatRight() string {
+	return Catalog.Format(msgs.locale, "formatRight", nil)
+}
+
+// FormatRule says "分隔线"
+// in the language the app shows.
+func FormatRule() string {
+	return Catalog.Say("formatRule", nil)
+}
+
+// FormatRule says "分隔线"
+// in the language of msgs.
+func (msgs Messages) FormatRule() string {
+	return Catalog.Format(msgs.locale, "formatRule", nil)
+}
+
+// FormatSource says "复制 Markdown 源码"
+// in the language the app shows.
+func FormatSource() string {
+	return Catalog.Say("formatSource", nil)
+}
+
+// FormatSource says "复制 Markdown 源码"
+// in the language of msgs.
+func (msgs Messages) FormatSource() string {
+	return Catalog.Format(msgs.locale, "formatSource", nil)
+}
+
+// FormatSpoiler says "剧透"
+// in the language the app shows.
+func FormatSpoiler() string {
+	return Catalog.Say("formatSpoiler", nil)
+}
+
+// FormatSpoiler says "剧透"
+// in the language of msgs.
+func (msgs Messages) FormatSpoiler() string {
+	return Catalog.Format(msgs.locale, "formatSpoiler", nil)
+}
+
+// FormatStrike says "删除线"
+// in the language the app shows.
+func FormatStrike() string {
+	return Catalog.Say("formatStrike", nil)
+}
+
+// FormatStrike says "删除线"
+// in the language of msgs.
+func (msgs Messages) FormatStrike() string {
+	return Catalog.Format(msgs.locale, "formatStrike", nil)
+}
+
+// FormatSub says "下标"
+// in the language the app shows.
+func FormatSub() string {
+	return Catalog.Say("formatSub", nil)
+}
+
+// FormatSub says "下标"
+// in the language of msgs.
+func (msgs Messages) FormatSub() string {
+	return Catalog.Format(msgs.locale, "formatSub", nil)
+}
+
+// FormatSup says "上标"
+// in the language the app shows.
+func FormatSup() string {
+	return Catalog.Say("formatSup", nil)
+}
+
+// FormatSup says "上标"
+// in the language of msgs.
+func (msgs Messages) FormatSup() string {
+	return Catalog.Format(msgs.locale, "formatSup", nil)
+}
+
+// FormatTable says "表格"
+// in the language the app shows.
+func FormatTable() string {
+	return Catalog.Say("formatTable", nil)
+}
+
+// FormatTable says "表格"
+// in the language of msgs.
+func (msgs Messages) FormatTable() string {
+	return Catalog.Format(msgs.locale, "formatTable", nil)
+}
+
+// FormatTasks says "任务列表"
+// in the language the app shows.
+func FormatTasks() string {
+	return Catalog.Say("formatTasks", nil)
+}
+
+// FormatTasks says "任务列表"
+// in the language of msgs.
+func (msgs Messages) FormatTasks() string {
+	return Catalog.Format(msgs.locale, "formatTasks", nil)
+}
+
+// FormatTitle says "标题 {level}"
+// in the language the app shows.
+func FormatTitle(level string) string {
+	return Catalog.Say("formatTitle", map[string]any{"level": level})
+}
+
+// FormatTitle says "标题 {level}"
+// in the language of msgs.
+func (msgs Messages) FormatTitle(level string) string {
+	return Catalog.Format(msgs.locale, "formatTitle", map[string]any{"level": level})
+}
+
+// FormatURL says "链接地址"
+// in the language the app shows.
+func FormatURL() string {
+	return Catalog.Say("formatURL", nil)
+}
+
+// FormatURL says "链接地址"
+// in the language of msgs.
+func (msgs Messages) FormatURL() string {
+	return Catalog.Format(msgs.locale, "formatURL", nil)
+}
+
+// FormatUnderline says "下划线"
+// in the language the app shows.
+func FormatUnderline() string {
+	return Catalog.Say("formatUnderline", nil)
+}
+
+// FormatUnderline says "下划线"
+// in the language of msgs.
+func (msgs Messages) FormatUnderline() string {
+	return Catalog.Format(msgs.locale, "formatUnderline", nil)
+}
+
 // SyncingChannels says "正在同步频道"
 // in the language the app shows.
 func SyncingChannels() string {

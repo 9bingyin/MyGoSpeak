@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/richtext"
 	ts "github.com/honeybbq/teamspeak-go"
 	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/errcode"
@@ -213,7 +214,8 @@ type Window struct {
 	memberDrag    *ui.Signal[*memberDrag]
 	seenChannels  map[ts.ChannelID]bool
 
-	composerText                  *ui.Signal[string]
+	composer                      *richtext.Document
+	composerHeight                *ui.Signal[float32]
 	draftImage                    *ui.Signal[*draftImage]
 	zoomImage                     *ui.Signal[*chatImage]
 	chatImageDir                  string
@@ -284,7 +286,8 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		treeSelection:  ui.NewSet[treeNodeKey](),
 		memberDrag:     ui.NewSignal[*memberDrag](nil),
 		seenChannels:   make(map[ts.ChannelID]bool),
-		composerText:   ui.NewSignal(""),
+		composer:       richtext.NewDocument(richtext.Text{}),
+		composerHeight: ui.NewSignal[float32](0),
 		draftImage:     ui.NewSignal[*draftImage](nil),
 		zoomImage:      ui.NewSignal[*chatImage](nil),
 		imageBusy:      ui.NewSignal(false),
@@ -737,20 +740,21 @@ func (w *Window) sendCurrentMessage() {
 		w.sendImage(snap, image)
 		return
 	}
-	draft := w.composerText.Peek()
-	body := strings.TrimSpace(draft)
+	draft := w.composer.Text()
+	body := chatMarkdown(draft)
 	if body == "" {
 		return
 	}
 	sessionGen := snap.SessionGen
-	w.composerText.Set("")
+	w.composer.SetText(richtext.Text{})
+	version := w.composer.Version()
 
 	ctx := w.ctx
 	go func() {
 		if err := w.service.SendMessage(ctx, sessionGen, ts.TextMessageTargetChannel, 0, body); err != nil {
 			w.dispatch(func() {
-				if w.snapshot.Peek().SessionGen == sessionGen && w.composerText.Peek() == "" {
-					w.composerText.Set(draft)
+				if w.snapshot.Peek().SessionGen == sessionGen && w.composer.Version() == version {
+					w.composer.SetText(draft)
 				}
 			})
 			w.notifyError(locales.SendFailed(), err)

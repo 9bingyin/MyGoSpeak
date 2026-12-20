@@ -1016,7 +1016,7 @@ func TestWindowChatAndVoiceControls(t *testing.T) {
 		t.Fatalf("expected existing channel message to render")
 	}
 
-	win.composerText.Set("你好 TeamSpeak")
+	win.composer.InsertText("你好 TeamSpeak")
 	flush()
 	if err := tester.Click("发送"); err != nil {
 		t.Fatalf("click send: %v", err)
@@ -1687,7 +1687,7 @@ func TestWindowSendFailurePreservesDraftAndChannelOnlyChat(t *testing.T) {
 		t.Fatalf("expected SendMessage to be called and fail")
 	}
 
-	waitForUI(t, flush, "failed send to restore draft", func() bool { return win.composerText.Peek() == "unsent draft" })
+	waitForUI(t, flush, "failed send to restore draft", func() bool { return win.composer.Text().String() == "unsent draft" })
 }
 
 func TestWindowSidebarSplitterCapsWidth(t *testing.T) {
@@ -2537,17 +2537,17 @@ func TestChatImageDraft(t *testing.T) {
 	if w.draftImage.Peek() == nil {
 		t.Fatal("paste lost image")
 	}
-	w.composerText.Set("说明")
+	w.composer.InsertText("说明")
 	svc.sendErr = errors.New("offline")
 	w.sendCurrentMessage()
 	wait()
-	if w.draftImage.Peek() == nil || w.composerText.Peek() != "说明" {
+	if w.draftImage.Peek() == nil || w.composer.Text().String() != "说明" {
 		t.Fatal("send failure lost draft")
 	}
 	svc.sendErr = nil
 	w.sendCurrentMessage()
 	wait()
-	if w.draftImage.Peek() != nil || w.composerText.Peek() != "" || len(svc.sentMessages) != 1 {
+	if w.draftImage.Peek() != nil || w.composer.Text().Len() != 0 || len(svc.sentMessages) != 1 {
 		t.Fatal("retry did not send exactly once")
 	}
 }

@@ -58,7 +58,7 @@ func (w *Window) showUpdateNotice() bool {
 
 func (w *Window) updateNoticeBottom() float32 {
 	if w.workspaceMode() == workspaceConnected {
-		return 72 // Clear the chat composer and its send button.
+		return max(72, w.composerHeight.Get()+8)
 	}
 	return 16
 }
