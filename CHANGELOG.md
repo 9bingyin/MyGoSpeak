@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.8](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.8) - 2026-12-20
+
+### Added
+
+- Format channel messages as you type with a native rich text toolbar. Add links, headings, lists, quotes, code blocks and tables, or preview the message before sending.
+- Read TeamSpeak 6 Markdown and common BBCode in chat. Click to reveal spoilers or expand collapsed sections.
+
+### Changed
+
+- Press Enter to send or Shift+Enter for a new line. If sending fails, the draft keeps its formatting without overwriting newer edits.
+- The image picker now uses a picture icon instead of a paperclip.
+
 ## [0.1.0-alpha.7](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.7) - 2026-12-19
 
 ### Added
