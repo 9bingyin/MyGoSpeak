@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.9](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.9) - 2026-12-21
+
+### Added
+
+- Choose voice activation, push-to-talk or continuous transmission in Audio Settings. Set a push-to-talk shortcut and adjust the release delay from 0 to 1 second. After 2 minutes, release the shortcut and press it again to keep talking.
+- Use push-to-talk while another app has focus. On Wayland, your desktop must support the Global Shortcuts portal.
+- Watch VP8 and VP9 streams with hardware or software decoding. Streaming still uses H.264, H.265 or AV1.
+
+### Changed
+
+- MyGoSpeak now tests hardware encoders and decoders in separate processes before listing them in Settings. If a driver hangs or crashes during a test, other codecs remain available.
+- The AFK icon stays still when you hover over it or click it.
+
 ## [0.1.0-alpha.8](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.8) - 2026-12-20
 
 ### Added
