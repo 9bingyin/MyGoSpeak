@@ -324,7 +324,7 @@ func (w *Window) renderDockAFKControl() {
 		controlMotion,
 		s.When(w.away, s.Background(colorWarningSurface)),
 	).Children(func() {
-		ui.ToggleBase(w.away).Group().
+		ui.ToggleBase(w.away).
 			Label(afkLabel).
 			Tooltip(afkTooltip).
 			OnChange(func() {
@@ -343,10 +343,9 @@ func (w *Window) renderDockAFKControl() {
 			).
 			Children(func() {
 				ui.Icon(iconAFK).Style(
-					s.FontSize(dockIconSize), controlMotion, s.TextColor(s.Palette.TextMuted),
-					s.GroupHover(s.TextColor(s.Palette.Text), s.Y(-1.5), s.Rotate(-10)),
-					s.GroupPressed(s.Y(0), s.Rotate(0), s.Scale(0.9)),
-					s.When(w.away, s.TextColor(s.Palette.Warning), s.GroupHover(s.TextColor(s.Palette.Warning))),
+					s.FontSize(dockIconSize),
+					s.TextColor(s.Palette.TextMuted),
+					s.When(w.away, s.TextColor(s.Palette.Warning)),
 				)
 			})
 
