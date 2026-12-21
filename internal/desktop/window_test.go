@@ -54,12 +54,12 @@ func TestProbeErrorText(t *testing.T) {
 		t.Fatalf("probe errors: %q, want %q", got, want)
 	}
 	start := errors.New("engine unavailable")
-	if got := probeErrorText(start); got != locales.ErrorDetail(locales.ActionFailed(locales.DeviceProbe()), start.Error()) {
+	if got := probeErrorText(start); got != start.Error() {
 		t.Fatalf("startup cause lost: %q", got)
 	}
 }
 
-func TestPTTHintPreservesCleanupErrors(t *testing.T) {
+func TestPTTErrorTextPreservesCleanupErrors(t *testing.T) {
 	cleanup := errors.New("close failed")
 	for err, want := range map[error]string{
 		hotkey.ErrUnsupported:   locales.PttUnavailable(),
@@ -68,12 +68,9 @@ func TestPTTHintPreservesCleanupErrors(t *testing.T) {
 		hotkey.ErrPermission:    locales.PttPermission(),
 		hotkey.ErrUnbound:       locales.PttUnbound(),
 	} {
-		if got := pttHint(errutil.Join(err, cleanup)); got != want+"\n"+cleanup.Error() {
+		if got := errorText(errutil.Join(err, cleanup)); got != want+"\n"+cleanup.Error() {
 			t.Errorf("%v: %q", err, got)
 		}
-	}
-	if got := pttHint(cleanup); got != locales.ErrorDetail(locales.PttFailed(), cleanup.Error()) {
-		t.Fatalf("unexpected failure hint: %q", got)
 	}
 }
 
@@ -1433,6 +1430,21 @@ func TestWindowTransmissionModes(t *testing.T) {
 	click("音频设置")
 	click("语音传输模式")
 	click("按键说话")
+	if tester.HasText("按住快捷键说话") || tester.HasExactText(locales.PttUnavailable()) {
+		t.Fatal("unnecessary shortcut hint")
+	}
+	win.ptt.status.Set(pttStatus{err: hotkey.ErrUnsupported})
+	flush()
+	if !tester.HasExactText("当前桌面不支持全局快捷键") || tester.HasExactText(locales.Retry()) {
+		t.Fatal("expected only the unsupported desktop hint")
+	}
+	win.ptt.status.Set(pttStatus{err: hotkey.ErrPermission})
+	flush()
+	if tester.HasExactText(locales.PttUnavailable()) || tester.HasExactText(locales.PttPermission()) || !tester.HasExactText(locales.Retry()) {
+		t.Fatal("expected a retry button without inline error text")
+	}
+	win.ptt.status.Set(pttStatus{})
+	flush()
 	if delay, ok := tester.AccessByRole(ui.RoleSlider, "松开延迟"); !ok || delay.Now != 200 {
 		t.Fatalf("release delay: %+v", delay)
 	}
@@ -1454,7 +1466,7 @@ func TestWindowTransmissionModes(t *testing.T) {
 	}
 	click("语音传输模式")
 	click("持续传输")
-	if _, ok := tester.Find("松开延迟"); ok {
+	if _, ok := tester.Find("松开延迟"); ok || tester.HasText("麦克风未静音时") {
 		t.Fatal("unexpected PTT controls")
 	}
 	cfg, err := stores.Config.Load()

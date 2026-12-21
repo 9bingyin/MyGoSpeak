@@ -6370,25 +6370,25 @@ func (msgs Messages) PttBinding() string {
 	return Catalog.Format(msgs.locale, "pttBinding", nil)
 }
 
-// PttCanceled says "已取消快捷键设置。"
+// PttCanceled says "已取消快捷键设置"
 // in the language the app shows.
 func PttCanceled() string {
 	return Catalog.Say("pttCanceled", nil)
 }
 
-// PttCanceled says "已取消快捷键设置。"
+// PttCanceled says "已取消快捷键设置"
 // in the language of msgs.
 func (msgs Messages) PttCanceled() string {
 	return Catalog.Format(msgs.locale, "pttCanceled", nil)
 }
 
-// PttClosed says "系统快捷键会话已结束，请重试以恢复按键说话。"
+// PttClosed says "系统快捷键会话已结束"
 // in the language the app shows.
 func PttClosed() string {
 	return Catalog.Say("pttClosed", nil)
 }
 
-// PttClosed says "系统快捷键会话已结束，请重试以恢复按键说话。"
+// PttClosed says "系统快捷键会话已结束"
 // in the language of msgs.
 func (msgs Messages) PttClosed() string {
 	return Catalog.Format(msgs.locale, "pttClosed", nil)
@@ -6406,18 +6406,6 @@ func (msgs Messages) PttContinuous() string {
 	return Catalog.Format(msgs.locale, "pttContinuous", nil)
 }
 
-// PttContinuousHint says "麦克风未静音时会持续发送声音，包括背景音。"
-// in the language the app shows.
-func PttContinuousHint() string {
-	return Catalog.Say("pttContinuousHint", nil)
-}
-
-// PttContinuousHint says "麦克风未静音时会持续发送声音，包括背景音。"
-// in the language of msgs.
-func (msgs Messages) PttContinuousHint() string {
-	return Catalog.Format(msgs.locale, "pttContinuousHint", nil)
-}
-
 // PttDelay says "松开延迟"
 // in the language the app shows.
 func PttDelay() string {
@@ -6428,30 +6416,6 @@ func PttDelay() string {
 // in the language of msgs.
 func (msgs Messages) PttDelay() string {
 	return Catalog.Format(msgs.locale, "pttDelay", nil)
-}
-
-// PttFailed says "无法启用按键说话"
-// in the language the app shows.
-func PttFailed() string {
-	return Catalog.Say("pttFailed", nil)
-}
-
-// PttFailed says "无法启用按键说话"
-// in the language of msgs.
-func (msgs Messages) PttFailed() string {
-	return Catalog.Format(msgs.locale, "pttFailed", nil)
-}
-
-// PttHint says "按住快捷键说话。连续 2 分钟后会自动停止，请松开再按。"
-// in the language the app shows.
-func PttHint() string {
-	return Catalog.Say("pttHint", nil)
-}
-
-// PttHint says "按住快捷键说话。连续 2 分钟后会自动停止，请松开再按。"
-// in the language of msgs.
-func (msgs Messages) PttHint() string {
-	return Catalog.Format(msgs.locale, "pttHint", nil)
 }
 
 // PttMode says "语音传输模式"
@@ -6478,37 +6442,25 @@ func (msgs Messages) PttPaused() string {
 	return Catalog.Format(msgs.locale, "pttPaused", nil)
 }
 
-// PttPausedHint says "偏好设置读取失败。请选择语音传输模式以恢复麦克风传输，本次选择不会保存。"
-// in the language the app shows.
-func PttPausedHint() string {
-	return Catalog.Say("pttPausedHint", nil)
-}
-
-// PttPausedHint says "偏好设置读取失败。请选择语音传输模式以恢复麦克风传输，本次选择不会保存。"
-// in the language of msgs.
-func (msgs Messages) PttPausedHint() string {
-	return Catalog.Format(msgs.locale, "pttPausedHint", nil)
-}
-
-// PttPermission says "请在系统设置中允许输入监控，然后重试。"
+// PttPermission says "请在系统设置中允许输入监控"
 // in the language the app shows.
 func PttPermission() string {
 	return Catalog.Say("pttPermission", nil)
 }
 
-// PttPermission says "请在系统设置中允许输入监控，然后重试。"
+// PttPermission says "请在系统设置中允许输入监控"
 // in the language of msgs.
 func (msgs Messages) PttPermission() string {
 	return Catalog.Format(msgs.locale, "pttPermission", nil)
 }
 
-// PttRecord says "按下并松开按键、组合键或鼠标侧键"
+// PttRecord says "请按下要使用的快捷键"
 // in the language the app shows.
 func PttRecord() string {
 	return Catalog.Say("pttRecord", nil)
 }
 
-// PttRecord says "按下并松开按键、组合键或鼠标侧键"
+// PttRecord says "请按下要使用的快捷键"
 // in the language of msgs.
 func (msgs Messages) PttRecord() string {
 	return Catalog.Format(msgs.locale, "pttRecord", nil)
@@ -6526,13 +6478,13 @@ func (msgs Messages) PttSystem() string {
 	return Catalog.Format(msgs.locale, "pttSystem", nil)
 }
 
-// PttUnavailable says "当前桌面不支持全局快捷键，麦克风不会发送语音。"
+// PttUnavailable says "当前桌面不支持全局快捷键"
 // in the language the app shows.
 func PttUnavailable() string {
 	return Catalog.Say("pttUnavailable", nil)
 }
 
-// PttUnavailable says "当前桌面不支持全局快捷键，麦克风不会发送语音。"
+// PttUnavailable says "当前桌面不支持全局快捷键"
 // in the language of msgs.
 func (msgs Messages) PttUnavailable() string {
 	return Catalog.Format(msgs.locale, "pttUnavailable", nil)

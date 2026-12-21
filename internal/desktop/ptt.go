@@ -175,7 +175,12 @@ func (w *Window) startPTT(svc AudioService, key hotkey.Binding, record bool, tai
 			return
 		}
 		if err != nil {
-			post(func() { p.status.Set(pttStatus{err: err}) })
+			post(func() {
+				p.status.Set(pttStatus{err: err})
+				if cause := errutil.Without(err, hotkey.ErrUnsupported, hotkey.ErrCanceled, hotkey.ErrUnbound); cause != nil {
+					w.showToast(ui.Toast{Title: errorText(cause), Type: "error"})
+				}
+			})
 		}
 	}()
 }
@@ -193,8 +198,6 @@ func transmitLabel(mode string) string {
 	}
 }
 
-func pttText(text string) { ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) }
-
 func (w *Window) renderTransmission() {
 	p := &w.ptt
 	active := ui.Current().WindowActive()
@@ -209,36 +212,35 @@ func (w *Window) renderTransmission() {
 		ui.SelectNamed(p.mode, []string{storage.TransmitVAD, storage.TransmitPTT, storage.TransmitContinuous}, transmitLabel).
 			Label(locales.PttMode()).OnChange(func() { p.recording.Set(false) }).Style(s.Width(240))
 	})
-	ui.DynamicOn(p.mode.Get, func(mode string) {
-		switch mode {
-		case "":
-			pttText(locales.PttPausedHint())
-		case storage.TransmitContinuous:
-			pttText(locales.PttContinuousHint())
-		case storage.TransmitPTT:
-			ui.Dynamic(func() {
-				status := p.status.Get()
-				p.renderBinding(status)
-				pttText(pttHint(status.err))
-			})
-			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-				ui.Text(locales.PttDelay()).Style(s.FontSize(13))
-				ui.StepSlider(p.delay, 0, 1000, 25).Label(locales.PttDelay()).Style(s.Grow(1), s.MinWidth(0))
-				ui.Textf("%.0f ms", p.delay).Style(s.FontFeatures("tnum"), s.FontSize(13))
-			})
-		}
+	ui.Show(func() bool { return p.mode.Get() == storage.TransmitPTT }, func() {
+		ui.Dynamic(p.renderBinding)
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
+			ui.Text(locales.PttDelay()).Style(s.FontSize(13))
+			ui.StepSlider(p.delay, 0, 1000, 25).Label(locales.PttDelay()).Style(s.Grow(1), s.MinWidth(0))
+			ui.Textf("%.0f ms", p.delay).Style(s.FontFeatures("tnum"), s.FontSize(13))
+		})
 	})
 }
 
-func (p *pttState) renderBinding(status pttStatus) {
+func (p *pttState) renderBinding() {
+	status := p.status.Get()
+	unsupported := errors.Is(status.err, hotkey.ErrUnsupported)
 	key, recording := p.binding.Get(), p.recording.Get()
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
-		ui.Text(locales.PttBinding()).Style(s.Grow(1), s.FontSize(14))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
+			ui.Text(locales.PttBinding()).Style(s.FontSize(14), s.FontWeight(s.Medium))
+			if unsupported {
+				ui.Text(locales.PttUnavailable()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			}
+		})
+		if unsupported {
+			return
+		}
 		if hotkey.Wayland() {
 			if status.label != "" {
 				ui.Text(status.label)
 			} else if status.err == nil {
-				pttText(locales.PttUnbound())
+				ui.Text(locales.PttUnbound())
 			}
 			if status.configure != nil {
 				ui.Button(locales.PttSystem()).OnClick(func() {
@@ -250,7 +252,7 @@ func (p *pttState) renderBinding(status pttStatus) {
 			}
 		} else if recording {
 			if status.err == nil {
-				pttText(locales.PttRecord())
+				ui.Text(locales.PttRecord())
 			}
 			ui.Button(locales.Cancel()).OnClick(func() { p.recording.Set(false) })
 		} else {
@@ -263,19 +265,8 @@ func (p *pttState) renderBinding(status pttStatus) {
 				ui.Button(locales.Clear()).OnClick(func() { p.binding.Set(hotkey.Binding{}) })
 			}
 		}
-		if status.err != nil && !errors.Is(status.err, hotkey.ErrUnsupported) {
-			ui.Button(locales.Retry()).OnClick(func() { p.retry.Set(p.retry.Peek() + 1) })
+		if status.err != nil {
+			ui.Button(locales.Retry()).Tooltip(errorText(status.err)).OnClick(func() { p.retry.Set(p.retry.Peek() + 1) })
 		}
 	})
-}
-
-func pttHint(err error) string {
-	if err == nil {
-		return locales.PttHint()
-	}
-	text := errorText(err)
-	if text != err.Error() {
-		return text
-	}
-	return locales.ErrorDetail(locales.PttFailed(), text)
 }

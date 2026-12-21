@@ -65,7 +65,7 @@ func probeErrorText(err error) string {
 		} else if _, ok := errors.AsType[*exec.ExitError](err); ok {
 			text = locales.DeviceProbeExited()
 		} else {
-			text = locales.ErrorDetail(locales.ActionFailed(locales.DeviceProbe()), errorText(err))
+			text = errorText(err)
 		}
 		if !slices.Contains(messages, text) {
 			messages = append(messages, text)
