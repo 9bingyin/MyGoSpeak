@@ -15,6 +15,7 @@ import (
 
 	"google.golang.org/protobuf/encoding/protowire"
 
+	"mygospeak/internal/netproxy"
 	"mygospeak/locales"
 )
 
@@ -113,7 +114,13 @@ func (m message) patch(fields message, remove ...protowire.Number) message {
 
 var ErrUnavailable = locales.NewError(locales.CloudUnavailable)
 
-var client = &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var client = &http.Client{
+	Timeout:   30 * time.Second,
+	Transport: netproxy.Default().Transport(),
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 func call(ctx context.Context, service, method string, request message) (message, error) {
 	body := append([]byte{byte(len(method))}, method...)

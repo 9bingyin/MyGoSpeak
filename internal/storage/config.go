@@ -39,6 +39,20 @@ const (
 	CodecH264 = "h264"
 	CodecH265 = "h265"
 	CodecAV1  = "av1"
+
+	ProxyModeSystem = "system"
+	ProxyModeManual = "manual"
+	ProxyModeOff    = "off"
+
+	ProxySchemeHTTP   = "http"
+	ProxySchemeHTTPS  = "https"
+	ProxySchemeSOCKS5 = "socks5"
+
+	ProxyCredentialID = "network-proxy-password"
+
+	DefaultMemoryLimitMB = 512
+	MinMemoryLimitMB     = 128
+	MaxMemoryLimitMB     = 2048
 )
 
 var (
@@ -57,6 +71,23 @@ type Config struct {
 	Transmission  TransmissionConfig `json:"transmission"`
 	Sounds        SoundsConfig       `json:"sounds"`
 	Live          LiveConfig         `json:"live"`
+	Proxy         ProxyConfig        `json:"proxy"`
+	Memory        MemoryConfig       `json:"memory"`
+}
+
+type ProxyConfig struct {
+	Mode         string   `json:"mode,omitempty"`
+	Scheme       string   `json:"scheme,omitempty"`
+	Host         string   `json:"host,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	Username     string   `json:"username,omitempty"`
+	CredentialID string   `json:"credential_id,omitempty"`
+	Bypass       []string `json:"bypass,omitempty"`
+}
+
+type MemoryConfig struct {
+	LimitEnabled bool `json:"limit_enabled,omitempty"`
+	LimitMB      int  `json:"limit_mb,omitempty"`
 }
 
 type PrivacyConfig struct {
@@ -150,6 +181,119 @@ func DefaultLiveConfig() LiveConfig {
 	}
 }
 
+func DefaultProxyConfig() ProxyConfig {
+	return ProxyConfig{
+		Mode:   ProxyModeSystem,
+		Scheme: ProxySchemeHTTP,
+	}
+}
+
+func DefaultProxyBypass() []string {
+	return []string{"localhost", "127.0.0.1", "::1"}
+}
+
+func ParseBypassList(raw string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for part := range strings.FieldsFuncSeq(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	}) {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		key := strings.ToLower(item)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func FormatBypassList(items []string) string {
+	return strings.Join(items, ", ")
+}
+
+func (p ProxyConfig) Clone() ProxyConfig {
+	p.Bypass = slices.Clone(p.Bypass)
+	return p
+}
+
+func (p ProxyConfig) Equal(other ProxyConfig) bool {
+	return p.Mode == other.Mode &&
+		p.Scheme == other.Scheme &&
+		p.Host == other.Host &&
+		p.Port == other.Port &&
+		p.Username == other.Username &&
+		p.CredentialID == other.CredentialID &&
+		slices.Equal(p.Bypass, other.Bypass)
+}
+
+func (p ProxyConfig) Normalized() ProxyConfig {
+	switch strings.ToLower(strings.TrimSpace(p.Mode)) {
+	case ProxyModeManual:
+		p.Mode = ProxyModeManual
+	case ProxyModeOff:
+		p.Mode = ProxyModeOff
+	default:
+		p.Mode = ProxyModeSystem
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Scheme)) {
+	case ProxySchemeHTTPS:
+		p.Scheme = ProxySchemeHTTPS
+	case ProxySchemeSOCKS5:
+		p.Scheme = ProxySchemeSOCKS5
+	default:
+		p.Scheme = ProxySchemeHTTP
+	}
+	p.Host = strings.TrimSpace(p.Host)
+	p.Username = strings.TrimSpace(p.Username)
+	if p.CredentialID != ProxyCredentialID {
+		p.CredentialID = ""
+	}
+	p.Bypass = ParseBypassList(strings.Join(p.Bypass, ","))
+	return p
+}
+
+func (p ProxyConfig) Validate() error {
+	p = p.Normalized()
+	if p.Mode != ProxyModeManual {
+		return nil
+	}
+	if p.Host == "" || strings.ContainsAny(p.Host, " \t\r\n/@\\?") || strings.Contains(p.Host, "://") {
+		return errors.New("invalid proxy host")
+	}
+	if p.Port < 1 || p.Port > 65535 {
+		return errors.New("invalid proxy port")
+	}
+	if strings.ContainsAny(p.Username, "\r\n") {
+		return errors.New("invalid proxy username")
+	}
+	for _, entry := range p.Bypass {
+		if strings.ContainsAny(entry, " \t\r\n") {
+			return errors.New("invalid proxy bypass entry")
+		}
+	}
+	return nil
+}
+
+func DefaultMemoryConfig() MemoryConfig {
+	return MemoryConfig{
+		LimitEnabled: false,
+		LimitMB:      DefaultMemoryLimitMB,
+	}
+}
+
+func (m MemoryConfig) Normalized() MemoryConfig {
+	if m.LimitMB <= 0 {
+		m.LimitMB = DefaultMemoryLimitMB
+	}
+	m.LimitMB = max(MinMemoryLimitMB, min(MaxMemoryLimitMB, m.LimitMB))
+	return m
+}
+
 func DefaultConfig() Config {
 	return Config{
 		Language:      LanguageSystem,
@@ -162,7 +306,9 @@ func DefaultConfig() Config {
 		Sounds: SoundsConfig{
 			Volume: 100,
 		},
-		Live: DefaultLiveConfig(),
+		Live:   DefaultLiveConfig(),
+		Proxy:  DefaultProxyConfig(),
+		Memory: DefaultMemoryConfig(),
 	}
 }
 
@@ -267,6 +413,8 @@ func (c Config) Normalized() Config {
 	default:
 		c.Live.Codec = CodecH264
 	}
+	c.Proxy = c.Proxy.Normalized()
+	c.Memory = c.Memory.Normalized()
 	return c
 }
 

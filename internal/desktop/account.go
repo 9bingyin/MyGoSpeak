@@ -244,7 +244,7 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 			s.Width(48), s.Height(48), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.Hover(s.Background(colorRowSelectFill)),
 		).Children(func() {
 			if b.URL != "" {
-				netimage.Image(b.URL).Style(s.Width(34), s.Height(34))
+				netimage.Image(b.URL, badgeImageOptions).Style(s.Width(34), s.Height(34))
 			} else {
 				ui.Text(name).Style(s.FontSize(11), s.SingleLine(true))
 			}
@@ -277,12 +277,10 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 
 func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	catalog := w.badgeCatalog()
-	ids := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) ([]string, error) {
-		owned, err := user.BadgeIDs(ctx)
-		if w.account.handleSessionExpiry(user, err) {
-			return nil, nil
+	ui.Current().Post(func() {
+		if w.account.user.Peek() == user {
+			w.account.badgeUser.Set(user)
 		}
-		return owned, err
 	})
 	ui.Errored(func(err error, retry func()) {
 		ui.Text(err.Error())
@@ -290,7 +288,12 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	}, func() {
 		ui.Loading(func() { ui.Spinner() }, func() {
 			ui.Dynamic(func() {
-				badges := ids.Get()
+				owned := w.account.badgeIDs.Get()
+				if owned.user != user {
+					ui.Spinner()
+					return
+				}
+				badges := owned.ids
 				if len(badges) == 0 {
 					ui.Text(locales.NoBadges()).Style(s.TextColor(s.Palette.TextMuted))
 					return
@@ -328,7 +331,7 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 						w.notifyError(locales.RedeemFailed(), err)
 						return
 					}
-					ui.Refresh(ids)
+					ui.Refresh(w.account.badgeIDs)
 				})
 			}()
 		})

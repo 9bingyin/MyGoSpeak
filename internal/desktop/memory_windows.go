@@ -47,8 +47,16 @@ func processMemory(pid int) processUsage {
 			if size == unsafe.Sizeof(counters) && counters.privateWorkingSet != missing {
 				usage.detail = new(uint64(counters.privateWorkingSet))
 			}
+			switch {
+			case counters.privateUsage > 0:
+				usage.primary = usage.commit
+			case counters.workingSet > 0:
+				usage.primary = usage.resident
+			}
 			return usage
 		}
 	}
 	return processUsage{}
 }
+
+func trimNativeHeap() bool { return false }

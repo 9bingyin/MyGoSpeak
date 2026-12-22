@@ -45,6 +45,8 @@ type accountController struct {
 	selected            *ui.Signal[string]
 	upgrading           *ui.Signal[bool]
 	cancelUpgrade       context.CancelFunc
+	badgeUser           *ui.Signal[*myteamspeak.Account]
+	badgeIDs            *ui.Async[ownedBadges]
 }
 
 func newAccountController(w *Window, secrets SessionSecrets) accountController {
@@ -59,7 +61,26 @@ func newAccountController(w *Window, secrets SessionSecrets) accountController {
 		base:         ui.NewSignal[*myteamspeak.Snapshot](nil),
 		selected:     ui.NewSignal(""),
 		upgrading:    ui.NewSignal(false),
+		badgeUser:    ui.NewSignal[*myteamspeak.Account](nil),
 	}
+}
+
+type ownedBadges struct {
+	user *myteamspeak.Account
+	ids  []string
+}
+
+func (a *accountController) watchBadges() {
+	a.badgeIDs = ui.NewAsync(a.badgeUser.Get, func(ctx context.Context, user *myteamspeak.Account) (ownedBadges, error) {
+		if user == nil {
+			return ownedBadges{}, nil
+		}
+		ids, err := user.BadgeIDs(ctx)
+		if ctx.Err() == nil && a.handleSessionExpiry(user, err) {
+			return ownedBadges{}, nil
+		}
+		return ownedBadges{user, ids}, err
+	})
 }
 
 func (a *accountController) saveProfile(next storage.Profile) bool {
@@ -186,6 +207,7 @@ func (a *accountController) loadAccount(user *myteamspeak.Account, err error, fr
 	a.dispatch(func() {
 		a.busy.Set(false)
 		a.closeProfileDialogs()
+		a.badgeUser.Set(nil)
 		a.base.Set(base)
 		a.user.Set(user)
 		a.voiceProfile = &teamspeak.AccountProfile{ProfileProvider: accountProfile{user}}
@@ -348,6 +370,7 @@ func (a *accountController) endAccount(reason error) {
 		local, err := a.store.Load()
 		a.notifyError(locales.OpenProfileFailed(), err)
 		a.dispatch(func() {
+			a.badgeUser.Set(nil)
 			a.user.Set(nil)
 			a.base.Set(nil)
 			a.setError(reason)

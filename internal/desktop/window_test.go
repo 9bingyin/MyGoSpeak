@@ -1909,6 +1909,12 @@ func TestDebugMemoryOnlyRefreshesWhileVisible(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForUI(t, flush, "audio heap", func() bool { return tt.HasText("3.0 MiB") })
+	if tt.HasExactText("常驻内存") {
+		t.Error("memory details should start collapsed")
+	}
+	if err := tt.Click("详细信息"); err != nil {
+		t.Fatal(err)
+	}
 	for _, label := range []string{"常驻内存", "Go 映射总量", "Go 物理内存 *", "Go 堆对象", "GC 次数", "聊天缩略图 *", "待发送预览图 *", "头像与图标 *"} {
 		if !tt.HasExactText(label) {
 			t.Errorf("missing memory label %q", label)
@@ -2613,12 +2619,12 @@ func TestChatImageViewer(t *testing.T) {
 	if w.zoomImage.Peek() != nil {
 		t.Fatal("Escape kept the image viewer open")
 	}
-	if w.chatThumbBytes <= 0 || w.chatThumbBytes > 600*600*4 || w.chatFileBytes != 0 {
-		t.Fatalf("chat image buffers: %d pixel bytes, %d file bytes", w.chatThumbBytes, w.chatFileBytes)
+	if stats := w.readUIMemoryStats(); stats.thumbs <= 0 || stats.thumbs > 600*600*4 || stats.files != 0 {
+		t.Fatalf("chat image buffers: %d pixel bytes, %d file bytes", stats.thumbs, stats.files)
 	}
 	svc.publish(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SelfChannelID: 8})
 	flush()
-	if w.chatThumbBytes != 0 || w.chatFileBytes != 0 {
+	if stats := w.readUIMemoryStats(); stats.thumbs != 0 || stats.files != 0 {
 		t.Fatal("chat image still counted after leaving the channel")
 	}
 }

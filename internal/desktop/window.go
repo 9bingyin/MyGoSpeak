@@ -23,6 +23,7 @@ import (
 	"mygospeak/internal/errutil"
 	"mygospeak/internal/live"
 	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/netproxy"
 	"mygospeak/internal/storage"
 	"mygospeak/internal/teamspeak"
 	"mygospeak/locales"
@@ -160,6 +161,8 @@ type Stores struct {
 	Config       *storage.ConfigStore
 	State        *storage.StateStore
 	Secrets      SessionSecrets
+	Dirs         storage.AppDirs
+	LogsDir      string
 	ChatImageDir string
 }
 
@@ -174,12 +177,16 @@ type Window struct {
 	store         *storage.ProfileStore
 	configStore   *storage.ConfigStore
 	stateStore    *storage.StateStore
+	secrets       SessionSecrets
+	dirs          storage.AppDirs
+	logsDir       string
 	profile       *ui.Signal[storage.Profile]
 	account       accountController
 	mediaCtx      context.Context
 	cancelMedia   context.CancelFunc
 	bookmarkIcons map[string]ui.ImageSource
 	artwork       map[teamspeak.Artwork]*artworkLoad
+	artworkTick   uint64
 	downloadSlots chan struct{}
 	badges        *ui.Signal[map[string]myteamspeak.Badge]
 	loadingBadges bool
@@ -206,6 +213,14 @@ type Window struct {
 	lightTheme, darkTheme *ui.Signal[int]
 	themeAccent           *ui.Signal[int]
 	liquidGlass           *ui.Signal[bool]
+	proxyConfig           *ui.Signal[storage.ProxyConfig]
+	proxyApplying         *ui.Signal[bool]
+	proxyRevision         uint64
+	storageClearing       *ui.Signal[storageKindKey]
+	memoryLimitEnabled    *ui.Signal[bool]
+	memoryLimitMB         *ui.Signal[int]
+	testProxyConn         func(context.Context, storage.ProxyConfig, string, string) netproxy.TestResult
+	inspectSystemProxy    func(string) netproxy.SystemSummary
 	glassEnabled          func() bool
 	configLoaded          bool
 	stateLoaded           bool
@@ -217,14 +232,16 @@ type Window struct {
 	memberDrag    *ui.Signal[*memberDrag]
 	seenChannels  map[ts.ChannelID]bool
 
-	composer                      *richtext.Document
-	composerHeight                *ui.Signal[float32]
-	draftImage                    *ui.Signal[*draftImage]
-	zoomImage                     *ui.Signal[*chatImage]
-	chatImageDir                  string
-	chatThumbBytes, chatFileBytes int
-	imageBusy                     *ui.Signal[bool]
-	cancelImage                   context.CancelFunc
+	composer       *richtext.Document
+	composerHeight *ui.Signal[float32]
+	draftImage     *ui.Signal[*draftImage]
+	zoomImage      *ui.Signal[*chatImage]
+	chatImageDir   string
+	chatImages     map[string]*cachedChatImage
+	chatImageTick  uint64
+
+	imageBusy   *ui.Signal[bool]
+	cancelImage context.CancelFunc
 
 	cancelMute     context.CancelFunc
 	manualMicMuted *ui.Signal[bool]
@@ -257,16 +274,22 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 	ctx, cancel := context.WithCancel(context.Background())
 
 	defaults := storage.DefaultAudioConfig()
+	proxyDefaults := storage.DefaultProxyConfig()
+	memoryDefaults := storage.DefaultMemoryConfig()
 	w := &Window{
 		service:      service,
 		ptt:          newPTTState(),
 		store:        stores.Profiles,
+		secrets:      stores.Secrets,
+		dirs:         stores.Dirs,
+		logsDir:      stores.LogsDir,
 		chatImageDir: stores.ChatImageDir,
 		configStore:  stores.Config,
 		stateStore:   stores.State,
 		profile:      ui.NewSignalFunc(storage.Profile{}, nil),
 
 		artwork:           make(map[teamspeak.Artwork]*artworkLoad),
+		chatImages:        make(map[string]*cachedChatImage),
 		toastAvatars:      make(map[string]avatarSource),
 		downloadSlots:     make(chan struct{}, 3),
 		rawDispatch:       dispatch,
@@ -280,31 +303,36 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		quickAddress:      ui.NewSignal(""),
 		quickNickname:     ui.NewSignal("TeamSpeakUser"),
 
-		language:       ui.NewSignal(""),
-		themeMode:      ui.NewSignal(0),
-		lightTheme:     ui.NewSignal(0),
-		darkTheme:      ui.NewSignal(0),
-		themeAccent:    ui.NewSignal(0),
-		liquidGlass:    ui.NewSignal(false),
-		treeExpanded:   ui.NewSet[treeNodeKey](),
-		treeSelection:  ui.NewSet[treeNodeKey](),
-		memberDrag:     ui.NewSignal[*memberDrag](nil),
-		seenChannels:   make(map[ts.ChannelID]bool),
-		composer:       richtext.NewDocument(richtext.Text{}),
-		composerHeight: ui.NewSignal[float32](0),
-		draftImage:     ui.NewSignal[*draftImage](nil),
-		zoomImage:      ui.NewSignal[*chatImage](nil),
-		imageBusy:      ui.NewSignal(false),
-		memberVolumes:  ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
-		memberPrompt:   ui.NewSignal[*memberPrompt](nil),
-		manualMicMuted: ui.NewSignal(false),
-		micMuted:       ui.NewSignal(false),
-		speakerMuted:   ui.NewSignal(false),
-		away:           ui.NewSignal(false),
-		awayMessage:    ui.NewSignal(""),
-		afkPopoverOpen: ui.NewSignal(false),
-		afkEditingMsg:  ui.NewSignal(false),
-		afkDraftMsg:    ui.NewSignal(""),
+		language:           ui.NewSignal(""),
+		themeMode:          ui.NewSignal(0),
+		lightTheme:         ui.NewSignal(0),
+		darkTheme:          ui.NewSignal(0),
+		themeAccent:        ui.NewSignal(0),
+		liquidGlass:        ui.NewSignal(false),
+		proxyConfig:        ui.NewSignalFunc(proxyDefaults, storage.ProxyConfig.Equal),
+		proxyApplying:      ui.NewSignal(false),
+		storageClearing:    ui.NewSignal(storageKindKey("")),
+		memoryLimitEnabled: ui.NewSignal(memoryDefaults.LimitEnabled),
+		memoryLimitMB:      ui.NewSignal(memoryDefaults.LimitMB),
+		treeExpanded:       ui.NewSet[treeNodeKey](),
+		treeSelection:      ui.NewSet[treeNodeKey](),
+		memberDrag:         ui.NewSignal[*memberDrag](nil),
+		seenChannels:       make(map[ts.ChannelID]bool),
+		composer:           richtext.NewDocument(richtext.Text{}),
+		composerHeight:     ui.NewSignal[float32](0),
+		draftImage:         ui.NewSignal[*draftImage](nil),
+		zoomImage:          ui.NewSignal[*chatImage](nil),
+		imageBusy:          ui.NewSignal(false),
+		memberVolumes:      ui.NewSignalFunc(map[string]storage.MemberVolume{}, maps.Equal[map[string]storage.MemberVolume]),
+		memberPrompt:       ui.NewSignal[*memberPrompt](nil),
+		manualMicMuted:     ui.NewSignal(false),
+		micMuted:           ui.NewSignal(false),
+		speakerMuted:       ui.NewSignal(false),
+		away:               ui.NewSignal(false),
+		awayMessage:        ui.NewSignal(""),
+		afkPopoverOpen:     ui.NewSignal(false),
+		afkEditingMsg:      ui.NewSignal(false),
+		afkDraftMsg:        ui.NewSignal(""),
 		connectForm: connectFormState{
 			identityID:     ui.NewSignal(""),
 			open:           ui.NewSignal(false),
@@ -463,9 +491,11 @@ func (w *Window) View() {
 			return mygo.ThemeLight
 		}, func(theme, _ mygo.ThemeSource) { win.SetWindowButtonsTheme(theme) })
 	}
+	w.account.watchBadges()
 	w.watchVoiceProfile()
 	w.watchPTT()
 	if w.configLoaded {
+		w.restoreProxyConfig(w.proxyConfig.Peek())
 		w.watchConfig()
 	}
 	if w.stateLoaded {
@@ -532,6 +562,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.live.picker.Set(nil)
 		w.clearImage()
 		w.zoomImage.Set(nil)
+		clear(w.chatImages)
 	}
 	if newConnection || snap.Status != ts.StatusConnected {
 		w.treeSelection.Clear()
@@ -929,7 +960,10 @@ func (w *Window) loadConfig() {
 	w.audio.syncConfig(cfg.Audio)
 	w.ptt.load(cfg.Transmission)
 	w.sounds.load(cfg.Sounds)
-
+	w.proxyConfig.Set(cfg.Proxy.Clone())
+	w.memoryLimitEnabled.Set(cfg.Memory.LimitEnabled)
+	w.memoryLimitMB.Set(cfg.Memory.LimitMB)
+	applyGoMemoryLimit(cfg.Memory.LimitEnabled, cfg.Memory.LimitMB)
 }
 
 func (w *Window) watchConfig() {
@@ -953,6 +987,11 @@ func (w *Window) watchConfig() {
 			Transmission: w.ptt.config(),
 			Sounds:       w.sounds.config(),
 			Live:         liveToConfig(w.live.settings.Get()),
+			Proxy:        w.proxyConfig.Get().Clone(),
+			Memory: storage.MemoryConfig{
+				LimitEnabled: w.memoryLimitEnabled.Get(),
+				LimitMB:      w.memoryLimitMB.Get(),
+			},
 		}
 	}, func(next, prev storage.Config) {
 		if first {
@@ -963,7 +1002,7 @@ func (w *Window) watchConfig() {
 			w.flushConfig = nil
 			w.notifyError(locales.SavePrefsFailed(), w.configStore.Save(next))
 		}
-		if next.Sounds.Volume != prev.Sounds.Volume || next.Transmission.ReleaseMS != prev.Transmission.ReleaseMS {
+		if next.Memory.LimitMB != prev.Memory.LimitMB || next.Sounds.Volume != prev.Sounds.Volume || next.Transmission.ReleaseMS != prev.Transmission.ReleaseMS {
 			cancel := c.After(200*time.Millisecond, save)
 			ui.OnCleanup(cancel)
 			w.flushConfig = save

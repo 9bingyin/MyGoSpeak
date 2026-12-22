@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,10 +11,12 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/netimage"
 
 	"mygospeak/internal/audioengine"
 	"mygospeak/internal/desktop"
 	"mygospeak/internal/live"
+	"mygospeak/internal/netproxy"
 	"mygospeak/internal/storage"
 	"mygospeak/internal/teamspeak"
 	"mygospeak/internal/voice"
@@ -52,6 +55,8 @@ func main() {
 	mygo.App.SetPath(mygo.PathUserData, dirs.State)
 	mygo.App.SetPath(mygo.PathCache, dirs.Cache)
 	mygo.App.SetPath(mygo.PathLogs, logsDir)
+	netimage.SetClient(&http.Client{Transport: netproxy.Default().Transport(), Timeout: 30 * time.Second})
+	mygo.Updater.SetHTTPClient(&http.Client{Transport: netproxy.Default().Transport()})
 
 	mygo.App.WhenReady(func() {
 		secrets := keychain{mygo.Secrets}
@@ -91,6 +96,8 @@ func main() {
 			Config:       configStore,
 			State:        stateStore,
 			Secrets:      secrets,
+			Dirs:         dirs,
+			LogsDir:      logsDir,
 			ChatImageDir: images.dir,
 		}, func(fn func()) {
 			if win != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"net/url"
 	"os"
@@ -72,7 +73,8 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 					ui.Text(locales.SignInForImage(file.Name)).Style(s.TextColor(s.Palette.TextMuted))
 					return
 				}
-				w.renderChatImage(file.Name, func(ctx context.Context) ([]byte, error) { return user.DownloadImage(ctx, serverUID, file) })
+				cacheKey := "myts:" + serverUID + ":" + file.User + ":" + file.ID
+				w.renderChatImage(cacheKey, file.Name, func(ctx context.Context) ([]byte, error) { return user.DownloadImage(ctx, serverUID, file) })
 			})
 		default:
 			ui.Text(file.Name).Selectable()
@@ -95,7 +97,8 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 		}
 		gen := w.snapshot.Peek().SessionGen
 		renderChatMarkdown(strings.TrimSpace(text[:m[0]]), restore)
-		w.renderChatImage(path.Base(name), func(ctx context.Context) ([]byte, error) {
+		cacheKey := fmt.Sprintf("ch:%d:%d:%s", gen, channel, name)
+		w.renderChatImage(cacheKey, path.Base(name), func(ctx context.Context) ([]byte, error) {
 			return w.service.DownloadChannelImage(ctx, gen, channel, name)
 		})
 		text = text[m[1]:]
@@ -126,12 +129,22 @@ func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, er
 	return bitmap, format, size, err
 }
 
+const maxCachedChatImages = 48
+
 type chatImage struct {
 	name         string
 	size         image.Point
 	thumbnail    *ui.Bitmap
 	original     []byte
 	originalPath string
+}
+
+type cachedChatImage struct {
+	photo    *chatImage
+	cancel   context.CancelFunc
+	waiters  map[*ui.AsyncSource[*chatImage]]struct{}
+	users    int
+	lastUsed uint64
 }
 
 func (img *chatImage) hasOriginal() bool {
@@ -166,39 +179,87 @@ func spillOriginalImage(dir string, data []byte) string {
 	return p
 }
 
-func (w *Window) renderChatImage(name string, download func(context.Context) ([]byte, error)) {
-	source := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (*chatImage, error) {
-		ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		defer cancel()
-		select {
-		case w.downloadSlots <- struct{}{}:
-			defer func() { <-w.downloadSlots }()
-		case <-ctx.Done():
-			return nil, ctx.Err()
+func (w *Window) evictIdleChatImages(limit int) {
+	zoomed := w.zoomImage.Peek()
+	evictIdle(w.chatImages, limit, func(entry *cachedChatImage) (uint64, bool) {
+		return entry.lastUsed, entry.users == 0 && entry.photo != nil && entry.photo != zoomed
+	})
+}
+
+func (w *Window) clearIdleChatImages() {
+	w.evictIdleChatImages(0)
+}
+
+func (w *Window) renderChatImage(cacheKey, name string, download func(context.Context) ([]byte, error)) {
+	entry := w.chatImages[cacheKey]
+	if entry == nil {
+		entry = &cachedChatImage{}
+		w.chatImages[cacheKey] = entry
+	}
+	w.chatImageTick++
+	entry.lastUsed = w.chatImageTick
+	entry.users++
+	ui.OnCleanup(func() {
+		entry.users--
+		if entry.users != 0 {
+			return
 		}
-		data, err := download(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		const previewSide = 600
-		bitmap, _, size, err := decodeThumbnail(data, previewSide)
-		if err != nil {
-			return nil, err
-		}
-		photo := &chatImage{name: name, size: size, thumbnail: bitmap}
-		if max(size.X, size.Y) > previewSide {
-			if p := spillOriginalImage(w.chatImageDir, data); p != "" {
-				photo.originalPath = p
-				runtime.AddCleanup(photo, func(file string) { _ = os.Remove(file) }, p)
-			} else {
-				photo.original = data
+		if entry.photo == nil {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+			if w.chatImages[cacheKey] == entry {
+				delete(w.chatImages, cacheKey)
 			}
 		}
-		return photo, nil
+		w.evictIdleChatImages(maxCachedChatImages)
 	})
+	if entry.photo != nil {
+		w.renderChatImageThumbnail(entry.photo)
+		return
+	}
+	source, receiver := ui.NewAsyncSource[*chatImage]()
+	if entry.waiters == nil {
+		entry.waiters = make(map[*ui.AsyncSource[*chatImage]]struct{})
+	}
+	entry.waiters[receiver] = struct{}{}
+	ui.OnCleanup(func() { delete(entry.waiters, receiver) })
+	start := func() {
+		if entry.cancel != nil {
+			return
+		}
+		ctx, cancel := context.WithCancel(w.ctx)
+		entry.cancel = cancel
+		go func() {
+			photo, err := w.downloadChatImage(ctx, name, download)
+			w.dispatch(func() {
+				defer cancel()
+				if ctx.Err() != nil {
+					return
+				}
+				entry.cancel = nil
+				entry.photo = photo
+				for waiter := range entry.waiters {
+					if err != nil {
+						waiter.Reject(err)
+					} else {
+						waiter.OnRetry(nil)
+						waiter.Resolve(photo)
+					}
+				}
+				if err == nil {
+					entry.waiters = nil
+				}
+			})
+		}()
+	}
+	receiver.OnRetry(func() {
+		for waiter := range entry.waiters {
+			waiter.SetPending()
+		}
+		start()
+	})
+	start()
 	ui.Errored(func(err error, retry func()) {
 		ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Column().Style(s.MinWidth(0), s.Gap(2)).Children(func() {
@@ -214,19 +275,49 @@ func (w *Window) renderChatImage(name string, download func(context.Context) ([]
 				if photo == nil {
 					return
 				}
-				width, height := ui.ImageSize(photo.thumbnail)
-				pixels, file := int(width*height)*4, cap(photo.original)
-				w.chatThumbBytes += pixels
-				w.chatFileBytes += file
-				ui.OnCleanup(func() {
-					w.chatThumbBytes -= pixels
-					w.chatFileBytes -= file
-				})
-				scale := min(1, 300/width, 200/height)
-				ui.ButtonBase().Label(locales.ViewImage(name)).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
-					ui.Image(photo.thumbnail).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
-				})
+				w.renderChatImageThumbnail(photo)
 			})
 		})
 	})
+}
+
+func (w *Window) renderChatImageThumbnail(photo *chatImage) {
+	width, height := ui.ImageSize(photo.thumbnail)
+	scale := min(1, 300/width, 200/height)
+	ui.ButtonBase().Label(locales.ViewImage(photo.name)).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
+		ui.Image(photo.thumbnail).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
+	})
+}
+
+func (w *Window) downloadChatImage(ctx context.Context, name string, download func(context.Context) ([]byte, error)) (*chatImage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	select {
+	case w.downloadSlots <- struct{}{}:
+		defer func() { <-w.downloadSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	data, err := download(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	const previewSide = 600
+	bitmap, _, size, err := decodeThumbnail(data, previewSide)
+	if err != nil {
+		return nil, err
+	}
+	photo := &chatImage{name: name, size: size, thumbnail: bitmap}
+	if max(size.X, size.Y) > previewSide {
+		if p := spillOriginalImage(w.chatImageDir, data); p != "" {
+			photo.originalPath = p
+			runtime.AddCleanup(photo, func(file string) { _ = os.Remove(file) }, p)
+		} else {
+			photo.original = data
+		}
+	}
+	return photo, nil
 }

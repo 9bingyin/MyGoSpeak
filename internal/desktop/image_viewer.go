@@ -151,7 +151,13 @@ func (w *Window) renderZoomableImage(photo *chatImage, expanded *ui.Signal[bool]
 				}
 				return ui.DecodeBitmapScaled(raw, side)
 			})
-			source = func() ui.ImageSource { return bitmap.Get() }
+			shown := ui.NewSignal[ui.ImageSource](photo.thumbnail)
+			ui.Watch(bitmap.Get, func(next, _ *ui.Bitmap) {
+				if next != nil {
+					shown.Set(next)
+				}
+			})
+			source = shown.Get
 		}
 		ui.Image(source).Fit(ui.Contain).Label(locales.OriginalImage()).Style(s.Position(s.Absolute), s.Dynamic(func() s.Attr {
 			box, v := size.Get(), visible.Get()

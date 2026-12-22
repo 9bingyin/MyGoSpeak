@@ -730,7 +730,7 @@ func (w *Window) renderMemberIcons(icons *ui.Memo[[]memberIcon], ids []string) {
 				ui.Box().Style(s.Width(1), s.Height(12), s.Background(s.Palette.TextMuted.Alpha(.4)), s.NoShrink(true))
 			}
 			for _, badge := range badges {
-				netimage.Image(badge.URL).Tooltip(badge.Name).Style(s.Width(16), s.Height(16), s.NoShrink(true))
+				netimage.Image(badge.URL, badgeImageOptions).Tooltip(badge.Name).Style(s.Width(16), s.Height(16), s.NoShrink(true))
 			}
 		})
 	})

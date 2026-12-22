@@ -108,15 +108,25 @@ func (w *Window) renderIcon(id ts.IconID, fallback *ui.SVG, label string, size f
 	})
 }
 
+var badgeImageOptions = netimage.Options{
+	MaxSide:     96,
+	NoFade:      true,
+	Placeholder: s.Transparent,
+}
+
+const maxCachedArtwork = 256
+
 type artworkResult struct {
 	image  ui.ImageSource
 	failed bool
 }
 
 type artworkLoad struct {
-	result *ui.Signal[artworkResult]
-	users  int
-	cancel context.CancelFunc
+	result   *ui.Signal[artworkResult]
+	users    int
+	done     bool
+	lastUsed uint64
+	cancel   context.CancelFunc
 }
 
 func (w *Window) artworkFor(key teamspeak.Artwork) *ui.Signal[artworkResult] {
@@ -125,22 +135,62 @@ func (w *Window) artworkFor(key teamspeak.Artwork) *ui.Signal[artworkResult] {
 		ctx, cancel := context.WithCancel(w.mediaCtx)
 		load = &artworkLoad{result: ui.NewSignal(artworkResult{}), cancel: cancel}
 		w.artwork[key] = load
-		w.loadArtwork(ctx, key, load.result)
+		w.loadArtwork(ctx, key, load)
 	}
+	w.artworkTick++
+	load.lastUsed = w.artworkTick
 	load.users++
 	ui.OnCleanup(func() {
 		load.users--
-		if load.users == 0 {
+		if load.users > 0 {
+			return
+		}
+		if !load.done || load.result.Peek().failed {
 			load.cancel()
 			if w.artwork[key] == load {
 				delete(w.artwork, key)
 			}
+			return
 		}
+		w.evictIdleArtwork(maxCachedArtwork)
 	})
 	return load.result
 }
 
-func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, sig *ui.Signal[artworkResult]) {
+func evictIdle[K comparable, V any](entries map[K]V, limit int, idle func(V) (uint64, bool)) {
+	if limit == 0 {
+		for key, v := range entries {
+			if _, ok := idle(v); ok {
+				delete(entries, key)
+			}
+		}
+		return
+	}
+	for len(entries) > limit {
+		var oldest K
+		var tick uint64
+		found := false
+		for k, v := range entries {
+			if last, ok := idle(v); ok && (!found || last < tick) {
+				oldest, tick, found = k, last, true
+			}
+		}
+		if !found {
+			return
+		}
+		delete(entries, oldest)
+	}
+}
+
+func (w *Window) evictIdleArtwork(limit int) {
+	evictIdle(w.artwork, limit, func(load *artworkLoad) (uint64, bool) {
+		return load.lastUsed, load.users == 0 && load.done
+	})
+}
+
+func (w *Window) clearIdleArtwork() { w.evictIdleArtwork(0) }
+
+func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, load *artworkLoad) {
 	gen := w.snapshot.Peek().SessionGen
 	go func() {
 		select {
@@ -175,12 +225,15 @@ func (w *Window) loadArtwork(ctx context.Context, key teamspeak.Artwork, sig *ui
 			if ctx.Err() != nil {
 				return
 			}
+			load.cancel()
+			load.done = true
 			if snap := w.snapshot.Peek(); source != nil && key.Icon != 0 && snap.View.Server.IconID == key.Icon {
 				if _, bookmarked := w.bookmarkIcons[snap.Address]; bookmarked {
 					w.bookmarkIcons[snap.Address] = source
 				}
 			}
-			sig.Set(artworkResult{image: source, failed: source == nil})
+			load.result.Set(artworkResult{image: source, failed: source == nil})
+
 		})
 	}()
 }

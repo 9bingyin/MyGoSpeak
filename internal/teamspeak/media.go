@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -14,6 +15,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/file/s3"
 
 	"mygospeak/internal/myteamspeak"
+	"mygospeak/internal/netproxy"
 )
 
 // Artwork identifies an icon or a particular revision of a member's avatar.
@@ -31,9 +33,15 @@ func (s *Session) DownloadArtwork(ctx context.Context, gen uint64, key Artwork) 
 	return downloadArtwork(ctx, cli, key)
 }
 
+func s3Files(cli *tsclient.Client) *s3.Files {
+	return s3.New(cli, s3.Options{Transfer: s3.TransferOptions{
+		HTTPClient: &http.Client{Transport: netproxy.Default().Transport()},
+	}})
+}
+
 func downloadArtwork(ctx context.Context, cli *tsclient.Client, key Artwork) (data []byte, err error) {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
-		files := s3.New(cli, s3.Options{})
+		files := s3Files(cli)
 		if key.Icon != 0 {
 			data, _, err = files.DownloadIcon(ctx, key.Icon, s3.TransferOptions{})
 		} else {
@@ -207,14 +215,14 @@ func (s *Session) DownloadChannelImage(ctx context.Context, gen uint64, channel 
 
 func uploadChannelImage(ctx context.Context, cli *tsclient.Client, channel ts.ChannelID, name string, data []byte) error {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
-		return s3.New(cli, s3.Options{}).Upload(ctx, channel, "/"+name, data, s3.UploadOptions{})
+		return s3Files(cli).Upload(ctx, channel, "/"+name, data, s3.UploadOptions{})
 	}
 	return classic.New(cli, classic.Options{}).Upload(ctx, channel, "/"+name, data, classic.UploadOptions{})
 }
 
 func downloadChannelImage(ctx context.Context, cli *tsclient.Client, channel ts.ChannelID, path string) ([]byte, error) {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
-		return s3.New(cli, s3.Options{}).Download(ctx, channel, path, s3.DownloadOptions{MaxSize: myteamspeak.MaxImageBytes})
+		return s3Files(cli).Download(ctx, channel, path, s3.DownloadOptions{MaxSize: myteamspeak.MaxImageBytes})
 	}
 	return classic.New(cli, classic.Options{}).Download(ctx, channel, path, classic.DownloadOptions{MaxSize: myteamspeak.MaxImageBytes})
 }
