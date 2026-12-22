@@ -403,7 +403,7 @@ func (w *Window) renderMemory() {
 		{label: locales.MemorySegNative, bytes: func() uint64 { return snap.Get().breakdown.native }, color: colorSegmentMuted},
 	}
 
-	ui.Column().Style(s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18), s.Gap(14)).Children(func() {
+	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(12)).Children(func() {
 			ui.Column().Style(s.MinWidth(0), s.Gap(3)).Children(func() {
 				ui.Text(func() string {

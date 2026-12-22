@@ -54,7 +54,7 @@ func (w *Window) renderDebugTab() {
 			history.Set(w.service.ConnectionLogs())
 		}, sameHistory[teamspeak.LogEntry])
 	})
-	ui.Row().Style(s.Width(s.Fill), s.Padding(16, 24), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+	settingsToolbar(func() {
 		ui.Segmented(section, locales.Connection(), locales.VoiceStats(), locales.Memory(), locales.Logs())
 		ui.Spacer()
 		ui.Show(func() bool { return section.Get() == debugLogs && len(history.Get()) > 0 }, func() {
@@ -85,9 +85,7 @@ func (w *Window) renderDebugTab() {
 			case debugMemory:
 				render = w.renderMemory
 			}
-			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 24, 24, 24), s.Gap(12)).Children(render)
-			})
+			settingsPage(render)
 		})
 	})
 }
@@ -316,7 +314,7 @@ func metricTile(label string, value func() string) {
 }
 
 func renderConnectionLogs(history *ui.Signal[[]teamspeak.LogEntry]) {
-	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.Padding(0, 24, 24, 24)).Children(func() {
+	ui.Column().Style(settingsPageStyle, s.Grow(1)).Children(func() {
 		ui.Show(func() bool { return len(history.Get()) > 0 }, func() {
 			ui.List(history, func(e teamspeak.LogEntry) uint64 { return e.ID }, func(e teamspeak.LogEntry, _ ui.ListRow) {
 				renderLogLine(e.Line)

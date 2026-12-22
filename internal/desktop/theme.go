@@ -190,26 +190,28 @@ func (w *Window) buttonGlass() ui.Material {
 }
 
 func (w *Window) renderSettingsAppearanceTab() {
-	tags := append([]string{""}, locales.Catalog.Languages()...)
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		ui.Text(locales.Language()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.SelectNamed(w.language, tags, func(tag string) string {
-			if tag == "" {
-				return locales.System()
-			}
-			return cmp.Or(i18n.Autonym(tag), tag)
-		}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() {
-			if w.setLocale != nil {
-				// SetLocale can remount the view. Let the config watcher save this edit first.
-				w.dispatch(func() { w.setLocale(w.language.Peek()) })
-			}
+	settingsGroup(func() {
+		tags := append([]string{""}, locales.Catalog.Languages()...)
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+			ui.Text(locales.Language()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+			ui.SelectNamed(w.language, tags, func(tag string) string {
+				if tag == "" {
+					return locales.System()
+				}
+				return cmp.Or(i18n.Autonym(tag), tag)
+			}).Label(locales.Language()).Style(s.Width(184)).OnChange(func() {
+				if w.setLocale != nil {
+					// SetLocale can remount the view. Let the config watcher save this edit first.
+					w.dispatch(func() { w.setLocale(w.language.Peek()) })
+				}
+			})
 		})
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
+			ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
+			ui.Segmented(w.themeMode, locales.System(), locales.Dark(), locales.Light())
+		})
+		renderSettingsSwitchRow(locales.LiquidGlass(), "", w.liquidGlass, locales.EnableLiquidGlass(), nil)
 	})
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		ui.Text(locales.Mode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(14), s.FontWeight(s.Medium))
-		ui.Segmented(w.themeMode, locales.System(), locales.Dark(), locales.Light())
-	})
-	renderSettingsSwitchRow(locales.LiquidGlass(), "", w.liquidGlass, locales.EnableLiquidGlass(), nil)
 	w.renderThemeChoices(locales.LightTheme(), w.lightTheme, lightThemes)
 	w.renderThemeChoices(locales.DarkTheme(), w.darkTheme, darkThemes)
 	ui.Show(func() bool { return w.lightTheme.Get() != 0 || w.darkTheme.Get() != 0 }, func() {
@@ -240,7 +242,7 @@ func (w *Window) renderSettingsAppearanceTab() {
 }
 
 func (w *Window) renderThemeChoices(title string, selected *ui.Signal[int], themes []themePreset) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(16), s.Gap(12), s.Radius(12), s.Background(colorElevatedBg)).Children(func() {
+	ui.Column().Style(settingsCardStyle, s.Gap(12)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(9)).Children(func() {
 			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 			ui.Show(func() bool { return ui.Current().Theme().Dark == themes[0].base.Dark }, func() {

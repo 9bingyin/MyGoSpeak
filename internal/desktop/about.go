@@ -122,7 +122,7 @@ func (w *Window) openLogsFolder() {
 
 func (w *Window) renderAboutTab() {
 	section := ui.NewSignal(0)
-	ui.Row().Style(s.Padding(16, 24, 0, 24), s.NoShrink(true)).Children(func() {
+	settingsToolbar(func() {
 		ui.Segmented(section, locales.AboutOverview(), locales.AboutLicenses())
 	})
 	ui.DynamicOn(section.Get, func(index int) {
@@ -138,13 +138,7 @@ func (w *Window) renderAboutOverview() {
 	version := formatVersion(mygo.App.Version())
 
 	// Brand hero card
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Background(colorElevatedBg),
-		s.Radius(12),
-		s.Padding(20),
-		s.Gap(14),
-	).Children(func() {
+	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {

@@ -65,9 +65,7 @@ func (w *Window) renderUpdatesTab() {
 	busy := func() bool { return u.phase.Get().busy() }
 	channelLocked := func() bool { return !w.configLoaded || w.configStore.ReadOnly() || busy() || u.ready() }
 
-	ui.Column().Style(
-		s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(20), s.Gap(16),
-	).Children(func() {
+	ui.Column().Style(settingsCardStyle, s.Gap(16)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
@@ -108,13 +106,7 @@ func (w *Window) renderUpdatesTab() {
 	ui.DynamicOn(u.release.Get, renderUpdateNotes)
 
 	// Channel & automatic behavior card
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Background(colorElevatedBg),
-		s.Radius(12),
-		s.Padding(18, 20),
-		s.Gap(16),
-	).Children(func() {
+	ui.Column().Style(settingsCardStyle, s.Gap(16)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			var titleEl, hintEl ui.Element
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
@@ -209,9 +201,7 @@ func renderUpdateNotes(up *mygo.Update) {
 	if up == nil || strings.TrimSpace(up.Notes) == "" {
 		return
 	}
-	ui.Column().Style(
-		s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18, 20), s.Gap(12),
-	).Children(func() {
+	ui.Column().Style(settingsCardStyle, s.Gap(12)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Text(locales.UpdatesNotes()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 			ui.Text(formatVersion(up.Version)).Style(s.Grow(1), s.FontSize(12.5), s.TextColor(s.Palette.TextMuted))

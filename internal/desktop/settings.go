@@ -46,8 +46,15 @@ type settingsState struct {
 	targetLUFS       *ui.Signal[float64]
 }
 
+const settingsInset = 24
+
+var (
+	settingsPageStyle = s.Of(s.Width(s.Fill), s.Padding(22, settingsInset, 30, settingsInset), s.Gap(18))
+	settingsCardStyle = s.Of(s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18), s.Gap(14))
+)
+
 func settingsCard(title string, children func()) {
-	ui.Column().Style(s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18), s.Gap(14)).Children(func() {
+	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 		children()
 	})
@@ -219,7 +226,7 @@ func (w *Window) renderSettingsContent() {
 			s.Width(s.Fill),
 			s.Height(56),
 			s.NoShrink(true),
-			s.Padding(0, 16),
+			s.Padding(0, settingsInset),
 			s.Align(s.Center),
 			s.BorderWidth(0, 0, 1, 0),
 			s.BorderColor(colorHairline),
@@ -262,13 +269,14 @@ func (w *Window) renderSettingsContent() {
 				case settingsTabIdentity:
 					w.renderIdentityTab()
 				case settingsTabPrivacy:
-					renderSettingsSwitchRow(locales.ShareVersion(),
-						locales.ShareVersionHint(),
-						w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
+					settingsGroup(func() {
+						renderSettingsSwitchRow(locales.ShareVersion(), locales.ShareVersionHint(),
+							w.settings.shareClientInfo, locales.ShareRealVersion(), w.applyClientInfo)
+					})
 				case settingsTabLive:
-					w.renderLiveSettings()
+					settingsGroup(w.renderLiveSettings)
 				case settingsTabSounds:
-					w.sounds.renderSettings()
+					settingsGroup(w.sounds.renderSettings)
 				case settingsTabAppearance:
 					w.renderSettingsAppearanceTab()
 				case settingsTabStorage:
@@ -276,19 +284,25 @@ func (w *Window) renderSettingsContent() {
 				case settingsTabUpdates:
 					w.renderUpdatesTab()
 				default:
-					w.renderSettingsVoiceTab()
+					settingsGroup(w.renderSettingsVoiceTab)
 				}
 			})
 		})
 	})
 }
 
+func settingsToolbar(content func()) {
+	ui.Row().Style(s.Width(s.Fill), s.Padding(16, settingsInset, 0, settingsInset), s.Align(s.Center), s.NoShrink(true)).Children(content)
+}
+
 func settingsPage(content func()) {
 	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(22, 24, 30, 24)).Children(func() {
-			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(700), s.Gap(18)).Children(content)
-		})
+		ui.Column().Style(settingsPageStyle).Children(content)
 	})
+}
+
+func settingsGroup(content func()) {
+	ui.Column().Style(settingsCardStyle, s.Gap(18)).Children(content)
 }
 
 func (w *Window) renderSettingsVoiceTab() {

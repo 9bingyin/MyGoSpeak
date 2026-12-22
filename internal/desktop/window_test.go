@@ -761,6 +761,36 @@ func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
 	}
 }
 
+func TestWindowSettingsContentAlignment(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	bounds := func(label string) ui.Rect {
+		t.Helper()
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %q", label)
+		}
+		return r
+	}
+	for _, width := range []float32{1120, 900} {
+		tt.Resize(width, 720)
+		w.showSettings(settingsTabAccount)
+		flush()
+		tt.Advance(time.Second)
+		field := bounds(locales.Email())
+		w.showSettings(settingsTabPrivacy)
+		flush()
+		label, toggle := bounds(locales.ShareVersion()), bounds(locales.ShareRealVersion())
+		if label.X != field.X || toggle.X+toggle.W != field.X+field.W {
+			t.Errorf("width %v: privacy row %v..%v, account field %v..%v", width, label.X, toggle.X+toggle.W, field.X, field.X+field.W)
+		}
+		w.showSettings(settingsTabDebug)
+		flush()
+		if x := bounds(locales.Server()).X; x != field.X {
+			t.Errorf("width %v: diagnostics start at %v, account field at %v", width, x, field.X)
+		}
+	}
+}
+
 func TestWindowSettingsSearch(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
 	w.showSettings(settingsTabAbout)
