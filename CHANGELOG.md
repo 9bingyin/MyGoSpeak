@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.10](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.10) - 2026-12-22
+
+### Added
+
+- In Storage & Network, see how much disk space avatars, chat images, cloud profiles and logs use. Clear individual categories or all caches at once.
+- Choose a direct connection, use the system proxy or configure a proxy manually. Test the connection before applying your settings.
+- In Diagnostics, track memory usage over time, clear in-memory caches and set a soft memory limit for the Go runtime.
+
+### Changed
+
+- Settings pages now use the same margins and card padding, so controls stay aligned as you switch tabs.
+
 ## [0.1.0-alpha.9](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.9) - 2026-12-21
 
 ### Added
