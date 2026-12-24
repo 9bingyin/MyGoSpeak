@@ -11,6 +11,7 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"mygospeak/internal/liveengine"
+	"mygospeak/locales"
 )
 
 const (
@@ -112,24 +113,25 @@ type Source struct {
 func cameraSources(devices []liveengine.CameraDevice) []Source {
 	// Reserve system names before assigning suffixes to duplicate devices.
 	counts := make(map[string]int, len(devices))
-	for _, device := range devices {
-		counts[device.Name] = 0
-	}
 	out := make([]Source, len(devices))
 	for i, device := range devices {
 		name := device.Name
-		counts[name]++
-		if counts[name] > 1 {
-			for {
-				name = fmt.Sprintf("%s (%d)", device.Name, counts[device.Name])
-				if _, taken := counts[name]; !taken {
-					counts[name] = 1
-					break
-				}
-				counts[device.Name]++
-			}
+		if name == "" {
+			name = locales.Camera()
 		}
+		counts[name] = 0
 		out[i] = Source{Kind: stream.SourceCamera, CapKind: "camera", Target: device.ID, Name: name}
+	}
+	for i, src := range out {
+		counts[src.Name]++
+		for counts[src.Name] > 1 {
+			name := fmt.Sprintf("%s (%d)", src.Name, counts[src.Name])
+			if _, taken := counts[name]; !taken {
+				out[i].Name = name
+				break
+			}
+			counts[src.Name]++
+		}
 	}
 	return out
 }

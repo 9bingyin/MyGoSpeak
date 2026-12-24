@@ -670,18 +670,6 @@ func (msgs Messages) AttachmentCode(code int) string {
 	return Catalog.Format(msgs.locale, "attachmentCode", map[string]any{"code": code})
 }
 
-// AudioAppProbe says "音频应用探测"
-// in the language the app shows.
-func AudioAppProbe() string {
-	return Catalog.Say("audioAppProbe", nil)
-}
-
-// AudioAppProbe says "音频应用探测"
-// in the language of msgs.
-func (msgs Messages) AudioAppProbe() string {
-	return Catalog.Format(msgs.locale, "audioAppProbe", nil)
-}
-
 // AudioDeviceStats says "音频设备事件"
 // in the language the app shows.
 func AudioDeviceStats() string {
@@ -9584,6 +9572,18 @@ func Source() string {
 // in the language of msgs.
 func (msgs Messages) Source() string {
 	return Catalog.Format(msgs.locale, "source", nil)
+}
+
+// SourceDiscovery says "来源枚举"
+// in the language the app shows.
+func SourceDiscovery() string {
+	return Catalog.Say("sourceDiscovery", nil)
+}
+
+// SourceDiscovery says "来源枚举"
+// in the language of msgs.
+func (msgs Messages) SourceDiscovery() string {
+	return Catalog.Format(msgs.locale, "sourceDiscovery", nil)
 }
 
 // SourceFailed says "无法选择来源"

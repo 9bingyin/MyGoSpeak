@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/egoist/mygo/native"
@@ -73,6 +74,17 @@ func TestCameraSelectionKeepsDeviceID(t *testing.T) {
 	}
 }
 
+func TestUnnamedCameraUsesLocalLabel(t *testing.T) {
+	name := locales.Camera()
+	sources := cameraSources([]liveengine.CameraDevice{
+		{ID: "one", Name: name},
+		{ID: "two"},
+	})
+	if sources[1].Name != name+" (2)" || sources[1].Target != "two" {
+		t.Fatalf("unnamed camera: %+v", sources[1])
+	}
+}
+
 func TestPublishOptionsHideCameraName(t *testing.T) {
 	cfg := Config{Source: Source{Kind: stream.SourceCamera, Name: "Alice's iPhone"}}
 	if got := cfg.publishOptions().Name; got != locales.Camera() {
@@ -126,6 +138,33 @@ func TestSubprocessProbeAndWorkerCleanup(t *testing.T) {
 	if lastCleanup.IsZero() {
 		t.Fatal("expected lastCleanup timestamp to be recorded after worker exit")
 	}
+}
+
+func TestDiscoveryWorkersDoNotRequestOrCancelMediaReclaim(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var m Manager
+		m.trackWorker(1, WorkerListSources)
+		m.trackWorker(1, "")
+		if m.reclaim != nil {
+			t.Fatal("discovery alone requested memory reclamation")
+		}
+
+		m.trackWorker(2, "preview")
+		m.trackWorker(3, WorkerListSources)
+		m.trackWorker(2, "")
+		if m.reclaim != nil {
+			t.Fatal("scheduled reclamation while a worker was active")
+		}
+		m.trackWorker(3, "")
+		if m.reclaim == nil {
+			t.Fatal("overlapping discovery suppressed preview cleanup")
+		}
+		m.trackWorker(4, WorkerProbe)
+		m.trackWorker(4, "")
+		if m.reclaim == nil || !m.reclaim.Stop() {
+			t.Fatal("codec probe lost pending preview cleanup")
+		}
+	})
 }
 
 func TestWorkerErrorPreservesMacCaptureSentinel(t *testing.T) {

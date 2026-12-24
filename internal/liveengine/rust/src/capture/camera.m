@@ -52,11 +52,18 @@ void le_cameras(void *ctx, void (*add)(void *, const char *, const char *), LECa
 - (CVPixelBufferRef)next:(int)timeout dimensions:(int *)dims error:(LECameraError)err;
 @end
 
+static void resetTransfer(VTPixelTransferSessionRef *session) {
+    if (!*session) return;
+    VTPixelTransferSessionInvalidate(*session);
+    CFRelease(*session);
+    *session = NULL;
+}
+
 @implementation LECamera
 - (void)dealloc {
     CVPixelBufferRelease(_latest);
     CVPixelBufferPoolRelease(_pool);
-    if (_transfer) CFRelease(_transfer);
+    resetTransfer(&_transfer);
 }
 
 - (void)stop {
@@ -81,11 +88,6 @@ void le_cameras(void *ctx, void (*add)(void *, const char *, const char *), LECa
     _ready = [NSCondition new];
     _session = [AVCaptureSession new];
     _output = [AVCaptureVideoDataOutput new];
-    if (![_session canAddInput:input]) return @"cannot attach camera input";
-    [_session addInput:input];
-    if (![_session canAddOutput:_output]) return @"cannot attach camera output";
-    [_session addOutput:_output];
-
     // Choose the smallest format that covers the target, or the largest
     // available for native size. Prefer the closest supported rate at that size.
     AVCaptureDeviceFormat *best = nil;
@@ -115,25 +117,34 @@ void le_cameras(void *ctx, void (*add)(void *, const char *, const char *), LECa
     }
     if (!best) return @"no usable camera format";
     if (![device lockForConfiguration:&error]) return error.description ?: @"cannot lock camera configuration";
-    [_session beginConfiguration];
+    // macOS can reapply the session preset during commit or startup.
     @try {
-        device.activeFormat = best;
-        device.activeVideoMinFrameDuration = duration;
-        device.activeVideoMaxFrameDuration = duration;
+        [_session beginConfiguration];
+        @try {
+            if (![_session canAddInput:input]) return @"cannot attach camera input";
+            [_session addInput:input];
+            if (![_session canAddOutput:_output]) return @"cannot attach camera output";
+            [_session addOutput:_output];
+            device.activeFormat = best;
+            device.activeVideoMinFrameDuration = duration;
+            device.activeVideoMaxFrameDuration = duration;
+        } @finally {
+            [_session commitConfiguration];
+        }
+
+        NSNumber *nv12 = @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
+        NSNumber *pixelFormat = [_output.availableVideoCVPixelFormatTypes containsObject:nv12] ? nv12 : @(kCVPixelFormatType_32BGRA);
+        if (![_output.availableVideoCVPixelFormatTypes containsObject:pixelFormat]) return @"camera does not support NV12 or BGRA";
+        _output.videoSettings = @{(id)kCVPixelBufferPixelFormatTypeKey:pixelFormat};
+        _output.alwaysDiscardsLateVideoFrames = YES;
+        [_output setSampleBufferDelegate:self queue:dispatch_queue_create("mygospeak.camera", DISPATCH_QUEUE_SERIAL)];
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(failed:) name:AVCaptureSessionRuntimeErrorNotification object:_session];
+        [center addObserver:self selector:@selector(failed:) name:AVCaptureDeviceWasDisconnectedNotification object:device];
+        [_session startRunning];
     } @finally {
         [device unlockForConfiguration];
-        [_session commitConfiguration];
     }
-    NSNumber *nv12 = @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
-    NSNumber *pixelFormat = [_output.availableVideoCVPixelFormatTypes containsObject:nv12] ? nv12 : @(kCVPixelFormatType_32BGRA);
-    if (![_output.availableVideoCVPixelFormatTypes containsObject:pixelFormat]) return @"camera does not support NV12 or BGRA";
-    _output.videoSettings = @{(id)kCVPixelBufferPixelFormatTypeKey:pixelFormat};
-    _output.alwaysDiscardsLateVideoFrames = YES;
-    [_output setSampleBufferDelegate:self queue:dispatch_queue_create("mygospeak.camera", DISPATCH_QUEUE_SERIAL)];
-    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
-    [center addObserver:self selector:@selector(failed:) name:AVCaptureSessionRuntimeErrorNotification object:_session];
-    [center addObserver:self selector:@selector(failed:) name:AVCaptureDeviceWasDisconnectedNotification object:device];
-    [_session startRunning];
     if (!_session.running) {
         [_ready lock];
         NSString *reason = _error ?: @"camera session did not start";
@@ -163,7 +174,10 @@ void le_cameras(void *ctx, void (*add)(void *, const char *, const char *), LECa
         if (status) return status;
         status = VTSessionSetProperty(_transfer, kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
                                       kCVImageBufferYCbCrMatrix_ITU_R_709_2);
-        if (status) return status;
+        if (status) {
+            resetTransfer(&_transfer);
+            return status;
+        }
     }
     if (_pool) {
         NSDictionary *attrs = (__bridge NSDictionary *)CVPixelBufferPoolGetPixelBufferAttributes(_pool);

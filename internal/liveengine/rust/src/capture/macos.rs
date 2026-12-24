@@ -59,19 +59,47 @@ fn camera_call<T>(call: impl FnOnce(CameraError) -> T) -> Result<T, LiveError> {
     error.map_or(Ok(result), Err)
 }
 
-pub(crate) fn cameras() -> Result<Vec<CameraDevice>, LiveError> {
-    unsafe extern "C" fn add(ctx: *mut c_void, id: *const c_char, name: *const c_char) {
-        // SAFETY: synchronous callbacks borrow our vector and AVFoundation's UTF-8 strings.
-        unsafe {
-            (*ctx.cast::<Vec<CameraDevice>>()).push(CameraDevice {
-                id: CStr::from_ptr(id).to_string_lossy().into_owned(),
-                name: CStr::from_ptr(name).to_string_lossy().into_owned(),
-            });
+unsafe extern "C" fn add_camera(ctx: *mut c_void, id: *const c_char, name: *const c_char) {
+    let string = |ptr: *const c_char| {
+        if ptr.is_null() {
+            return String::new();
         }
+        // SAFETY: non-null NSString UTF8String pointers live through the callback.
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let id = string(id);
+    if id.is_empty() {
+        return;
     }
+    // SAFETY: le_cameras borrows the vector exclusively for synchronous callbacks.
+    let devices = unsafe { &mut *ctx.cast::<Vec<CameraDevice>>() };
+    devices.push(CameraDevice {
+        id,
+        name: string(name),
+    });
+}
+
+#[test]
+fn camera_metadata_accepts_missing_names_but_requires_an_id() {
+    let mut devices = Vec::<CameraDevice>::new();
+    let ctx = (&raw mut devices).cast();
+    // SAFETY: the vector is live and every non-null argument is a C string.
+    unsafe {
+        add_camera(ctx, std::ptr::null(), c"Invalid".as_ptr());
+        add_camera(ctx, c"".as_ptr(), c"Invalid".as_ptr());
+        add_camera(ctx, c"usb".as_ptr(), std::ptr::null());
+    }
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, "usb");
+    assert_eq!(devices[0].name, "");
+}
+
+pub(crate) fn cameras() -> Result<Vec<CameraDevice>, LiveError> {
     let mut devices = Vec::new();
     // SAFETY: le_cameras retains neither the vector nor the callbacks.
-    camera_call(|err| unsafe { le_cameras((&raw mut devices).cast(), add, err) })?;
+    camera_call(|err| unsafe { le_cameras((&raw mut devices).cast(), add_camera, err) })?;
     Ok(devices)
 }
 

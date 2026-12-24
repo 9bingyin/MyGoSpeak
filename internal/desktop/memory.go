@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 
+	"mygospeak/internal/live"
 	"mygospeak/internal/storage"
 	"mygospeak/locales"
 )
@@ -262,9 +263,9 @@ func workerName(name string) string {
 	switch name {
 	case "preview":
 		return locales.SourcePreview()
-	case "audio-apps":
-		return locales.AudioAppProbe()
-	case "probe":
+	case live.WorkerListSources:
+		return locales.SourceDiscovery()
+	case live.WorkerProbe:
 		return locales.DeviceProbe()
 	default:
 		return name

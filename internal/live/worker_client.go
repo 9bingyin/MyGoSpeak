@@ -20,14 +20,19 @@ import (
 	"github.com/honeybbq/teamspeak-go/stream"
 )
 
+const (
+	WorkerProbe       = "probe"
+	WorkerListSources = "list-sources"
+)
+
 type Manager struct {
-	mu          sync.Mutex
-	probes      probeCache
-	activePeers atomic.Int64
-	workers     map[int]string
-	lastCleanup time.Time
-	lastBackend string
-	reclaim     *time.Timer
+	mu           sync.Mutex
+	probes       probeCache
+	activePeers  atomic.Int64
+	workers      map[int]string
+	lastCleanup  time.Time
+	needsReclaim bool
+	reclaim      *time.Timer
 }
 
 func (m *Manager) trackWorker(pid int, backend string) {
@@ -38,16 +43,20 @@ func (m *Manager) trackWorker(pid int, backend string) {
 			m.workers = make(map[int]string)
 		}
 		m.workers[pid] = backend
-		m.lastBackend = backend
 		if m.reclaim != nil {
-			m.reclaim.Stop()
+			m.needsReclaim = m.reclaim.Stop()
+			m.reclaim = nil
+		}
+		if backend != WorkerProbe && backend != WorkerListSources {
+			m.needsReclaim = true
 		}
 		return
 	}
 	delete(m.workers, pid)
 	if len(m.workers) == 0 {
 		m.lastCleanup = time.Now()
-		if m.lastBackend != "probe" && m.lastBackend != "audio-apps" {
+		if m.needsReclaim {
+			m.needsReclaim = false
 			// Coalesce thumbnail workers and let the UI release its last bitmap first.
 			m.reclaim = time.AfterFunc(2*time.Second, debug.FreeOSMemory)
 		}
@@ -190,7 +199,7 @@ func (m *Manager) ProbeContext(ctx context.Context, softwareOnly bool) (CodecOpt
 }
 
 func (m *Manager) runProbe(ctx context.Context, group string, ready func()) (probeResp, error) {
-	wp, err := m.spawnWorker(nil, "probe")
+	wp, err := m.spawnWorker(nil, WorkerProbe)
 	if err != nil {
 		return probeResp{}, err
 	}
@@ -237,7 +246,7 @@ func (m *Manager) runProbe(ctx context.Context, group string, ready func()) (pro
 func (m *Manager) listSources(ctx context.Context, req listSourcesReq) (*listSourcesResp, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	wp, err := m.spawnWorker(nil, "list-sources")
+	wp, err := m.spawnWorker(nil, WorkerListSources)
 	if err != nil {
 		return nil, err
 	}
