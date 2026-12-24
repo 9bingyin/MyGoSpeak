@@ -848,11 +848,13 @@ int le_probe_encoder(const char *codec, const char *backend) {
     LeEncoder *enc = le_encoder_open(codec, backend, 0, 0, 30, 1000, NULL, 0);
     if (!enc) return 0;
     int ok = 0;
+    // Some AMF drivers reject 256x144 for HEVC and AV1 but encode 720p.
+    const int amf = strstr(enc->backend, "_amf") != NULL;
     // Do not retry with the software MFT on a hardware probe.
-    if (encoder_try_init_ctx(enc, 256, 144, 1, NULL, NULL, 0) < 0) goto done;
+    if (encoder_try_init_ctx(enc, amf ? 1280 : 256, amf ? 720 : 144, 1, NULL, NULL, 0) < 0) goto done;
     AVFrame *frame = enc->sw_frame;
     ptrdiff_t strides[4] = { frame->linesize[0], frame->linesize[1], frame->linesize[2], 0 };
-    if (av_image_fill_black(frame->data, strides, enc->sw_fmt, AVCOL_RANGE_MPEG, 256, 144) < 0) goto done;
+    if (av_image_fill_black(frame->data, strides, enc->sw_fmt, AVCOL_RANGE_MPEG, frame->width, frame->height) < 0) goto done;
 
     const LePacketMeta *metas;
     size_t count, bytes;
