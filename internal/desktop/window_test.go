@@ -621,20 +621,20 @@ func TestWindowSettingsSwitchRowFullClickAndKeyboard(t *testing.T) {
 	}
 }
 
-func TestWindowComposerImageBusyPreservesSendPosition(t *testing.T) {
+func TestWindowComposerImageBusyPreservesEditorBounds(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected}), nil)
-	before, ok := tt.AccessNamed(locales.Send())
+	before, ok := tt.AccessNamed(locales.SendMessage())
 	if !ok {
-		t.Fatal("missing send button")
+		t.Fatal("missing chat editor")
 	}
 	w.imageBusy.Set(true)
 	flush()
-	after, ok := tt.AccessNamed(locales.Send())
+	after, ok := tt.AccessNamed(locales.SendMessage())
 	if !ok {
-		t.Fatal("missing send button while busy")
+		t.Fatal("missing chat editor while busy")
 	}
 	if before.Bounds != after.Bounds {
-		t.Fatalf("send button shifted when imageBusy changed: before=%+v after=%+v", before.Bounds, after.Bounds)
+		t.Fatalf("editor bounds changed when imageBusy changed: before=%+v after=%+v", before.Bounds, after.Bounds)
 	}
 }
 
@@ -860,6 +860,15 @@ func TestWindowSettingsSearch(t *testing.T) {
 	}
 	if w.settings.activeTab.Peek() != settingsTabVoice {
 		t.Fatal("filtered item did not open voice settings")
+	}
+
+	for _, tag := range []string{"en", "zh-Hans"} {
+		tt.SetLocale(tag)
+		w.settings.searchQuery.Set(locales.StreamStats())
+		flush()
+		if !tt.HasExactText(locales.Debug()) {
+			t.Errorf("searching for %q did not find diagnostics", locales.StreamStats())
+		}
 	}
 }
 
@@ -2794,6 +2803,15 @@ func TestLiveViewerStackOnlyForPublisher(t *testing.T) {
 	}
 	if hidden == 0 || !tt.HasExactText("+"+strconv.Itoa(hidden)) {
 		t.Fatalf("missing overflow badge for %d viewers", hidden)
+	}
+	for _, enabled := range []bool{false, true, false} {
+		w.live.statsEnabled.Set(enabled)
+		flush()
+		for _, name := range []string{"#11", locales.StreamViewers()} {
+			if _, button := tt.AccessByRole(ui.RoleButton, name); button != enabled {
+				t.Fatalf("%s: button=%v with stats enabled=%v", name, button, enabled)
+			}
+		}
 	}
 	cfg := *session.config.Peek()
 	cfg.Source.Name = "A"

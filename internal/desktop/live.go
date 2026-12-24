@@ -380,33 +380,41 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 			s.MinWidth(diameter), s.Height(diameter), s.MarginLeft(step-diameter), s.Radius(diameter/2),
 			s.Background(colorElevatedBg), s.Align(s.Center), s.Justify(s.Center),
 		)
-		ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.PaddingLeft(diameter-step)).Children(func() {
-			ui.For(func() []liveViewer { return viewers.Get()[:visible.Get()] }, func(v liveViewer) ts.ClientID { return v.id }, func(v liveViewer) {
-				nickname := func() string { return w.viewerName(v) }
-				avatar := ui.ButtonBase().Label(nickname).OnClick(func() { w.openStreamStats(session, v.id) }).Style(chip).Children(func() {
-					w.renderAvatar(diameter-4, func() avatarSource {
-						member, _ := w.serverView.Get().Client(v.id)
-						return memberAvatar(member)
+		ui.DynamicOn(w.live.statsEnabled.Get, func(enabled bool) {
+			viewerChip := func(id ts.ClientID) ui.Element {
+				if !enabled {
+					return ui.Box().Role(ui.RoleImage).Style(chip)
+				}
+				return ui.ButtonBase().OnClick(func() { w.openStreamStats(session, id) }).Style(chip)
+			}
+			ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.PaddingLeft(diameter-step)).Children(func() {
+				ui.For(func() []liveViewer { return viewers.Get()[:visible.Get()] }, func(v liveViewer) ts.ClientID { return v.id }, func(v liveViewer) {
+					nickname := func() string { return w.viewerName(v) }
+					avatar := viewerChip(v.id).Label(nickname).Children(func() {
+						w.renderAvatar(diameter-4, func() avatarSource {
+							member, _ := w.serverView.Get().Client(v.id)
+							return memberAvatar(member)
+						})
+					})
+					ui.TooltipBase(avatar, nickname, func(tip ui.Element) {
+						tip.Style(s.Padding(8, 10), s.Radius(8), s.Gap(4), s.Background(colorElevatedBg), s.TextColor(s.Palette.Text), s.FontSize(12))
+						ui.Text(nickname).Style(s.FontWeight(s.Semibold))
+						if enabled {
+							sample := pollDiagnostics(time.Second, func() live.RTCStats { return session.display.SampleRTC(v.id, nil)[v.id] })
+							ui.Text(func() string { return rtcSummary(sample()) }).Style(s.TextColor(s.Palette.TextMuted))
+						}
 					})
 				})
-				ui.TooltipBase(avatar, nickname, func(tip ui.Element) {
-					tip.Style(s.Padding(8, 10), s.Radius(8), s.Gap(4), s.Background(colorElevatedBg), s.TextColor(s.Palette.Text), s.FontSize(12))
-					ui.Text(nickname).Style(s.FontWeight(s.Semibold))
-					ui.Show(w.live.statsEnabled, func() {
-						sample := pollDiagnostics(time.Second, func() live.RTCStats { return session.display.SampleRTC(v.id, nil)[v.id] })
-						ui.Text(func() string { return rtcSummary(sample()) }).Style(s.TextColor(s.Palette.TextMuted))
+				ui.Show(func() bool { return visible.Get() < len(viewers.Get()) }, func() {
+					viewerChip(0).Label(locales.StreamViewers()).Style(s.Padding(0, padding)).Tooltip(func() string {
+						var names []string
+						for _, v := range viewers.Get()[visible.Get():] {
+							names = append(names, w.viewerName(v))
+						}
+						return strings.Join(names, ", ")
+					}).Children(func() {
+						ui.Text(func() string { return badge(len(viewers.Get()) - visible.Get()) }).Style(badgeStyle)
 					})
-				})
-			})
-			ui.Show(func() bool { return visible.Get() < len(viewers.Get()) }, func() {
-				ui.ButtonBase().Label(locales.StreamViewers()).OnClick(func() { w.openStreamStats(session, 0) }).Style(chip, s.Padding(0, padding)).Tooltip(func() string {
-					var names []string
-					for _, v := range viewers.Get()[visible.Get():] {
-						names = append(names, w.viewerName(v))
-					}
-					return strings.Join(names, ", ")
-				}).Children(func() {
-					ui.Text(func() string { return badge(len(viewers.Get()) - visible.Get()) }).Style(badgeStyle)
 				})
 			})
 		})

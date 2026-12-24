@@ -2170,13 +2170,13 @@ func (msgs Messages) Debug() string {
 	return Catalog.Format(msgs.locale, "debug", nil)
 }
 
-// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 统计 GC debug logs memory stats"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播统计 GC debug logs memory stats"
 // in the language the app shows.
 func DebugSearch() string {
 	return Catalog.Say("debugSearch", nil)
 }
 
-// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 统计 GC debug logs memory stats"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播统计 GC debug logs memory stats"
 // in the language of msgs.
 func (msgs Messages) DebugSearch() string {
 	return Catalog.Format(msgs.locale, "debugSearch", nil)

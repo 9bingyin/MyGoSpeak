@@ -178,7 +178,7 @@
   "dav1d": "dav1d 软件",
   "deafen": "耳机静音",
   "debug": "诊断",
-  "debugSearch": "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 统计 GC debug logs memory stats",
+  "debugSearch": "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播统计 GC debug logs memory stats",
   "decode": "解码",
   "decodeImageFailed": "原图解码失败",
   "decoderStalled": "视频解码器停止响应",

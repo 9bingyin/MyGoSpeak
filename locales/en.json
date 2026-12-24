@@ -178,7 +178,7 @@
   "dav1d": "dav1d software",
   "deafen": "Deafen",
   "debug": "Diagnostics",
-  "debugSearch": "debug diagnostics connection network ping logs audio memory stream stats GC",
+  "debugSearch": "debug diagnostics connection network ping logs audio memory stream stats stream statistics GC",
   "decode": "Decode",
   "decodeImageFailed": "Could not decode the original image",
   "decoderStalled": "Video decoder stalled",
