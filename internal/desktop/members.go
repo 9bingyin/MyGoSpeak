@@ -312,7 +312,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 			metric := func(index int, label string, value func() string) {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					metricRow(label, value)
-					graph := series[index].chart(12)
+					graph := series[index].chart(12, 1)
 					ui.Effect(func() { sample.Get(); graph.Repaint() })
 				})
 			}
@@ -354,14 +354,14 @@ func (h *metricHistory) add(v float64) {
 	h.count = min(h.count+1, len(h.bars))
 }
 
-func (h *metricHistory) chart(height float32) ui.Element {
+func (h *metricHistory) chart(height, peakRatio float32) ui.Element {
 	return ui.Box().Style(s.Width(s.Fill), s.Height(height)).Draw(func(p *ui.Painter, r ui.Rect) {
 		peak := slices.Max(h.bars[:])
 		step := r.W / float32(len(h.bars))
 		for i := len(h.bars) - h.count; i < len(h.bars); i++ {
 			bar := float32(2)
 			if peak > 0 {
-				bar += h.bars[i] / peak * (r.H - bar)
+				bar += h.bars[i] / peak * (r.H*peakRatio - bar)
 			}
 			p.Fill(ui.Rect{X: r.X + float32(i)*step, Y: r.Y + r.H - bar, W: step - 2, H: bar}, colorOnlineGreen, 1)
 		}

@@ -275,7 +275,7 @@ func streamRateChart(label string, rate func() streamRate) {
 		return rtcRate(v.bps)
 	})
 	var history metricHistory
-	chart := history.chart(26)
+	chart := history.chart(16, 0.8)
 	ui.Effect(func() {
 		v := current.Get()
 		if v.valid {
