@@ -856,7 +856,7 @@
   "streamRTT": "ICE RTT / avg",
   "streamRoute": "ICE path",
   "streamServerInfo": "Server announcement",
-  "streamServerLink": "Peer ↔ TS server",
+  "streamServerLink": "Peer ↔ Server",
   "streamStats": "Stream statistics",
   "streamStatsClose": "Close stream statistics",
   "streamStatsHint": "Show the statistics button in stream controls",

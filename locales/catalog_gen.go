@@ -10294,13 +10294,13 @@ func (msgs Messages) StreamServerInfo() string {
 	return Catalog.Format(msgs.locale, "streamServerInfo", nil)
 }
 
-// StreamServerLink says "对端 ↔ TS 服务器"
+// StreamServerLink says "对端 ↔ 服务器"
 // in the language the app shows.
 func StreamServerLink() string {
 	return Catalog.Say("streamServerLink", nil)
 }
 
-// StreamServerLink says "对端 ↔ TS 服务器"
+// StreamServerLink says "对端 ↔ 服务器"
 // in the language of msgs.
 func (msgs Messages) StreamServerLink() string {
 	return Catalog.Format(msgs.locale, "streamServerLink", nil)

@@ -856,7 +856,7 @@
   "streamRTT": "ICE RTT / 平均",
   "streamRoute": "ICE 路径",
   "streamServerInfo": "服务器公告",
-  "streamServerLink": "对端 ↔ TS 服务器",
+  "streamServerLink": "对端 ↔ 服务器",
   "streamStats": "直播统计",
   "streamStatsClose": "关闭直播统计",
   "streamStatsHint": "在直播控制栏中显示统计按钮",
