@@ -183,7 +183,7 @@ func (iw *ipcWriter) sendTexture(info liveengine.YUVFrameInfo, seq uint64) error
 }
 
 type Frame struct {
-	Texture        *native.Texture
+	Shared         *native.SharedTexture
 	seq            uint64
 	Format, Matrix string
 	Width, Height  int

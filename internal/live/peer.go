@@ -513,7 +513,7 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 			switch kind {
 			case msgYUVShmNotify, msgYUVFrame, msgSharedTexture:
 				lastFrameNs.Store(time.Now().UnixNano())
-				if err := d.receiveFrame(wp, kind, payload); err != nil {
+				if err := d.receiveFrame(wp, frameShm, kind, payload); err != nil {
 					workerErr <- err
 					return
 				}

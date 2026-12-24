@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -170,7 +169,7 @@ func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 				box.Repaint()
 			})
 			box.Draw(func(p *ui.Painter, r ui.Rect) {
-				if _, shared := picture.src.(*native.Texture); shared && !p.Accelerated() {
+				if picture.shared != nil && !p.Accelerated() {
 					d.DisableTextures()
 					return
 				}

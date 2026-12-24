@@ -107,10 +107,7 @@ impl Decoder {
                 err_buf.len(),
             )
         };
-        if rc < 0 {
-            return Err(LiveError::Backend(c_err_string(&err_buf)));
-        }
-        Ok(yuv_frame_info(&out))
+        decode_result(rc, &out, &err_buf)
     }
 
     pub fn drain(&self, dst: &mut [u8]) -> Result<YUVFrameInfo, LiveError> {
@@ -134,9 +131,24 @@ impl Decoder {
                 err_buf.len(),
             )
         };
-        if rc < 0 {
-            return Err(LiveError::Backend(c_err_string(&err_buf)));
-        }
-        Ok(yuv_frame_info(&out))
+        decode_result(rc, &out, &err_buf)
     }
+}
+
+fn decode_result(
+    rc: i32,
+    out: &LeYuvFrameMeta,
+    err_buf: &[c_char],
+) -> Result<YUVFrameInfo, LiveError> {
+    if rc >= 0 {
+        return Ok(yuv_frame_info(out));
+    }
+    let err = c_err_string(err_buf);
+    if out.shared_error != 0 {
+        return Err(LiveError::Backend(format!(
+            "D3D11 HRESULT 0x{:08X}; {err}",
+            out.shared_error
+        )));
+    }
+    Err(LiveError::Backend(err))
 }

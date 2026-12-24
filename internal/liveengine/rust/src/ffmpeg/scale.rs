@@ -20,6 +20,7 @@ pub(super) fn yuv_frame_info(f: &LeYuvFrameMeta) -> YUVFrameInfo {
         has_frame: f.has_frame != 0,
         shared_handle: f.shared_handle,
         shared_id: f.shared_id,
+        shared_error: f.shared_error,
         required_bytes: f.required_bytes as i64,
         format: if f.shared_handle != 0 {
             "bgra"

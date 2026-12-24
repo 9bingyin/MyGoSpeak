@@ -42,6 +42,7 @@ pub(super) struct LeYuvFrameMeta {
     pub(super) pts_us: i64,
     pub(super) shared_handle: u64,
     pub(super) shared_id: u64,
+    pub(super) shared_error: u32,
 }
 
 unsafe extern "C" {

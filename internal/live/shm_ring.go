@@ -20,7 +20,7 @@ const (
 // shmRing is a lock-free cross-process triple-buffered YUV frame ring.
 // Memory layout:
 //
-//	[0..64):     ready slot + dirty bit, frame sequence at offset 8, texture opt-in at 16, imported ID at 24
+//	[0..64):     ready slot + dirty bit, frame sequence at offset 8, texture opt-in at 16, offered texture ID at 24
 //	[64..):      3 slots of shmSlotCap bytes each:
 //	             [0..64):  frame metadata (YUV header)
 //	             [64..):   tightly packed Y, U, V plane bytes
@@ -36,7 +36,7 @@ type shmRing struct {
 	readSlot  uint32
 	sent      *atomic.Uint64 // includes in-flight pipe frames
 	textures  *atomic.Bool
-	imported  *atomic.Uint64
+	offered   *atomic.Uint64
 	lastShown uint64 // UI thread only
 	lastBytes atomic.Int64
 }
@@ -55,7 +55,7 @@ func newShmRingFromMapping(name string, m *shmMapping, initHeader bool) *shmRing
 		ready:     ready,
 		sent:      (*atomic.Uint64)(unsafe.Pointer(&m.data[8])),
 		textures:  textures,
-		imported:  (*atomic.Uint64)(unsafe.Pointer(&m.data[24])),
+		offered:   (*atomic.Uint64)(unsafe.Pointer(&m.data[24])),
 		writer:    !initHeader,
 		writeSlot: 0,
 		readSlot:  2,
@@ -68,6 +68,14 @@ func (r *shmRing) shareTexture() bool {
 	}
 	defer runtime.KeepAlive(r)
 	return r.textures.Load()
+}
+
+func (r *shmRing) disableTextures() bool {
+	if r == nil {
+		return false
+	}
+	defer runtime.KeepAlive(r)
+	return r.textures.Swap(false)
 }
 
 func (r *shmRing) Name() string {

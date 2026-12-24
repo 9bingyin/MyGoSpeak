@@ -18,13 +18,13 @@ func attachWorkerProcess(_ *exec.Cmd) error { return nil }
 
 func initMediaWorkerOS() {}
 
-type textureLeases struct{}
+type textureLease struct{}
 
-func (*textureLeases) retain(uint64, *liveengine.YUVFrameInfo) bool { return true }
-func (*textureLeases) close()                                       {}
+func (*textureLease) retain(*shmRing, *liveengine.YUVFrameInfo) error { return nil }
+func (*textureLease) release(*shmRing) error                          { return nil }
 
-type textureReceiver struct{ id uint64 }
+type textureReceiver struct{}
 
-func (*textureReceiver) open(*os.Process, []byte) (*Frame, error) {
+func (*textureReceiver) open(*os.Process, *shmRing, []byte) (*Frame, error) {
 	return nil, os.ErrInvalid
 }

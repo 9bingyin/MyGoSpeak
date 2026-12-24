@@ -1187,6 +1187,10 @@ LeDecoder *le_decoder_open(
 void le_decoder_set_share_texture(LeDecoder *dec, int enabled) {
 #ifdef LIVEENGINE_OS_WINDOWS
     dec->share_texture = enabled;
+    if (!enabled) {
+        le_share_close(dec->share);
+        dec->share = NULL;
+    }
 #else
     (void)dec;
     (void)enabled;
@@ -1336,9 +1340,12 @@ static int decoder_receive_next(
         return -1;
     }
     const AVFrame *src = dec->frame;
+    uint32_t shared_error = 0;
     if (dec->hw_pix_fmt != AV_PIX_FMT_NONE && dec->frame->format == dec->hw_pix_fmt) {
 #ifdef LIVEENGINE_OS_WINDOWS
         if (share_decoded_frame(dec, pts_us, out)) return 1;
+        shared_error = out->shared_error;
+        if (shared_error) le_decoder_set_share_texture(dec, 0);
 #endif
         av_frame_unref(dec->sw_frame);
         ret = av_hwframe_transfer_data(dec->sw_frame, dec->frame, 0);
@@ -1351,7 +1358,9 @@ static int decoder_receive_next(
         dec->sw_frame->color_range = dec->frame->color_range;
         src = dec->sw_frame;
     }
-    return copy_frame_into_buf(dec, src, pts_us, dst, dst_cap, out, err_buf, err_cap);
+    ret = copy_frame_into_buf(dec, src, pts_us, dst, dst_cap, out, err_buf, err_cap);
+    out->shared_error = shared_error;
+    return ret;
 }
 
 int le_decoder_decode_into(

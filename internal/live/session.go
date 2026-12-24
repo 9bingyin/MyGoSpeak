@@ -1,9 +1,6 @@
 package live
 
-import (
-	"runtime"
-	"sync/atomic"
-)
+import "sync/atomic"
 
 // Session holds the latest preview or decoded frame and controls one broadcast.
 type Session struct {
@@ -66,7 +63,14 @@ func (d *Session) SetPreview(img *Frame) {
 	d.notifyFrame()
 }
 
-func (d *Session) receiveFrame(wp *workerProc, kind byte, payload []byte) error {
+func (d *Session) receiveFrame(wp *workerProc, ring *shmRing, kind byte, payload []byte) error {
+	if ring != d.shm.Load() {
+		return nil
+	}
+	sharing := ring.shareTexture()
+	if !sharing {
+		wp.textures = textureReceiver{}
+	}
 	if d.Paused.Load() {
 		return nil
 	}
@@ -76,29 +80,26 @@ func (d *Session) receiveFrame(wp *workerProc, kind byte, payload []byte) error 
 	case msgYUVFrame:
 		return d.queueFrame(payload)
 	case msgSharedTexture:
-		ring := d.shm.Load()
-		if !ring.shareTexture() {
+		if !sharing {
 			return nil
 		}
-		frame, err := wp.textures.open(wp.cmd.Process, payload)
+		frame, err := wp.textures.open(wp.cmd.Process, ring, payload)
 		if err != nil {
-			d.DisableTextures()
+			ring.disableTextures()
+			wp.textures = textureReceiver{}
 			d.Debug.failure("shared texture", err)
 			return nil
 		}
-		ring.imported.Store(wp.textures.id)
-		runtime.KeepAlive(ring)
-		d.SetPreview(frame)
+		if frame != nil && ring == d.shm.Load() && !d.Paused.Load() && ring.shareTexture() {
+			d.SetPreview(frame)
+		}
 	}
 	return nil
 }
 
 // DisableTextures asks the worker to send YUV for the rest of this stream.
 func (d *Session) DisableTextures() {
-	if ring := d.shm.Load(); ring != nil {
-		ring.textures.Store(false)
-		runtime.KeepAlive(ring)
-	}
+	d.shm.Load().disableTextures()
 }
 
 func (d *Session) queueFrame(payload []byte) error {

@@ -36,6 +36,7 @@ typedef struct LeYuvFrameMeta {
     int64_t pts_us;
     uint64_t shared_handle;
     uint64_t shared_id;
+    uint32_t shared_error;
 } LeYuvFrameMeta;
 
 #ifdef LIVEENGINE_OS_WINDOWS

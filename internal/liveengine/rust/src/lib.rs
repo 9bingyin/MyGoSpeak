@@ -159,6 +159,18 @@ impl Engine for LiveEngine {
         Ok(YUVFrameInfo::default())
     }
 
+    fn reset_gpu_preview(&self) -> Result<(), Error> {
+        #[cfg(target_os = "windows")]
+        {
+            let mut guard = self
+                .preview
+                .lock()
+                .map_err(|_| LiveError::LockPoisoned("preview"))?;
+            *guard.as_mut().ok_or(LiveError::Closed("engine"))? = ffmpeg::Preview::default();
+        }
+        Ok(())
+    }
+
     fn read_gpu_frame(&self, gpu_frame_id: i64, mut dst: Buffer) -> Result<YUVFrameInfo, Error> {
         Ok(self.gpu_frames.read_nv12(gpu_frame_id, dst.bytes_mut())?)
     }

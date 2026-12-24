@@ -190,7 +190,9 @@ func openCapture(eng liveengine.Engine, kind, target string, extra bool, fps, he
 }
 
 type latestSlotSender struct {
-	leases      textureLeases
+	lease       textureLease
+	sharing     bool
+	log         func(string, ...any)
 	shm         *shmRing
 	ch          chan *yuvSlot
 	done        chan struct{}
@@ -210,7 +212,11 @@ func (s *latestSlotSender) preview(slot *yuvSlot, now time.Time) error {
 	s.nextPreview = s.nextPreview.Add(interval)
 	if slot.gpuFrameID != 0 && !slot.cpuReady && s.shm.shareTexture() {
 		info, err := slot.engine.ShareGPUFrame(slot.gpuFrameID)
-		if err == nil && info.SharedHandle != 0 && s.retainTexture(&info) {
+		if err != nil {
+			s.disableTextures(err)
+		} else if info.SharedError != 0 {
+			s.disableTextures(fmt.Errorf("D3D11 HRESULT 0x%08X", info.SharedError))
+		} else if info.SharedHandle != 0 && s.retainTexture(&info) {
 			// Keep the encoder's NV12 metadata independent of the BGRA preview.
 			pushLatestSlot(s.ch, &yuvSlot{info: info})
 			return nil
@@ -224,18 +230,41 @@ func (s *latestSlotSender) preview(slot *yuvSlot, now time.Time) error {
 }
 
 func (s *latestSlotSender) retainTexture(info *liveengine.YUVFrameInfo) bool {
-	if s.leases.retain(s.shm.imported.Load(), info) {
-		return true
+	if err := s.lease.retain(s.shm, info); err != nil {
+		s.disableTextures(err)
+		return false
 	}
-	s.shm.textures.Store(false)
-	return false
+	return true
 }
 
-func newLatestSlotSender(out *ipcWriter, shm *shmRing) *latestSlotSender {
+func (s *latestSlotSender) disableTextures(err error) {
+	if s.shm.disableTextures() {
+		s.log("shared texture: %v", err)
+	}
+}
+
+func (s *latestSlotSender) releaseTexture() {
+	if err := s.lease.release(s.shm); err != nil {
+		s.log("release shared texture: %v", err)
+	}
+}
+
+func (s *latestSlotSender) sharingStopped() bool {
+	if !s.sharing || s.shm.shareTexture() {
+		return false
+	}
+	s.sharing = false
+	s.releaseTexture()
+	return true
+}
+
+func newLatestSlotSender(out *ipcWriter, shm *shmRing, log func(string, ...any)) *latestSlotSender {
 	s := &latestSlotSender{
-		shm:  shm,
-		ch:   make(chan *yuvSlot, 1),
-		done: make(chan struct{}),
+		shm:     shm,
+		sharing: shm.shareTexture(),
+		log:     log,
+		ch:      make(chan *yuvSlot, 1),
+		done:    make(chan struct{}),
 	}
 	go func() {
 		defer close(s.done)
@@ -283,7 +312,7 @@ func (s *latestSlotSender) close() {
 	s.once.Do(func() {
 		close(s.ch)
 		<-s.done
-		s.leases.close()
+		s.releaseTexture()
 	})
 }
 
@@ -495,13 +524,18 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		return
 	}
 	defer func() { _ = preview.Close() }()
-	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm)
+	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm, sendLog)
 	defer previewSender.close()
 
 	sendPreview := func(slot *yuvSlot) {
 		if !previewPaused.Load() {
 			if err := previewSender.preview(slot, time.Now()); err != nil {
 				sendLog("preview readback failed: %v", err)
+			}
+		}
+		if previewSender.sharingStopped() {
+			if err := eng.ResetGPUPreview(); err != nil {
+				sendLog("reset GPU preview: %v", err)
 			}
 		}
 	}
@@ -624,7 +658,8 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		}
 	}
 
-	sharing := frameShm.shareTexture()
+	frameSender := newLatestSlotSender(out, frameShm, sendLog)
+	defer frameSender.close()
 	decIdx := 0
 	var dec liveengine.VideoDecoder
 	var lastOutput time.Time
@@ -641,7 +676,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			d, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
 				Codec:        req.Codec,
 				Backend:      name,
-				ShareTexture: sharing,
+				ShareTexture: frameSender.sharing,
 			})
 			if err != nil {
 				cause = err
@@ -672,8 +707,6 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 
 	pool := &yuvSlotPool{}
-	frameSender := newLatestSlotSender(out, frameShm)
-	defer frameSender.close()
 
 	inBuf := native.NewBuffer(256 * 1024)
 	expectedOutBytes := 1280 * 720 * 3 / 2
@@ -691,12 +724,11 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		if err != nil {
 			continue
 		}
-		if sharing && !frameShm.shareTexture() {
+		if frameSender.sharingStopped() {
 			if err := dec.SetShareTexture(false); err != nil {
 				out.sendError(err)
 				return
 			}
-			sharing = false
 		}
 		inBuf = growBuffer(inBuf, len(pkt.data))
 		copy(inBuf.Bytes(), pkt.data)
@@ -710,6 +742,9 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			slot := pool.get(expectedOutBytes)
 			info, err := dec.Decode(inBuf, len(pkt.data), pkt.ptsUs, slot.buf)
 			for err == nil {
+				if info.SharedError != 0 {
+					frameSender.disableTextures(fmt.Errorf("D3D11 HRESULT 0x%08X", info.SharedError))
+				}
 				if !info.HasFrame {
 					if info.RequiredBytes <= slot.buf.Len() {
 						break
@@ -723,6 +758,11 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 						pushLatestSlot(frameSender.ch, slot)
 						slot.release()
 						slot = pool.get(expectedOutBytes)
+					}
+				}
+				if frameSender.sharingStopped() {
+					if err = dec.SetShareTexture(false); err != nil {
+						break
 					}
 				}
 				info, err = dec.Drain(slot.buf)

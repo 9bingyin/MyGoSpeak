@@ -162,7 +162,7 @@ published:
 			if err != nil {
 				return
 			}
-			d.Debug.failure("preview frame", d.receiveFrame(wp, kind, payload))
+			d.Debug.failure("preview frame", d.receiveFrame(wp, previewShm, kind, payload))
 		}
 	}()
 	d.Debug.printf("ready backend=%s color=%s %dx%d",

@@ -31,7 +31,7 @@ func renderLiveTestFrame(yuv *ui.YUVImage, w, h int, renderer livePictureRendere
 	bm.UpdateYUV(yuv)
 	return ui.NewTester(func() {
 		ui.Box().Style(s.Width(float32(w)), s.Height(float32(h))).Draw(func(p *ui.Painter, box ui.Rect) {
-			renderer.draw(p, box, livePicture{bm, yuv.Width, yuv.Height}, 1)
+			renderer.draw(p, box, livePicture{src: bm, width: yuv.Width, height: yuv.Height}, 1)
 		})
 	}, float32(w), float32(h)).Image()
 }

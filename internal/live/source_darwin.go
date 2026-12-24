@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"strconv"
@@ -58,7 +58,7 @@ func displaySources() ([]Source, error) {
 			Kind:    stream.SourceScreen,
 			Name:    name,
 			CapKind: "sck_display",
-			Target:  fmt.Sprintf("%d,%d,%d", d.ID, d.PixelWidth, d.PixelHeight),
+			Target:  strconv.FormatUint(uint64(d.ID), 10),
 		})
 	}
 	return sources, nil
@@ -84,8 +84,7 @@ func windowSources() ([]Source, error) {
 			Name:    cmp.Or(w.Title, w.AppName),
 			PID:     uint32(w.PID),
 			CapKind: "sck_window",
-			// Points are a lower bound on the native pixel size, even on Retina.
-			Target: fmt.Sprintf("%d,%d,%d", w.ID, int(w.Frame.W), int(w.Frame.H)),
+			Target:  strconv.FormatUint(uint64(w.ID), 10),
 		})
 	}
 	return sources, nil
@@ -106,21 +105,59 @@ type sckCapture struct {
 	pendingPTS int64
 }
 
+func sckTargetSize(content *screencapture.Content, kind string, id uint32, maxHeight int) (int, int, error) {
+	var width, height float64
+	switch kind {
+	case "sck_display":
+		d, err := content.Display(id)
+		if err != nil {
+			return 0, 0, err
+		}
+		width, height = float64(d.PixelWidth), float64(d.PixelHeight)
+	case "sck_window":
+		w, err := content.Window(id)
+		if err != nil {
+			return 0, 0, err
+		}
+		r := w.Frame
+		// Only use a display's backing scale for a window wholly on that display.
+		// Otherwise let ScreenCaptureKit resolve the native pixels and scale in FFmpeg.
+		for _, d := range content.Displays {
+			b := d.Frame
+			if r.X >= b.X && r.Y >= b.Y && r.X+r.W <= b.X+b.W && r.Y+r.H <= b.Y+b.H {
+				width, height = r.W*d.Scale(), r.H*d.Scale()
+				break
+			}
+		}
+	default:
+		return 0, 0, ErrMacCapture
+	}
+	if width <= 0 || height <= float64(maxHeight) {
+		return 0, 0, nil
+	}
+	outWidth := 2 * int(math.Round(width*float64(maxHeight)/height/2))
+	return max(2, outWidth), maxHeight, nil
+}
+
 func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
-	var id uint32
-	var width, height int
-	_, err := fmt.Sscanf(cfg.Target, "%d,%d,%d", &id, &width, &height)
+	target, err := strconv.ParseUint(cfg.Target, 10, 32)
 	if err != nil {
 		return nil, err
 	}
-	opts := screencapture.Options{FPS: float64(cfg.FPS), ShowsCursor: true, ScalesToFit: true}
-	// Downscale before copying the borrowed IOSurface into the encoder buffer.
-	if width > 0 && width <= screencapture.MaxDimension && cfg.MaxHeight > 0 && height > cfg.MaxHeight {
-		opts.Width = max(2, (width*cfg.MaxHeight/height+1)&^1)
-		opts.Height = cfg.MaxHeight
-	}
+	id := uint32(target)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	opts := screencapture.Options{FPS: float64(cfg.FPS), ShowsCursor: true, ScalesToFit: true}
+	if cfg.MaxHeight > 0 {
+		content, err := screencapture.Shareable(ctx)
+		if err != nil {
+			return nil, err
+		}
+		opts.Width, opts.Height, err = sckTargetSize(content, cfg.Kind, id, cfg.MaxHeight)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var stream *screencapture.Stream
 	switch cfg.Kind {
 	case "sck_display":

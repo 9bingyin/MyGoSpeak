@@ -30,7 +30,10 @@ impl Preview {
         // SAFETY: frame keeps the single-slice texture alive on a multithread-protected device.
         if unsafe { sys::le_share_nv12(&raw mut self.0, frame.texture_raw(), 0, &raw mut out) } == 0
         {
-            return crate::mygo::YUVFrameInfo::default();
+            return crate::mygo::YUVFrameInfo {
+                shared_error: out.shared_error,
+                ..Default::default()
+            };
         }
         scale::yuv_frame_info(&out)
     }

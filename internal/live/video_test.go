@@ -3,6 +3,7 @@ package live
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -203,6 +204,8 @@ func testVideoRoundTrip(t *testing.T, codec string, opts Options) {
 type testGPUFrames struct {
 	liveengine.Engine
 	reads, releases int
+	shareErr        error
+	shareHRESULT    uint32
 }
 
 func (g *testGPUFrames) ReadGPUFrame(id int64, dst *native.Buffer) (liveengine.YUVFrameInfo, error) {
@@ -220,6 +223,9 @@ func (g *testGPUFrames) ReleaseGPUFrame(int64) error {
 }
 
 func (g *testGPUFrames) ShareGPUFrame(id int64) (liveengine.YUVFrameInfo, error) {
+	if g.shareErr != nil || g.shareHRESULT != 0 {
+		return liveengine.YUVFrameInfo{SharedError: g.shareHRESULT}, g.shareErr
+	}
 	return liveengine.YUVFrameInfo{HasFrame: true, Width: 2, Height: 2, SharedID: uint64(id), SharedHandle: uint64(os.Stderr.Fd())}, nil
 }
 
@@ -244,7 +250,7 @@ func TestPreviewTextureFallsBackToSharedYUV(t *testing.T) {
 	preview := func(want byte) {
 		t.Helper()
 		var wire bytes.Buffer
-		sender := newLatestSlotSender(newIPCWriter(&wire), writer)
+		sender := newLatestSlotSender(newIPCWriter(&wire), writer, t.Logf)
 		err := sender.preview(slot, time.Now())
 		sender.close()
 		if err != nil {
@@ -260,7 +266,7 @@ func TestPreviewTextureFallsBackToSharedYUV(t *testing.T) {
 			}
 			return
 		}
-		if err := d.receiveFrame(nil, kind, payload); err != nil {
+		if err := d.receiveFrame(&workerProc{}, reader, kind, payload); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -273,6 +279,41 @@ func TestPreviewTextureFallsBackToSharedYUV(t *testing.T) {
 		}
 	}) {
 		t.Fatal("missing fallback frame")
+	}
+}
+
+func TestPreviewShareFailurePreservesCauseAndFrame(t *testing.T) {
+	for _, tc := range []struct {
+		gpu  *testGPUFrames
+		want string
+	}{
+		{&testGPUFrames{shareErr: os.ErrPermission}, os.ErrPermission.Error()},
+		{&testGPUFrames{shareHRESULT: 0x887A0005}, "0x887A0005"},
+	} {
+		ring, err := createShmRing()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ring.unlink()
+		ring.textures.Store(true)
+		var logs []string
+		s := latestSlotSender{shm: ring, sharing: true, ch: make(chan *yuvSlot, 1), log: func(format string, args ...any) {
+			logs = append(logs, fmt.Sprintf(format, args...))
+		}}
+		slot := (&yuvSlotPool{}).get(6)
+		slot.engine, slot.gpuFrameID = tc.gpu, 2
+		if err := s.preview(slot, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		slot.release()
+		got := <-s.ch
+		if !got.cpuReady || got.info.Format != "nv12" || tc.gpu.reads != 1 {
+			t.Fatal("failed share lost the current YUV preview")
+		}
+		got.release()
+		if !s.sharingStopped() || s.sharingStopped() || len(logs) != 1 || !strings.Contains(logs[0], tc.want) {
+			t.Fatalf("expected one permanent fallback with %q, got %v", tc.want, logs)
+		}
 	}
 }
 

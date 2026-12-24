@@ -2,7 +2,9 @@ package desktop
 
 import (
 	"image"
+	"runtime"
 
+	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/ui"
 
 	"mygospeak/internal/live"
@@ -12,15 +14,29 @@ type liveDisplay struct{ *live.Session }
 
 type livePicture struct {
 	src           ui.ImageSource
+	shared        *native.SharedTexture
 	width, height int
 }
 
 func (pic *livePicture) update(frame *live.Frame) {
 	pic.width, pic.height = frame.Width, frame.Height
-	if frame.Texture != nil {
-		pic.src = frame.Texture
+	if shared := frame.Shared; shared != nil {
+		if shared != pic.shared {
+			tex := native.NewTexture()
+			// Keep the borrowed handle alive even if a canvas outlives the view.
+			tex.PresentDXGI(shared, frame.Width, frame.Height, func([]byte) []byte {
+				runtime.KeepAlive(shared)
+				return nil
+			})
+			pic.src, pic.shared = tex, shared
+		} else {
+			// The worker updated the same surface in place. Invalidate only the
+			// consumed image, not all PresentDXGI watchers (including canvases).
+			pic.src.(*native.Texture).Frame(nil, func() {}).Changed()
+		}
 		return
 	}
+	pic.shared = nil
 	bm, ok := pic.src.(*ui.Bitmap)
 	if !ok {
 		bm = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))

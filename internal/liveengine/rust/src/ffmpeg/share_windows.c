@@ -16,7 +16,6 @@ struct LeShare {
     IDXGIKeyedMutex *mutex;
     HANDLE handle;
     uint64_t id;
-    ULONGLONG retry_after;
     UINT input_width, input_height;
     int width, height;
     DXGI_COLOR_SPACE_TYPE color;
@@ -44,7 +43,7 @@ static DXGI_COLOR_SPACE_TYPE input_color(const LeYuvFrameMeta *f) {
     return f->full_range ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
 }
 
-static int create_output(LeShare *s) {
+static HRESULT create_output(LeShare *s) {
     ID3D11Texture2D *texture = NULL;
     IDXGIResource1 *resource = NULL;
     D3D11_TEXTURE2D_DESC desc = {
@@ -54,23 +53,26 @@ static int create_output(LeShare *s) {
         .MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
     };
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC view = {.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D};
-    int ok = SUCCEEDED(ID3D11Device_CreateTexture2D(s->device, &desc, NULL, &texture)) &&
-        SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorOutputView(
-            s->video, (ID3D11Resource *)texture, s->enumerator, &view, &s->output)) &&
-        SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIKeyedMutex, (void **)&s->mutex)) &&
-        SUCCEEDED(ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&resource)) &&
-        SUCCEEDED(IDXGIResource1_CreateSharedHandle(resource, NULL,
-            DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &s->handle)) && s->handle;
+    HRESULT hr = ID3D11Device_CreateTexture2D(s->device, &desc, NULL, &texture);
+    if (SUCCEEDED(hr)) hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(
+        s->video, (ID3D11Resource *)texture, s->enumerator, &view, &s->output);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIKeyedMutex, (void **)&s->mutex);
+    if (SUCCEEDED(hr)) hr = ID3D11Texture2D_QueryInterface(texture, &IID_IDXGIResource1, (void **)&resource);
+    if (SUCCEEDED(hr)) hr = IDXGIResource1_CreateSharedHandle(resource, NULL,
+        DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &s->handle);
     if (resource) IDXGIResource1_Release(resource);
     if (texture) ID3D11Texture2D_Release(texture);
-    return ok;
+    return hr;
 }
 
-static LeShare *open_share(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *src, const LeYuvFrameMeta *f) {
+static LeShare *open_share(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *src, LeYuvFrameMeta *f) {
     static volatile LONG64 next_id;
     ID3D11VideoProcessorEnumerator1 *formats = NULL;
     LeShare *s = calloc(1, sizeof(*s));
-    if (!s) return NULL;
+    if (!s) {
+        f->shared_error = E_OUTOFMEMORY;
+        return NULL;
+    }
     s->device = device;
     ID3D11Device_AddRef(device);
     ID3D11Device_GetImmediateContext(device, &s->ctx);
@@ -89,21 +91,22 @@ static LeShare *open_share(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *src
     };
     DXGI_COLOR_SPACE_TYPE rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     BOOL supported = FALSE;
-    if (FAILED(ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice, (void **)&s->video)) ||
-        FAILED(ID3D11DeviceContext_QueryInterface(s->ctx, &IID_ID3D11VideoContext1, (void **)&s->vc)) ||
-        FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(s->video, &content, &s->enumerator)) ||
-        FAILED(ID3D11VideoProcessorEnumerator_QueryInterface(
-            s->enumerator, &IID_ID3D11VideoProcessorEnumerator1, (void **)&formats)) ||
-        FAILED(ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
-            formats, src->Format, s->color, DXGI_FORMAT_B8G8R8A8_UNORM, rgb, &supported)) || !supported ||
-        FAILED(ID3D11VideoDevice_CreateVideoProcessor(s->video, s->enumerator, 0, &s->processor)) ||
-        !create_output(s)) {
-        if (formats) ID3D11VideoProcessorEnumerator1_Release(formats);
-        // Do not rebuild the video processor every frame on unsupported devices.
-        s->retry_after = GetTickCount64() + 5000;
-        return s;
+    HRESULT hr = ID3D11Device_QueryInterface(device, &IID_ID3D11VideoDevice, (void **)&s->video);
+    if (SUCCEEDED(hr)) hr = ID3D11DeviceContext_QueryInterface(s->ctx, &IID_ID3D11VideoContext1, (void **)&s->vc);
+    if (SUCCEEDED(hr)) hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(s->video, &content, &s->enumerator);
+    if (SUCCEEDED(hr)) hr = ID3D11VideoProcessorEnumerator_QueryInterface(
+        s->enumerator, &IID_ID3D11VideoProcessorEnumerator1, (void **)&formats);
+    if (SUCCEEDED(hr)) hr = ID3D11VideoProcessorEnumerator1_CheckVideoProcessorFormatConversion(
+        formats, src->Format, s->color, DXGI_FORMAT_B8G8R8A8_UNORM, rgb, &supported);
+    if (formats) ID3D11VideoProcessorEnumerator1_Release(formats);
+    if (SUCCEEDED(hr) && !supported) return s;
+    if (SUCCEEDED(hr)) hr = ID3D11VideoDevice_CreateVideoProcessor(s->video, s->enumerator, 0, &s->processor);
+    if (SUCCEEDED(hr)) hr = create_output(s);
+    if (FAILED(hr)) {
+        f->shared_error = hr;
+        le_share_close(s);
+        return NULL;
     }
-    ID3D11VideoProcessorEnumerator1_Release(formats);
 
     // D3D11VA surfaces may include alignment padding outside the visible picture.
     RECT visible = {0, 0, f->width, f->height};
@@ -117,28 +120,26 @@ static LeShare *open_share(ID3D11Device *device, const D3D11_TEXTURE2D_DESC *src
     return s;
 }
 
-static int blit(LeShare *s, ID3D11Texture2D *texture, UINT slice) {
+static HRESULT blit(LeShare *s, ID3D11Texture2D *texture, UINT slice) {
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC view = {
         .ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D, .Texture2D.ArraySlice = slice,
     };
     D3D11_VIDEO_PROCESSOR_STREAM stream = {.Enable = TRUE};
-    if (FAILED(ID3D11VideoDevice_CreateVideoProcessorInputView(
-            s->video, (ID3D11Resource *)texture, s->enumerator, &view, &stream.pInputSurface))) {
-        s->retry_after = GetTickCount64() + 5000;
-        return 0;
-    }
+    HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorInputView(
+        s->video, (ID3D11Resource *)texture, s->enumerator, &view, &stream.pInputSurface);
+    if (FAILED(hr)) return hr;
 
     // WAIT_TIMEOUT and WAIT_ABANDONED are not FAILED HRESULTs. Only S_OK owns the key.
-    HRESULT hr = IDXGIKeyedMutex_AcquireSync(s->mutex, 0, 0);
+    hr = IDXGIKeyedMutex_AcquireSync(s->mutex, 0, 0);
     if (hr == S_OK) {
         hr = ID3D11VideoContext1_VideoProcessorBlt(s->vc, s->processor, s->output, 0, 1, &stream);
         ID3D11DeviceContext_Flush(s->ctx);
-        if (IDXGIKeyedMutex_ReleaseSync(s->mutex, 0) != S_OK) hr = E_FAIL;
+        HRESULT release = IDXGIKeyedMutex_ReleaseSync(s->mutex, 0);
+        if (hr == S_OK) hr = release;
     }
     ID3D11VideoProcessorInputView_Release(stream.pInputSurface);
     if (hr == S_OK) hr = ID3D11Device_GetDeviceRemovedReason(s->device);
-    if (hr != S_OK && hr != WAIT_TIMEOUT) s->retry_after = GetTickCount64() + 5000;
-    return hr == S_OK;
+    return hr;
 }
 
 int le_share_nv12(LeShare **cache, void *texture, uintptr_t slice, LeYuvFrameMeta *f) {
@@ -153,13 +154,17 @@ int le_share_nv12(LeShare **cache, void *texture, uintptr_t slice, LeYuvFrameMet
     ID3D11Texture2D_GetDevice(src, &device);
     LeShare *s = *cache;
     if (!s || s->device != device || s->width != f->width || s->height != f->height ||
-        s->input_width != desc.Width || s->input_height != desc.Height || s->color != input_color(f) ||
-        (s->retry_after && GetTickCount64() >= s->retry_after)) {
+        s->input_width != desc.Width || s->input_height != desc.Height || s->color != input_color(f)) {
         le_share_close(s);
         *cache = s = open_share(device, &desc, f);
     }
     ID3D11Device_Release(device);
-    if (!s || s->retry_after || !blit(s, src, (UINT)slice)) return 0;
+    if (!s || !s->processor) return 0;
+    HRESULT hr = blit(s, src, (UINT)slice);
+    if (hr != S_OK) {
+        if (hr != WAIT_TIMEOUT) f->shared_error = hr;
+        return 0;
+    }
     f->shared_handle = (uintptr_t)s->handle;
     f->shared_id = s->id;
     f->has_frame = 1;

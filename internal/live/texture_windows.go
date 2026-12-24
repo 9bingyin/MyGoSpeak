@@ -13,57 +13,55 @@ import (
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
 
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/liveengine"
 )
 
-// Retain a duplicate before the next native call can replace the texture.
-// IDs increase and the pipe is ordered, so a later import also covers dropped frames.
-type textureLeases map[uint64]windows.Handle
-
-func (leases *textureLeases) retain(imported uint64, info *liveengine.YUVFrameInfo) bool {
-	for id, h := range *leases {
-		if id <= imported {
-			_ = windows.CloseHandle(h)
-			delete(*leases, id)
-		}
-	}
-	if info.SharedID == imported {
-		return true
-	}
-	h := (*leases)[info.SharedID]
-	if h == 0 {
-		// Bound outstanding generations during rapid resize or a stalled UI.
-		if len(*leases) >= 4 {
-			return false
-		}
-		self := windows.CurrentProcess()
-		if err := windows.DuplicateHandle(self, windows.Handle(info.SharedHandle), self, &h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-			return false
-		}
-		if *leases == nil {
-			*leases = make(textureLeases)
-		}
-		(*leases)[info.SharedID] = h
-	}
-	info.SharedHandle = uint64(h)
-	return true
+// The worker keeps one duplicate until the reader claims it or a newer
+// generation replaces it. Only the winner of the CAS closes the duplicate.
+type textureLease struct {
+	id uint64
+	h  windows.Handle
 }
 
-func (leases textureLeases) close() {
-	for _, h := range leases {
-		_ = windows.CloseHandle(h)
+func (l *textureLease) release(ring *shmRing) error {
+	if l.id == 0 {
+		return nil
 	}
+	defer runtime.KeepAlive(ring)
+	id, h := l.id, l.h
+	*l = textureLease{}
+	if ring.offered.CompareAndSwap(id, 0) {
+		return windows.CloseHandle(h)
+	}
+	return nil
+}
+
+func (l *textureLease) retain(ring *shmRing, info *liveengine.YUVFrameInfo) error {
+	if l.id != info.SharedID {
+		if err := l.release(ring); err != nil {
+			return err
+		}
+		self := windows.CurrentProcess()
+		if err := windows.DuplicateHandle(self, windows.Handle(info.SharedHandle), self, &l.h, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+			return err
+		}
+		l.id = info.SharedID
+		ring.offered.Store(l.id)
+		runtime.KeepAlive(ring)
+	}
+	info.SharedHandle = uint64(l.h)
+	return nil
 }
 
 // Only the worker pipe reader touches the cache. NT handle values can be
 // recycled on resize, so the producer assigns each texture a new ID.
 type textureReceiver struct {
-	id      uint64
-	shared  *native.SharedTexture
-	texture *native.Texture
+	id     uint64
+	shared *native.SharedTexture
 }
 
-func (r *textureReceiver) open(worker *os.Process, data []byte) (*Frame, error) {
+func (r *textureReceiver) open(worker *os.Process, ring *shmRing, data []byte) (*Frame, error) {
 	if len(data) != 32 {
 		return nil, io.ErrUnexpectedEOF
 	}
@@ -75,10 +73,14 @@ func (r *textureReceiver) open(worker *os.Process, data []byte) (*Frame, error) 
 		return nil, errors.New("invalid shared texture")
 	}
 	if id != r.id {
+		defer runtime.KeepAlive(ring)
+		if !ring.offered.CompareAndSwap(id, 0) {
+			return nil, nil // Superseded before import; never touch the recycled handle.
+		}
 		var local windows.Handle
 		var dupErr error
 		if err := worker.WithHandle(func(process uintptr) {
-			dupErr = windows.DuplicateHandle(windows.Handle(process), handle, windows.CurrentProcess(), &local, 0, false, windows.DUPLICATE_SAME_ACCESS)
+			dupErr = windows.DuplicateHandle(windows.Handle(process), handle, windows.CurrentProcess(), &local, 0, false, windows.DUPLICATE_SAME_ACCESS|windows.DUPLICATE_CLOSE_SOURCE)
 		}); err != nil {
 			return nil, err
 		}
@@ -86,20 +88,13 @@ func (r *textureReceiver) open(worker *os.Process, data []byte) (*Frame, error) 
 			return nil, dupErr
 		}
 		shared := native.ShareTexture(uintptr(local))
-		runtime.AddCleanup(shared, func(h windows.Handle) { _ = windows.CloseHandle(h) }, local)
 		if err := probeTexture(shared, w, h); err != nil {
-			return nil, err
+			return nil, errutil.Join(err, windows.CloseHandle(local))
 		}
-		r.id, r.shared, r.texture = id, shared, native.NewTexture()
+		runtime.AddCleanup(shared, func(h windows.Handle) { _ = windows.CloseHandle(h) }, local)
+		r.id, r.shared = id, shared
 	}
-	// MyGo borrows the handle. Keep its owner in the image's restore callback
-	// even after a resize or worker shutdown, while a renderer may still draw it.
-	shared := r.shared
-	r.texture.PresentDXGI(shared, w, h, func([]byte) []byte {
-		runtime.KeepAlive(shared)
-		return nil
-	})
-	return &Frame{seq: seq, Texture: r.texture, Width: w, Height: h}, nil
+	return &Frame{seq: seq, Shared: r.shared, Width: w, Height: h}, nil
 }
 
 // PresentDXGI cannot report import failure (e.g. a different adapter). Test

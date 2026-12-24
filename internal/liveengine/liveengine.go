@@ -76,6 +76,7 @@ type YUVFrameInfo struct {
 	HasFrame      bool
 	SharedHandle  uint64
 	SharedID      uint64
+	SharedError   uint32 // D3D11 HRESULT; a YUV frame may still be available.
 	RequiredBytes int
 	Format        string
 	Width         int
@@ -194,6 +195,8 @@ type Engine interface {
 	ConvertBGRAToI420(width, height, stride int, src *native.Buffer, srcLen int, targetHeight int, dst *native.Buffer) (YUVFrameInfo, error)
 	// ShareGPUFrame returns an empty result if sharing is unavailable. Retry with ReadGPUFrame.
 	ShareGPUFrame(gpuFrameID int64) (YUVFrameInfo, error)
+	// ResetGPUPreview releases the cached capture texture after switching to YUV.
+	ResetGPUPreview() error
 	// ReadGPUFrame copies a GPU-resident NV12 frame into dst for local preview or CPU fallback.
 	ReadGPUFrame(gpuFrameID int64, dst *native.Buffer) (YUVFrameInfo, error)
 	// ReleaseGPUFrame releases a previously captured GPU-resident frame handle.
