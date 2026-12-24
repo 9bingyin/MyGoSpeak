@@ -27,9 +27,11 @@
     "webview": false
   },
   "macos": {
+    "entitlements": "resources/entitlements.plist",
     "infoPlist": {
       "LSApplicationCategoryType": "public.app-category.social-networking",
       "NSMicrophoneUsageDescription": "MyGoSpeak needs microphone access for voice channels.",
+      "NSCameraUseContinuityCameraDeviceType": true,
       "NSCameraUsageDescription": "MyGoSpeak needs camera access for video sharing."
     }
   }

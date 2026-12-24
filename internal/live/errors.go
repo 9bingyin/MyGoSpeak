@@ -16,7 +16,7 @@ var (
 	ErrNoShareSource     = errors.New("desktop portal returned no capture source")
 	ErrScreenInstead     = errors.New("desktop portal returned a screen instead of a window")
 	ErrWrongSource       = errors.New("desktop portal returned an unexpected source type")
-	ErrMacCamera         = errors.New("camera sharing on macOS is unsupported")
+	ErrCameraPermission  = errors.New("camera permission is required")
 	ErrMacVersion        = errors.New("screen capture requires a newer macOS version")
 	ErrMacPermission     = errors.New("screen recording permission is required")
 	ErrMacCapture        = errors.New("ScreenCaptureKit capture is unavailable")

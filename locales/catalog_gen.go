@@ -1306,6 +1306,18 @@ func (msgs Messages) CameraOn() string {
 	return Catalog.Format(msgs.locale, "cameraOn", nil)
 }
 
+// CameraPermission says "请在系统隐私设置中允许 MyGoSpeak 访问摄像头。"
+// in the language the app shows.
+func CameraPermission() string {
+	return Catalog.Say("cameraPermission", nil)
+}
+
+// CameraPermission says "请在系统隐私设置中允许 MyGoSpeak 访问摄像头。"
+// in the language of msgs.
+func (msgs Messages) CameraPermission() string {
+	return Catalog.Format(msgs.locale, "cameraPermission", nil)
+}
+
 // CameraTimeout says "摄像头连续 5 秒未返回画面"
 // in the language the app shows.
 func CameraTimeout() string {
@@ -2216,18 +2228,6 @@ func Default() string {
 // in the language of msgs.
 func (msgs Messages) Default() string {
 	return Catalog.Format(msgs.locale, "default", nil)
-}
-
-// DefaultCamera says "默认摄像头"
-// in the language the app shows.
-func DefaultCamera() string {
-	return Catalog.Say("defaultCamera", nil)
-}
-
-// DefaultCamera says "默认摄像头"
-// in the language of msgs.
-func (msgs Messages) DefaultCamera() string {
-	return Catalog.Format(msgs.locale, "defaultCamera", nil)
 }
 
 // DefaultChannel says "默认频道"
@@ -4676,18 +4676,6 @@ func LostConnection(error string) string {
 // in the language of msgs.
 func (msgs Messages) LostConnection(error string) string {
 	return Catalog.Format(msgs.locale, "lostConnection", map[string]any{"error": error})
-}
-
-// MacCamera says "macOS 摄像头采集暂未启用"
-// in the language the app shows.
-func MacCamera() string {
-	return Catalog.Say("macCamera", nil)
-}
-
-// MacCamera says "macOS 摄像头采集暂未启用"
-// in the language of msgs.
-func (msgs Messages) MacCamera() string {
-	return Catalog.Format(msgs.locale, "macCamera", nil)
 }
 
 // MacCapture says "不支持的 macOS 采集类型"

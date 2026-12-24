@@ -179,6 +179,11 @@ type LiveAudio interface {
 	NextPacket(timeoutMs int, dst *native.Buffer) (OpusPacketInfo, error)
 }
 
+type CameraDevice struct {
+	ID   string
+	Name string
+}
+
 // Engine owns live media codec probing, video encode/decode, native capture, and live audio.
 //
 //mygo:native
@@ -186,6 +191,7 @@ type Engine interface {
 	io.Closer
 	// An empty group enumerates software codecs and compiled hardware groups without opening devices.
 	ProbeCodecs(group string) (CodecInventory, error)
+	Cameras() ([]CameraDevice, error)
 	AudioApps(excludePID uint32) ([]AudioApp, error)
 	OpenVideoEncoder(cfg VideoEncoderConfig) (VideoEncoder, error)
 	OpenVideoDecoder(cfg VideoDecoderConfig) (VideoDecoder, error)

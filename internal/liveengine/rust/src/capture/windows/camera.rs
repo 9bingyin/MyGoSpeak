@@ -1,13 +1,14 @@
 use std::time::Instant;
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFMediaSource, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    IMFAttributes, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
-    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
-    MFGetStrideForBitmapInfoHeader, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
-    MFVideoFormat_RGB32,
+    MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
+    MFEnumDeviceSources, MFGetStrideForBitmapInfoHeader, MFMediaType_Video, MFSTARTUP_LITE,
+    MFShutdown, MFStartup, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -37,44 +38,94 @@ impl Drop for MediaFoundation {
     }
 }
 
+fn camera_attributes() -> Result<IMFAttributes, LiveError> {
+    // SAFETY: the caller initialized COM and Media Foundation on this thread.
+    unsafe {
+        let mut attr = None;
+        MFCreateAttributes(&raw mut attr, 2)?;
+        let attr = attr.ok_or(LiveError::Invalid("MFCreateAttributes returned None"))?;
+        attr.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        Ok(attr)
+    }
+}
+
+fn attribute(attrs: &IMFAttributes, key: &windows_core::GUID) -> Result<String, LiveError> {
+    // SAFETY: GetStringLength excludes the trailing NUL.
+    unsafe {
+        let len = attrs.GetStringLength(key)? as usize;
+        let mut value = vec![0; len + 1];
+        attrs.GetString(key, &mut value, None)?;
+        String::from_utf16(&value[..len]).map_err(|e| LiveError::Backend(e.to_string()))
+    }
+}
+
+pub(crate) fn cameras() -> Result<Vec<crate::mygo::CameraDevice>, LiveError> {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+    // SAFETY: guards balance successful initializations. MF owns the array allocation;
+    // release its COM references even if reading an attribute fails.
+    unsafe {
+        RoInitialize(RO_INIT_MULTITHREADED)?;
+        let _apartment = super::Apartment(std::thread::current().id());
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let _mf = MediaFoundation;
+        let attr = camera_attributes()?;
+        let mut devices = std::ptr::null_mut();
+        let mut count = 0;
+        MFEnumDeviceSources(&attr, &raw mut devices, &raw mut count)?;
+        if devices.is_null() {
+            return Ok(Vec::new());
+        }
+        let slice = std::slice::from_raw_parts_mut(devices, count as usize);
+        let result = slice
+            .iter()
+            .flatten()
+            .map(|device| {
+                Ok(crate::mygo::CameraDevice {
+                    id: attribute(
+                        device,
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                    )?,
+                    name: attribute(device, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)?,
+                })
+            })
+            .collect();
+        std::ptr::drop_in_place(slice);
+        CoTaskMemFree(Some(devices.cast()));
+        result
+    }
+}
+
 impl MfCameraCapture {
-    pub(super) fn open() -> Result<Self, LiveError> {
-        // SAFETY: the caller initialized the opening thread's apartment. The MF
-        // out-pointers are writable, and MFEnumDeviceSources supplies count initialized
-        // COM references in an array that is freed with CoTaskMemFree.
+    pub(super) fn open(target: &str) -> Result<Self, LiveError> {
+        if target.is_empty() || target.contains('\0') {
+            return Err(LiveError::Invalid("invalid camera ID"));
+        }
+        // SAFETY: the caller initialized the opening thread's apartment.
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
             let mf = MediaFoundation;
-
-            let mut attr: Option<IMFAttributes> = None;
-            MFCreateAttributes(&raw mut attr, 1)?;
-            let attr = attr.ok_or(LiveError::Invalid("MFCreateAttributes returned None"))?;
-            attr.SetGUID(
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            let attr = camera_attributes()?;
+            attr.SetString(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                &windows_core::HSTRING::from(target),
             )?;
-
-            let mut devices = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFEnumDeviceSources(&attr, &raw mut devices, &raw mut count)?;
-            if devices.is_null() {
-                return Err(LiveError::Invalid("no available camera device"));
-            }
-            let slice = std::slice::from_raw_parts_mut(devices, count as usize);
-            let activate = slice.first_mut().and_then(Option::take);
-            // Release every other activation object before freeing the COM-owned array.
-            std::ptr::drop_in_place(slice);
-            CoTaskMemFree(Some(devices.cast()));
-            let activate = activate.ok_or(LiveError::Invalid("no available camera device"))?;
-
-            let source: IMFMediaSource = activate.ActivateObject()?;
-
             let mut reader_attr: Option<IMFAttributes> = None;
             MFCreateAttributes(&raw mut reader_attr, 1)?;
             let reader_attr = reader_attr.ok_or(LiveError::Invalid("reader attr None"))?;
             reader_attr.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
 
-            let reader = MFCreateSourceReaderFromMediaSource(&source, &reader_attr)?;
+            let source = MFCreateDeviceSource(&attr)?;
+            // Only a successfully created reader takes over source shutdown.
+            let reader =
+                MFCreateSourceReaderFromMediaSource(&source, &reader_attr).map_err(|err| {
+                    match source.Shutdown() {
+                        Ok(()) => LiveError::from(err),
+                        Err(shutdown) => LiveError::Backend(format!("{err}\n{shutdown}")),
+                    }
+                })?;
 
             let mt = MFCreateMediaType()?;
             mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;

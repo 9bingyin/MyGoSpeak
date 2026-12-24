@@ -21,6 +21,26 @@ type Events struct {
 	ViewerChanged func(id ts.ClientID, joined bool)
 }
 
+func (c Config) publishOptions() stream.PublishOptions {
+	access := stream.AccessibilityPublic
+	if c.Private {
+		access = stream.AccessibilityPrivate
+	}
+	name := c.Source.Name
+	if c.Source.Kind == stream.SourceCamera {
+		// A Continuity Camera name may include the device owner's name.
+		name = locales.Camera()
+	}
+	return stream.PublishOptions{
+		Name:          name,
+		Source:        new(c.Source.Kind),
+		ViewerLimit:   c.Limit,
+		Accessibility: &access,
+		Bitrate:       new(c.Kbps * 1000),
+		Audio:         c.Audio.Enabled(),
+	}
+}
+
 func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
 	defer func() {
 		d.pending.Store(nil)
@@ -117,8 +137,8 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		Audio:            c.Audio,
 		ExcludePID:       uint32(os.Getpid()),
 	}
-	d.Debug.printf("capture source=%v kind=%s target=%s codec=%s height=%d fps=%d kbps=%d",
-		c.Source.Kind, req.CapKind, req.Target, c.Codec, c.Height, c.FPS, c.Kbps)
+	d.Debug.printf("capture source=%v kind=%s codec=%s height=%d fps=%d kbps=%d",
+		c.Source.Kind, req.CapKind, c.Codec, c.Height, c.FPS, c.Kbps)
 
 	if err := wp.in.sendJSON(msgPublishStart, req); err != nil {
 		return err
@@ -177,21 +197,9 @@ published:
 		}
 	}
 
-	access := stream.AccessibilityPublic
-	if c.Private {
-		access = stream.AccessibilityPrivate
-	}
-	bitrate := c.Kbps * 1000
-	hasAudio := c.Audio.Enabled()
-	d.Debug.printf("publish source=%v audio=%t access=%v", c.Source.Kind, hasAudio, access)
-	pub, err := s.Publish(ctx, stream.PublishOptions{
-		Name:          c.Source.Name,
-		Source:        &c.Source.Kind,
-		ViewerLimit:   c.Limit,
-		Accessibility: &access,
-		Bitrate:       &bitrate,
-		Audio:         hasAudio,
-	})
+	publish := c.publishOptions()
+	d.Debug.printf("publish source=%v audio=%t access=%v", c.Source.Kind, publish.Audio, *publish.Accessibility)
+	pub, err := s.Publish(ctx, publish)
 	if err != nil {
 		return err
 	}

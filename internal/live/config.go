@@ -4,6 +4,7 @@ package live
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"slices"
 
@@ -106,6 +107,31 @@ type Source struct {
 	Minimized bool
 	Pick      func(context.Context, Source) (Source, func(), error)
 	openFD    func(context.Context) (*os.File, string, error)
+}
+
+func cameraSources(devices []liveengine.CameraDevice) []Source {
+	// Reserve system names before assigning suffixes to duplicate devices.
+	counts := make(map[string]int, len(devices))
+	for _, device := range devices {
+		counts[device.Name] = 0
+	}
+	out := make([]Source, len(devices))
+	for i, device := range devices {
+		name := device.Name
+		counts[name]++
+		if counts[name] > 1 {
+			for {
+				name = fmt.Sprintf("%s (%d)", device.Name, counts[device.Name])
+				if _, taken := counts[name]; !taken {
+					counts[name] = 1
+					break
+				}
+				counts[device.Name]++
+			}
+		}
+		out[i] = Source{Kind: stream.SourceCamera, CapKind: "camera", Target: device.ID, Name: name}
+	}
+	return out
 }
 
 // AudioApp describes a running application whose audio can be shared in live streams.

@@ -63,10 +63,7 @@ var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintpt
 	return 1
 })
 
-func Sources(kind stream.Source) ([]Source, error) {
-	if kind == stream.SourceCamera {
-		return []Source{{Kind: kind, Name: locales.DefaultCamera(), CapKind: "camera", Target: "default"}}, nil
-	}
+func platformSources(kind stream.Source) ([]Source, error) {
 	enumMu.Lock()
 	defer enumMu.Unlock()
 	defer func() { windowsFound = nil }()

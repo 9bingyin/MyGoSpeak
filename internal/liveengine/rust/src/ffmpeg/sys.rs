@@ -174,12 +174,12 @@ pub(super) fn c_err_string(buf: &[c_char]) -> String {
         .into_owned()
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 unsafe extern "C" {
-    pub(super) fn le_encoder_encode_d3d11_into(
+    pub(super) fn le_encoder_encode_gpu_into(
         enc: *mut LeEncoder,
-        d3d11_device: *mut std::ffi::c_void,
-        d3d11_texture: *mut std::ffi::c_void,
+        device: *mut std::ffi::c_void,
+        texture: *mut std::ffi::c_void,
         width: c_int,
         height: c_int,
         pts_us: i64,

@@ -118,12 +118,12 @@ int le_encoder_encode_yuv_into(
     size_t err_cap
 );
 
-#ifdef LIVEENGINE_OS_WINDOWS
+#if defined(LIVEENGINE_OS_WINDOWS) || defined(LIVEENGINE_OS_MACOS)
 /* Returns: 0 = ok, 1 = out_buf too small, 2 = GPU encoding unsupported (fallback to CPU NV12), -1 = error */
-int le_encoder_encode_d3d11_into(
+int le_encoder_encode_gpu_into(
     LeEncoder *enc,
-    void *d3d11_device,
-    void *d3d11_texture,
+    void *device,
+    void *texture,
     int width,
     int height,
     int64_t pts_us,

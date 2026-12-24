@@ -46,7 +46,22 @@ fn main() {
         ff_build.define("LIVEENGINE_OS_LINUX", "1");
     } else if target_os == "macos" {
         ff_build.define("LIVEENGINE_OS_MACOS", "1");
-        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rerun-if-changed=src/capture/camera.m");
+        shim("src/capture/camera.m", &target_os)
+            .flag("-fobjc-arc")
+            .flag("-fobjc-exceptions")
+            .compile("liveengine_camera");
+        println!("cargo:rustc-link-lib=objc");
+        for framework in [
+            "CoreFoundation",
+            "Foundation",
+            "AVFoundation",
+            "CoreMedia",
+            "CoreVideo",
+            "VideoToolbox",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
     }
 
     ff_build.compile("liveengine_ffmpeg_shim");

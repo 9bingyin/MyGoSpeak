@@ -20,10 +20,7 @@ import (
 	"mygospeak/locales"
 )
 
-func Sources(kind stream.Source) ([]Source, error) {
-	if kind == stream.SourceCamera {
-		return nil, ErrMacCamera
-	}
+func platformSources(kind stream.Source) ([]Source, error) {
 	version, err := unix.Sysctl("kern.osproductversion")
 	if err != nil {
 		return nil, err
@@ -140,6 +137,9 @@ func sckTargetSize(content *screencapture.Content, kind string, id uint32, maxHe
 }
 
 func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
+	if cfg.Kind == "camera" {
+		return eng.OpenCapture(cfg)
+	}
 	target, err := strconv.ParseUint(cfg.Target, 10, 32)
 	if err != nil {
 		return nil, err

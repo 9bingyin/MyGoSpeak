@@ -1,5 +1,5 @@
-#[cfg(target_os = "windows")]
-use super::sys::le_encoder_encode_d3d11_into;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+use super::sys::le_encoder_encode_gpu_into;
 use super::{
     scale::valid_plane,
     sys::{
@@ -35,23 +35,26 @@ impl Drop for RawEncoder {
 
 pub struct Encoder {
     inner: Mutex<Option<RawEncoder>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     gpu_store: Arc<GpuFrameStore>,
 }
 
 impl Encoder {
     #[cfg_attr(
-        not(target_os = "windows"),
+        not(any(target_os = "windows", target_os = "macos")),
         expect(
             clippy::needless_pass_by_value,
-            reason = "gpu_store is only moved into Self on Windows"
+            reason = "gpu_store is only moved into Self on GPU capture platforms"
         )
     )]
     pub fn open(
         cfg: VideoEncoderConfig,
         #[cfg_attr(
-            not(target_os = "windows"),
-            expect(unused_variables, reason = "gpu_store is only used on Windows")
+            not(any(target_os = "windows", target_os = "macos")),
+            expect(
+                unused_variables,
+                reason = "gpu_store is only used on GPU capture platforms"
+            )
         )]
         gpu_store: Arc<GpuFrameStore>,
     ) -> Result<Self, LiveError> {
@@ -77,7 +80,7 @@ impl Encoder {
         }
         Ok(Self {
             inner: Mutex::new(Some(RawEncoder(ptr))),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             gpu_store,
         })
     }
@@ -251,12 +254,12 @@ impl Encoder {
     }
 
     #[cfg_attr(
-        not(target_os = "windows"),
+        not(any(target_os = "windows", target_os = "macos")),
         expect(
             unused_variables,
             clippy::unused_self,
             clippy::unnecessary_wraps,
-            reason = "Windows GPU encoding path uses self and returns errors"
+            reason = "GPU encoding path uses self and returns errors"
         )
     )]
     pub fn encode_gpu(
@@ -266,7 +269,7 @@ impl Encoder {
         force_keyframe: bool,
         out: &mut [u8],
     ) -> Result<EncodedBatch, LiveError> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             let frame = self.gpu_store.get(gpu_frame_id)?;
             let guard = self
@@ -280,12 +283,15 @@ impl Encoder {
             let mut count: usize = 0;
             let mut required: usize = 0;
             let mut err_buf = [0 as c_char; 256];
-            // SAFETY: frame holds live Arc-owned COM refs to device and texture for the duration
+            // SAFETY: frame holds the native image and device alive for the duration
             // of this call; encoder is protected by Mutex.
             let rc = unsafe {
-                le_encoder_encode_d3d11_into(
+                le_encoder_encode_gpu_into(
                     raw.0,
+                    #[cfg(target_os = "windows")]
                     frame.device_raw(),
+                    #[cfg(target_os = "macos")]
+                    ptr::null_mut(),
                     frame.texture_raw(),
                     frame.width as c_int,
                     frame.height as c_int,
@@ -302,7 +308,7 @@ impl Encoder {
             };
             collect_batch(rc, metas, count, required, &err_buf)
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
             Ok(EncodedBatch {
                 gpu_fallback: true,
@@ -380,7 +386,7 @@ mod tests {
         assert!(!batch.gpu_fallback);
         assert!(batch.packets.iter().any(|p| p.keyframe && p.size > 0));
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         assert!(enc.encode_gpu(1, 33_333, false, &mut out)?.gpu_fallback);
         Ok(())
     }

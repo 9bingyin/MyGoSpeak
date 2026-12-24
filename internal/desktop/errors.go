@@ -27,7 +27,7 @@ var errorLabels = map[error]func() string{
 	live.ErrNoShareSource:         locales.NoShareSource,
 	live.ErrScreenInstead:         locales.ScreenInstead,
 	live.ErrWrongSource:           locales.WrongSource,
-	live.ErrMacCamera:             locales.MacCamera,
+	live.ErrCameraPermission:      locales.CameraPermission,
 	live.ErrMacVersion:            locales.MacVersion,
 	live.ErrMacPermission:         locales.MacPermission,
 	live.ErrMacCapture:            locales.MacCapture,

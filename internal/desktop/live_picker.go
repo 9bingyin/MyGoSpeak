@@ -118,8 +118,8 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
 	choosing := ui.NewSignal(false)
-	loadLiveOptions(locales.FindingSources(), errorText, func(context.Context) ([]live.Source, error) {
-		return live.Sources(kind)
+	loadLiveOptions(locales.FindingSources(), errorText, func(ctx context.Context) ([]live.Source, error) {
+		return w.live.manager.Sources(ctx, kind)
 	}, func(list []live.Source) {
 		if len(list) == 0 {
 			ui.Text(locales.NoSources()).Style(s.TextColor(s.Palette.TextMuted))

@@ -1,14 +1,20 @@
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod other;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
 use linux as platform;
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 use other as platform;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) use platform::cameras;
 #[cfg(target_os = "windows")]
 use windows as platform;
 
@@ -37,7 +43,7 @@ struct BgraFrame {
 
 enum RawFrame {
     Bgra(BgraFrame),
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     Gpu {
         frame: crate::gpu::GpuFrame,
         source_width: i64,
@@ -58,23 +64,26 @@ pub struct Capture {
     scaler: ffmpeg::Scaler,
     pending: Mutex<Option<BgraFrame>>,
     max_height: i64,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     gpu_store: Arc<GpuFrameStore>,
 }
 
 impl Capture {
     #[cfg_attr(
-        not(target_os = "windows"),
+        not(any(target_os = "windows", target_os = "macos")),
         expect(
             clippy::needless_pass_by_value,
-            reason = "gpu_store is only moved into Self on Windows"
+            reason = "gpu_store is only moved into Self on GPU capture platforms"
         )
     )]
     pub fn open(
         cfg: CaptureConfig,
         #[cfg_attr(
-            not(target_os = "windows"),
-            expect(unused_variables, reason = "gpu_store is only used on Windows")
+            not(any(target_os = "windows", target_os = "macos")),
+            expect(
+                unused_variables,
+                reason = "gpu_store is only used on GPU capture platforms"
+            )
         )]
         gpu_store: Arc<GpuFrameStore>,
     ) -> Result<Self, LiveError> {
@@ -89,7 +98,7 @@ impl Capture {
             scaler,
             pending: Mutex::new(None),
             max_height,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             gpu_store,
         })
     }
@@ -128,7 +137,7 @@ impl VideoCapture for Capture {
             },
         };
         match raw_frame {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             RawFrame::Gpu {
                 frame,
                 source_width,
@@ -136,7 +145,10 @@ impl VideoCapture for Capture {
                 color_info,
             } => {
                 let image = frame.info();
+                #[cfg(target_os = "windows")]
                 let gpu_device_id = frame.device_id;
+                #[cfg(target_os = "macos")]
+                let gpu_device_id = 0;
                 let Some(gpu_frame_id) = self.gpu_store.register(frame)? else {
                     return Ok(CapturedFrameInfo::default());
                 };

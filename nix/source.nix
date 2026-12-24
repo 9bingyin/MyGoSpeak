@@ -22,6 +22,7 @@ let
         ../cmd
         ../locales
         ../resources/icon.png
+        ../resources/entitlements.plist
         (lib.fileset.difference ../internal rust)
       ]
       ++ lib.optionals stdenvNoCC.hostPlatform.isDarwin [
@@ -38,6 +39,6 @@ in
     (buildGoModule {
       name = "mygospeak";
       inherit src;
-      vendorHash = "sha256-zIVLmwmsbKB5LWveFhRNJQJtGk335xdXvSBkvdSDJ3Q=";
+      vendorHash = "sha256-0rEsKMefmo3tVIeD5LIto87IeCA0XoXL4Bwi1HT4fzw=";
     }).goModules;
 }

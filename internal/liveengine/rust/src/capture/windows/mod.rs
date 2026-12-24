@@ -7,6 +7,7 @@ mod wgc;
 use super::{BgraFrame, RawCapture, RawFrame};
 use crate::{error::LiveError, mygo::CaptureConfig};
 use camera::MfCameraCapture;
+pub(crate) use camera::cameras;
 use dxgi::DxgiScreenCapture;
 use std::sync::Mutex;
 use std::{
@@ -106,7 +107,7 @@ pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, Li
                 .map_err(|_| LiveError::Invalid("invalid HWND"))?;
             WinBackend::Wgc(WgcCapture::open(true, hwnd, fps, max_height, true)?)
         }
-        "camera" => WinBackend::Camera(MfCameraCapture::open()?),
+        "camera" => WinBackend::Camera(MfCameraCapture::open(&cfg.target)?),
         other => return Err(LiveError::CaptureKind(other.to_owned())),
     };
     Ok(Box::new(WindowsCapture {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/liveengine"
 )
 
@@ -236,10 +237,12 @@ func (e *publishEncoder) encode(slot *yuvSlot, ptsUs int64, force bool) ([]encod
 		}
 		gpuInput := slot.gpuFrameID != 0 && !e.gpuDisabled
 		if !gpuInput {
-			if err := slot.ensureCPU(); err != nil {
-				// Native capture reopens on CPU after a failed staging read.
-				// Keep the encoder and request a keyframe on the next usable frame.
-				e.log("GPU readback failed: %v", err)
+			if readErr := slot.ensureCPU(); readErr != nil {
+				// Only D3D11 capture reopens on CPU after a failed staging read.
+				if slot.gpuDeviceID == 0 {
+					return nil, errutil.Join(err, readErr)
+				}
+				e.log("GPU readback failed: %v", readErr)
 				e.width = 0
 				return nil, nil
 			}
@@ -249,7 +252,7 @@ func (e *publishEncoder) encode(slot *yuvSlot, ptsUs int64, force bool) ([]encod
 		if err == nil && !batch.GPUFallback {
 			if gpuInput && !e.gpuLogged && len(batch.Packets) > 0 {
 				e.gpuLogged = true
-				e.log("encoder=%s using D3D11 GPU input", e.name)
+				e.log("encoder=%s using GPU input", e.name)
 			}
 			raw := e.outBuf.Bytes()
 			out := e.outScratch[:0]
@@ -280,7 +283,7 @@ func (e *publishEncoder) encode(slot *yuvSlot, ptsUs int64, force bool) ([]encod
 			// Retry this frame once on the same encoder. Changing input recreates
 			// the codec context, so its parameter sets must be collected anew.
 			if err != nil {
-				e.log("encoder=%s D3D11 input failed: %v", e.name, err)
+				e.log("encoder=%s GPU input failed: %v", e.name, err)
 			}
 			e.log("encoder=%s switching to CPU NV12 input", e.name)
 			e.gpuDisabled = true

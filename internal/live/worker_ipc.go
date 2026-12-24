@@ -17,8 +17,8 @@ import (
 const (
 	msgProbeReq byte = iota + 1
 	msgProbeResp
-	msgAudioAppsReq
-	msgAudioAppsResp
+	msgListSourcesReq
+	msgListSourcesResp
 	msgPreviewOpen
 	msgPublishStart
 	msgPublishReady
@@ -315,13 +315,15 @@ type probeResp struct {
 	Err     string                     `json:"err,omitempty"`
 }
 
-type audioAppsReq struct {
+type listSourcesReq struct {
+	Cameras    bool   `json:"cameras,omitempty"`
 	ExcludePID uint32 `json:"exclude_pid"`
 }
 
-type audioAppsResp struct {
-	Apps []AudioApp `json:"apps"`
-	Err  string     `json:"err,omitempty"`
+type listSourcesResp struct {
+	Cameras []liveengine.CameraDevice `json:"cameras,omitempty"`
+	Apps    []AudioApp                `json:"apps"`
+	Err     string                    `json:"err,omitempty"`
 }
 
 type previewOpenReq struct {

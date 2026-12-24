@@ -6,16 +6,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"maps"
-	"runtime/debug"
-
+	"github.com/egoist/mygo/plugins/permissionflow"
 	"github.com/honeybbq/teamspeak-go/stream"
 )
 
@@ -232,12 +233,11 @@ func (m *Manager) runProbe(ctx context.Context, group string, ready func()) (pro
 	return resp, nil
 }
 
-// AudioApps enumerates capturable applications inside a short-lived worker subprocess
-// so the main UI process never loads Liveengine/WASAPI/PulseAudio.
-func (m *Manager) AudioApps(ctx context.Context, src Source) ([]AudioApp, error) {
+// Keep device drivers and Liveengine out of the UI process.
+func (m *Manager) listSources(ctx context.Context, req listSourcesReq) (*listSourcesResp, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	wp, err := m.spawnWorker(nil, "audio-apps")
+	wp, err := m.spawnWorker(nil, "list-sources")
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (m *Manager) AudioApps(ctx context.Context, src Source) ([]AudioApp, error)
 	stopWatch := context.AfterFunc(ctx, wp.close)
 	defer stopWatch()
 
-	if err := wp.in.sendJSON(msgAudioAppsReq, audioAppsReq{ExcludePID: uint32(os.Getpid())}); err != nil {
+	if err := wp.in.sendJSON(msgListSourcesReq, req); err != nil {
 		return nil, err
 	}
 	kind, payload, err := wp.out.recv()
@@ -256,15 +256,41 @@ func (m *Manager) AudioApps(ctx context.Context, src Source) ([]AudioApp, error)
 		}
 		return nil, wp.exitError(err)
 	}
-	if kind != msgAudioAppsResp {
-		return nil, fmt.Errorf("unexpected audio apps response kind %d", kind)
+	if kind != msgListSourcesResp {
+		return nil, fmt.Errorf("unexpected source list response kind %d", kind)
 	}
-	var resp audioAppsResp
+	var resp listSourcesResp
 	if err := json.Unmarshal(payload, &resp); err != nil {
 		return nil, err
 	}
 	if resp.Err != "" {
 		return nil, errors.New(resp.Err)
+	}
+	return &resp, nil
+}
+
+func (m *Manager) Sources(ctx context.Context, kind stream.Source) ([]Source, error) {
+	if kind != stream.SourceCamera || runtime.GOOS == "linux" {
+		return platformSources(kind)
+	}
+	status, err := permissionflow.Request(ctx, permissionflow.Camera)
+	if err != nil {
+		return nil, err
+	}
+	if status != permissionflow.Granted {
+		return nil, ErrCameraPermission
+	}
+	resp, err := m.listSources(ctx, listSourcesReq{Cameras: true})
+	if err != nil {
+		return nil, err
+	}
+	return cameraSources(resp.Cameras), nil
+}
+
+func (m *Manager) AudioApps(ctx context.Context, src Source) ([]AudioApp, error) {
+	resp, err := m.listSources(ctx, listSourcesReq{ExcludePID: uint32(os.Getpid())})
+	if err != nil {
+		return nil, err
 	}
 	if src.Kind == stream.SourceWindow {
 		return recommendWindowAudio(src, resp.Apps), nil

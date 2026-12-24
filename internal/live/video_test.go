@@ -3,6 +3,7 @@ package live
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -10,11 +11,13 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/native"
+	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
 	"mygospeak/internal/liveengine"
+	"mygospeak/locales"
 )
 
 func TestMain(m *testing.M) {
@@ -31,6 +34,56 @@ func TestMain(m *testing.M) {
 		return
 	}
 	os.Exit(m.Run())
+}
+
+type cameraEngine struct {
+	liveengine.Engine
+	opened liveengine.CaptureConfig
+}
+
+func (e *cameraEngine) OpenCapture(cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
+	e.opened = cfg
+	return nil, ErrCameraPermission
+}
+
+func TestCameraSelectionKeepsDeviceID(t *testing.T) {
+	devices := []liveengine.CameraDevice{
+		{ID: "built-in", Name: "Camera"},
+		{ID: `\\?\usb#vid_1234&pid_5678#2`, Name: "Camera"},
+		{ID: "virtual", Name: "Camera (2)"},
+		{ID: "external", Name: "Camera"},
+	}
+	sources := cameraSources(devices)
+	for i, name := range []string{"Camera", "Camera (3)", "Camera (2)", "Camera (4)"} {
+		if sources[i].Name != name || sources[i].Target != devices[i].ID {
+			t.Fatalf("camera %d: got %+v, want %q on %q", i, sources[i], name, devices[i].ID)
+		}
+	}
+	selected := sources[1]
+	if selected.Kind != stream.SourceCamera || !isCamera(selected.CapKind) {
+		t.Fatalf("not a camera: %+v", selected)
+	}
+	eng := new(cameraEngine)
+	for _, size := range []struct{ fps, height int }{{15, 480}, {60, 1080}} {
+		_, err := openCapture(eng, selected.CapKind, selected.Target, false, size.fps, size.height)
+		want := liveengine.CaptureConfig{Kind: "camera", Target: devices[1].ID, FD: -1, FPS: size.fps, MaxHeight: size.height}
+		if err != ErrCameraPermission || eng.opened != want {
+			t.Fatalf("opened %+v, %v; want %+v and original error", eng.opened, err, want)
+		}
+	}
+}
+
+func TestPublishOptionsHideCameraName(t *testing.T) {
+	cfg := Config{Source: Source{Kind: stream.SourceCamera, Name: "Alice's iPhone"}}
+	if got := cfg.publishOptions().Name; got != locales.Camera() {
+		t.Fatalf("camera advertised as %q", got)
+	}
+	for _, kind := range []stream.Source{stream.SourceWindow, stream.SourceScreen} {
+		cfg.Source = Source{Kind: kind, Name: "Presentation"}
+		if got := cfg.publishOptions().Name; got != cfg.Source.Name {
+			t.Fatalf("source %v advertised as %q", kind, got)
+		}
+	}
 }
 
 func TestBroadcastDefaults(t *testing.T) {
@@ -402,13 +455,29 @@ func TestGPUInputRecovery(t *testing.T) {
 	}
 }
 
+func TestCameraReadbackFailureStopsEncoding(t *testing.T) {
+	for _, gpuErr := range []error{nil, os.ErrPermission} {
+		enc := &testGPUFallback{gpuErr: gpuErr}
+		publisher := publishEncoder{enc: enc, log: t.Logf}
+		slot := &yuvSlot{engine: &testGPUFrames{}, gpuFrameID: 1,
+			info: liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2, YLen: 4, ULen: 2}}
+		_, err := publisher.encode(slot, 0, false)
+		if gpuErr == nil && err != os.ErrInvalid {
+			t.Fatalf("expected original readback failure, got %v", err)
+		}
+		if gpuErr != nil && (!errors.Is(err, gpuErr) || !errors.Is(err, os.ErrInvalid)) {
+			t.Fatalf("lost encoding or readback failure: %v", err)
+		}
+	}
+}
+
 func TestReadbackFailureKeepsEncoderForCPURecovery(t *testing.T) {
 	engine := &testGPUFrames{}
 	enc := &testGPUFallback{}
 	publisher := publishEncoder{enc: enc, candidates: []string{"test"}, log: t.Logf}
 	pool := &yuvSlotPool{}
 	slot := pool.get(6)
-	slot.engine, slot.gpuFrameID = engine, 1
+	slot.engine, slot.gpuFrameID, slot.gpuDeviceID = engine, 1, 1
 	slot.info = liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", Width: 2, Height: 2, YLen: 4, ULen: 2}
 	for range 2 {
 		if _, err := publisher.encode(slot, 0, false); err != nil {

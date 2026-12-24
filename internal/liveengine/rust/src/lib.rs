@@ -87,6 +87,13 @@ impl Engine for LiveEngine {
         Ok(ffmpeg::probe_codecs(&group))
     }
 
+    fn cameras(&self) -> Result<Vec<mygo::CameraDevice>, Error> {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        return Ok(capture::cameras()?);
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        Err(LiveError::Invalid("native camera enumeration unavailable").into())
+    }
+
     fn audio_apps(&self, exclude_pid: u32) -> Result<Vec<AudioApp>, Error> {
         Ok(app_audio_capture::audio_apps(exclude_pid)
             .map_err(LiveError::from)?

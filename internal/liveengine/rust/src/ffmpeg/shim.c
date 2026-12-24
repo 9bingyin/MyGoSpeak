@@ -252,6 +252,8 @@ int le_scaler_bgra_to_i420_into(
 
 /* ---------------- Encoder ---------------- */
 
+enum EncoderMode { CPU_INPUT, MF_HARDWARE, GPU_INPUT };
+
 struct LeEncoder {
     char codec[16];
     char backend[64];
@@ -261,7 +263,7 @@ struct LeEncoder {
     int fps;
     int kbps;
     int use_vaapi;
-    int use_d3d11;
+    int gpu_input;
     int compat;
     void *d3d11_dev;
     enum AVPixelFormat sw_fmt;
@@ -332,7 +334,7 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     if (enc->hw_device_ctx) av_buffer_unref(&enc->hw_device_ctx);
     av_bsf_free(&enc->filter);
     enc->use_vaapi = 0;
-    enc->use_d3d11 = 0;
+    enc->gpu_input = 0;
     enc->d3d11_dev = NULL;
     enc->sws_src_w = 0;
     enc->sws_src_h = 0;
@@ -341,7 +343,7 @@ static void encoder_destroy_ctx(LeEncoder *enc) {
     enc->pending_len = 0;
 }
 
-static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d3d11_dev, char *err_buf, size_t err_cap) {
+static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, enum EncoderMode mode, void *d3d11_dev, char *err_buf, size_t err_cap) {
     /* Reuse a supported preset on resize, not across devices or input paths.
      * A failed D3D11 open can mean the capture adapter is the wrong GPU. */
     if (!enc->ctx || enc->d3d11_dev != d3d11_dev) enc->compat = 0;
@@ -386,7 +388,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
 
 #ifdef LIVEENGINE_OS_WINDOWS
     if (d3d11_dev && (strstr(enc->backend, "_nvenc") || strstr(enc->backend, "_amf"))) {
-        enc->use_d3d11 = 1;
+        enc->gpu_input = 1;
         enc->d3d11_dev = d3d11_dev;
         enc->sw_fmt = AV_PIX_FMT_NV12;
         enc->ctx->pix_fmt = AV_PIX_FMT_D3D11;
@@ -433,6 +435,12 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
             return -1;
         }
         enc->ctx->hw_frames_ctx = hw_frames_ref;
+    } else
+#elif defined(LIVEENGINE_OS_MACOS)
+    if (mode == GPU_INPUT) {
+        enc->gpu_input = 1;
+        enc->ctx->pix_fmt = AV_PIX_FMT_VIDEOTOOLBOX;
+        enc->ctx->sw_pix_fmt = AV_PIX_FMT_NV12;
     } else
 #else
     (void)d3d11_dev;
@@ -527,7 +535,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
             av_opt_set(enc->ctx->priv_data, "header_insertion_mode", mode, 0);
         }
     } else if (strstr(enc->backend, "_mf")) {
-        if (av_opt_set_int(enc->ctx->priv_data, "hw_encoding", mf_hw, 0) < 0 && mf_hw) {
+        if (av_opt_set_int(enc->ctx->priv_data, "hw_encoding", mode == MF_HARDWARE, 0) < 0 && mode == MF_HARDWARE) {
             encoder_destroy_ctx(enc);
             return -1;
         }
@@ -563,7 +571,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
         if (!enc->compat && ret != AVERROR(ENOMEM) &&
             (strstr(enc->backend, "_nvenc") || strstr(enc->backend, "_amf"))) {
             enc->compat = 1;
-            return encoder_try_init_ctx(enc, w, h, mf_hw, d3d11_dev, err_buf, err_cap);
+            return encoder_try_init_ctx(enc, w, h, mode, d3d11_dev, err_buf, err_cap);
         }
         set_av_err(err_buf, err_cap, "avcodec_open2 encoder failed", ret);
         encoder_destroy_ctx(enc);
@@ -576,7 +584,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
         encoder_destroy_ctx(enc);
         return -1;
     }
-    if (!enc->use_d3d11) {
+    if (!enc->gpu_input) {
         enc->sw_frame = av_frame_alloc();
         if (!enc->sw_frame) {
             set_err(err_buf, err_cap, "failed to allocate sw_frame");
@@ -598,7 +606,7 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
         }
     }
 
-    if (enc->use_vaapi || enc->use_d3d11) {
+    if (enc->use_vaapi || enc->gpu_input) {
         enc->hw_frame = av_frame_alloc();
         if (!enc->hw_frame) {
             set_err(err_buf, err_cap, "failed to allocate hw_frame");
@@ -617,10 +625,10 @@ static int encoder_try_init_ctx(LeEncoder *enc, int w, int h, int mf_hw, void *d
 }
 
 static int encoder_init_ctx(LeEncoder *enc, int w, int h, char *err_buf, size_t err_cap) {
-    if (strstr(enc->backend, "_mf") && encoder_try_init_ctx(enc, w, h, 1, NULL, err_buf, err_cap) == 0) {
+    if (strstr(enc->backend, "_mf") && encoder_try_init_ctx(enc, w, h, MF_HARDWARE, NULL, err_buf, err_cap) == 0) {
         return 0;
     }
-    return encoder_try_init_ctx(enc, w, h, 0, NULL, err_buf, err_cap);
+    return encoder_try_init_ctx(enc, w, h, CPU_INPUT, NULL, err_buf, err_cap);
 }
 
 LeEncoder *le_encoder_open(
@@ -665,7 +673,7 @@ void le_encoder_close(LeEncoder *enc) {
 static int ensure_encoder_size(LeEncoder *enc, int src_w, int src_h, char *err_buf, size_t err_cap) {
     int dst_w = make_even(src_w);
     int dst_h = make_even(src_h);
-    if (!enc->ctx || enc->use_d3d11 || enc->out_w != dst_w || enc->out_h != dst_h) {
+    if (!enc->ctx || enc->gpu_input || enc->out_w != dst_w || enc->out_h != dst_h) {
         return encoder_init_ctx(enc, dst_w, dst_h, err_buf, err_cap);
     }
     return 0;
@@ -746,7 +754,7 @@ static int encoder_drain(
     enc->pending_len = 0;
 
     AVFrame *send_frame = enc->sw_frame;
-    if (enc->use_d3d11) {
+    if (enc->gpu_input) {
         send_frame = enc->hw_frame;
     } else if (enc->use_vaapi) {
         av_frame_unref(enc->hw_frame);
@@ -851,7 +859,7 @@ int le_probe_encoder(const char *codec, const char *backend) {
     // Some AMF drivers reject 256x144 for HEVC and AV1 but encode 720p.
     const int amf = strstr(enc->backend, "_amf") != NULL;
     // Do not retry with the software MFT on a hardware probe.
-    if (encoder_try_init_ctx(enc, amf ? 1280 : 256, amf ? 720 : 144, 1, NULL, NULL, 0) < 0) goto done;
+    if (encoder_try_init_ctx(enc, amf ? 1280 : 256, amf ? 720 : 144, MF_HARDWARE, NULL, NULL, 0) < 0) goto done;
     AVFrame *frame = enc->sw_frame;
     ptrdiff_t strides[4] = { frame->linesize[0], frame->linesize[1], frame->linesize[2], 0 };
     if (av_image_fill_black(frame->data, strides, enc->sw_fmt, AVCOL_RANGE_MPEG, frame->width, frame->height) < 0) goto done;
@@ -978,8 +986,40 @@ int le_encoder_encode_yuv_into(
     return encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
 }
 
-#ifdef LIVEENGINE_OS_WINDOWS
-int le_encoder_encode_d3d11_into(
+#ifdef LIVEENGINE_OS_MACOS
+static void release_pixel_buffer(void *opaque, uint8_t *data) {
+    (void)opaque;
+    CVPixelBufferRelease((CVPixelBufferRef)data);
+}
+
+int le_encoder_encode_gpu_into(
+    LeEncoder *enc, void *device, void *texture, int width, int height,
+    int64_t pts_us, int force_keyframe, uint8_t *out_buf, size_t out_cap,
+    const LePacketMeta **out_metas, size_t *out_count, size_t *required_bytes,
+    char *err_buf, size_t err_cap
+) {
+    (void)device;
+    if (!strstr(enc->backend, "_videotoolbox")) return 2;
+    if (!enc->gpu_input || enc->out_w != width || enc->out_h != height) {
+        if (encoder_try_init_ctx(enc, width, height, GPU_INPUT, NULL, err_buf, err_cap) < 0) return -1;
+    }
+
+    AVFrame *frame = enc->hw_frame;
+    frame->format = AV_PIX_FMT_VIDEOTOOLBOX;
+    frame->width = width;
+    frame->height = height;
+    frame->buf[0] = av_buffer_create(texture, sizeof(CVPixelBufferRef), release_pixel_buffer, NULL, AV_BUFFER_FLAG_READONLY);
+    if (!frame->buf[0]) {
+        set_av_err(err_buf, err_cap, "av_buffer_create", AVERROR(ENOMEM));
+        return -1;
+    }
+    frame->data[3] = (uint8_t *)CVPixelBufferRetain(texture);
+    int ret = encoder_drain(enc, pts_us, force_keyframe, out_buf, out_cap, out_metas, out_count, required_bytes, err_buf, err_cap);
+    av_frame_unref(frame);
+    return ret;
+}
+#elif defined(LIVEENGINE_OS_WINDOWS)
+int le_encoder_encode_gpu_into(
     LeEncoder *enc,
     void *d3d11_device,
     void *d3d11_texture,
@@ -1004,9 +1044,9 @@ int le_encoder_encode_d3d11_into(
     }
     int dst_w = make_even(width);
     int dst_h = make_even(height);
-    if (!enc->ctx || !enc->use_d3d11 || enc->d3d11_dev != d3d11_device ||
+    if (!enc->ctx || !enc->gpu_input || enc->d3d11_dev != d3d11_device ||
         enc->out_w != dst_w || enc->out_h != dst_h) {
-        if (encoder_try_init_ctx(enc, dst_w, dst_h, 0, d3d11_device, err_buf, err_cap) < 0) {
+        if (encoder_try_init_ctx(enc, dst_w, dst_h, GPU_INPUT, d3d11_device, err_buf, err_cap) < 0) {
             return -1;
         }
     }

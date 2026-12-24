@@ -31,8 +31,8 @@ func RunMediaWorker() {
 	switch kind {
 	case msgProbeReq:
 		runWorkerProbe(payload, out)
-	case msgAudioAppsReq:
-		runWorkerAudioApps(payload, out)
+	case msgListSourcesReq:
+		runWorkerListSources(payload, out)
 	case msgPreviewOpen:
 		runWorkerPreviewLoop(payload, in, out)
 	case msgPublishStart:
@@ -56,27 +56,37 @@ func runWorkerProbe(payload []byte, out *ipcWriter) {
 	_ = out.sendJSON(msgProbeResp, resp)
 }
 
-func runWorkerAudioApps(payload []byte, out *ipcWriter) {
-	var req audioAppsReq
+func runWorkerListSources(payload []byte, out *ipcWriter) {
+	var req listSourcesReq
 	if err := json.Unmarshal(payload, &req); err != nil {
-		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
+		_ = out.sendJSON(msgListSourcesResp, listSourcesResp{Err: err.Error()})
 		return
 	}
 	eng, err := liveengine.NewEngine()
 	if err != nil {
-		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
+		_ = out.sendJSON(msgListSourcesResp, listSourcesResp{Err: err.Error()})
+		return
+	}
+	defer func() { _ = eng.Close() }()
+	if req.Cameras {
+		devices, err := eng.Cameras()
+		resp := listSourcesResp{Cameras: devices}
+		if err != nil {
+			resp.Err = err.Error()
+		}
+		_ = out.sendJSON(msgListSourcesResp, resp)
 		return
 	}
 	raw, err := eng.AudioApps(req.ExcludePID)
 	if err != nil {
-		_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Err: err.Error()})
+		_ = out.sendJSON(msgListSourcesResp, listSourcesResp{Err: err.Error()})
 		return
 	}
 	apps := make([]AudioApp, len(raw))
 	for i, a := range raw {
 		apps[i] = AudioApp{PID: a.PID, ID: a.ID, Name: a.Name, Active: a.Active}
 	}
-	_ = out.sendJSON(msgAudioAppsResp, audioAppsResp{Apps: apps})
+	_ = out.sendJSON(msgListSourcesResp, listSourcesResp{Apps: apps})
 }
 
 func runWorkerPreviewLoop(payload []byte, in *ipcReader, out *ipcWriter) {
@@ -153,7 +163,7 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 			err = slot.ensureCPU()
 			_ = eng.ReleaseGPUFrame(frame.GPUFrameID)
 			if err != nil {
-				if readbackErr != nil {
+				if frame.GPUDeviceID == 0 || readbackErr != nil {
 					return err
 				}
 				readbackErr = err

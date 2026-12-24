@@ -1,23 +1,30 @@
 use crate::{error::LiveError, mygo::YUVFrameInfo};
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 mod imp {
     use super::{LiveError, YUVFrameInfo};
+    #[cfg(target_os = "macos")]
+    pub use crate::capture::macos::GpuFrame;
     use std::collections::HashMap;
-    use std::ffi::c_void;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicI64, Ordering},
     };
+    #[cfg(target_os = "windows")]
+    use std::{ffi::c_void, sync::atomic::AtomicBool};
+    #[cfg(target_os = "windows")]
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
     };
+    #[cfg(target_os = "windows")]
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    #[cfg(target_os = "windows")]
     use windows_core::Interface;
 
     const MAX_LIVE_GPU_FRAMES: usize = 16;
 
+    #[cfg(target_os = "windows")]
     pub struct GpuFrame {
         pub device_id: i64,
         pub device: ID3D11Device,
@@ -47,15 +54,18 @@ mod imp {
             }
         }
 
+        #[cfg(target_os = "windows")]
         pub fn device_raw(&self) -> *mut c_void {
             self.device.as_raw()
         }
 
+        #[cfg(target_os = "windows")]
         pub fn texture_raw(&self) -> *mut c_void {
             self.texture.as_raw()
         }
     }
 
+    #[cfg(target_os = "windows")]
     struct StagingCache {
         device_id: i64,
         width: u32,
@@ -66,6 +76,7 @@ mod imp {
     pub struct GpuFrameStore {
         next_id: AtomicI64,
         frames: Mutex<HashMap<i64, Arc<GpuFrame>>>,
+        #[cfg(target_os = "windows")]
         staging: Mutex<Option<StagingCache>>,
     }
 
@@ -74,6 +85,7 @@ mod imp {
             Self {
                 next_id: AtomicI64::new(1),
                 frames: Mutex::new(HashMap::new()),
+                #[cfg(target_os = "windows")]
                 staging: Mutex::new(None),
             }
         }
@@ -115,11 +127,15 @@ mod imp {
 
         pub fn read_nv12(&self, id: i64, dst: &mut [u8]) -> Result<YUVFrameInfo, LiveError> {
             let frame = self.get(id)?;
+            #[cfg(target_os = "macos")]
+            return frame.read_nv12(dst);
+            #[cfg(target_os = "windows")]
             self.read_frame(&frame, dst).inspect_err(|_| {
                 frame.readback_failed.store(true, Ordering::Release);
             })
         }
 
+        #[cfg(target_os = "windows")]
         fn read_frame(&self, frame: &GpuFrame, dst: &mut [u8]) -> Result<YUVFrameInfo, LiveError> {
             let w = frame.width as usize;
             let h = frame.height as usize;
@@ -211,7 +227,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod imp {
     use super::{LiveError, YUVFrameInfo};
 

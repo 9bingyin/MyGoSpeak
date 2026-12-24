@@ -14,7 +14,7 @@ import (
 	"mygospeak/locales"
 )
 
-func Sources(kind stream.Source) ([]Source, error) {
+func platformSources(kind stream.Source) ([]Source, error) {
 	var out []Source
 	if kind == stream.SourceCamera {
 		devices, _ := filepath.Glob("/dev/video[0-9]*")
