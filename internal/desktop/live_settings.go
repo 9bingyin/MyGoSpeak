@@ -75,30 +75,51 @@ func probeErrorText(err error) string {
 	return strings.Join(messages, "\n")
 }
 
-func loadLiveOptions[T any](pending string, formatError func(error) string, fetch func(context.Context) (T, error), show func(T)) func() {
+func loadLiveOptions[T any](pending func(), formatError func(error) string, fetch func(context.Context) (T, error), show func(T)) func() {
 	data := ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (T, error) { return fetch(ctx) })
-	message := func(text string) { ui.Text(text).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) }
-	ui.Errored(func(err error, _ func()) { message(formatError(err)) }, func() {
-		ui.Loading(func() { message(pending) }, func() {
+	ui.Errored(func(err error, _ func()) {
+		ui.Text(formatError(err)).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+	}, func() {
+		ui.Loading(pending, func() {
 			ui.Dynamic(func() { show(data.Get()) })
 		})
 	})
 	return func() { ui.Refresh(data) }
 }
 
+func renderCodecOptionsSkeleton() {
+	ui.Column().Role(ui.RoleStatus).Label(locales.CheckingCodecs()).Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
+		for i := range live.ReceiveCodecs {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
+				skeleton(s.Width(52), s.Height(16))
+				rows := 1
+				if i < len(live.PublishCodecs) {
+					rows = 2
+				}
+				for range rows {
+					ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.MinHeight(32)).Children(func() {
+						skeleton(s.Width(44), s.Height(14))
+						ui.Spacer()
+						skeleton(s.Width(280), s.Height(32))
+					})
+				}
+			})
+		}
+	})
+}
+
 func (w *Window) renderLiveSettings() {
 	settings := w.live.settings
 	hardware := ui.NewSignal(!settings.Peek().SoftwareOnly)
-	ui.Text(locales.Acceleration()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
-	renderSettingsSwitchRow(locales.UseAcceleration(), locales.AccelerationHint(), hardware, locales.UseAcceleration(), func() {
+	renderSettingsSwitchRow(locales.Acceleration(), locales.AccelerationHint(), hardware, locales.UseAcceleration(), func() {
 		v := settings.Peek()
 		v.SoftwareOnly = !hardware.Peek()
 		settings.Set(v)
 	})
 	ui.Divider()
-	ui.Text(locales.VideoCodecs()).Style(s.FontSize(16), s.FontWeight(s.Semibold))
+	ui.Text(locales.VideoCodecs()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 	ui.DynamicOn(hardware.Get, func(enabled bool) {
-		loadLiveOptions(locales.CheckingCodecs(), probeErrorText, func(ctx context.Context) (live.CodecOptions, error) {
+		loadLiveOptions(renderCodecOptionsSkeleton, probeErrorText, func(ctx context.Context) (live.CodecOptions, error) {
 			return w.live.manager.ProbeContext(ctx, !enabled)
 		}, func(opts live.CodecOptions) {
 			v := settings.Peek()

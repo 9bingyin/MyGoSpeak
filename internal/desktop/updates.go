@@ -11,6 +11,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+	ts "github.com/honeybbq/teamspeak-go"
 
 	"mygospeak/internal/storage"
 	"mygospeak/locales"
@@ -61,17 +62,16 @@ func (w *Window) hasUpdateAttention() bool {
 
 func (w *Window) renderUpdatesTab() {
 	u := &w.updates
+	confirming := ui.NewSignal(false)
 	version := formatVersion(mygo.App.Version())
 	busy := func() bool { return u.phase.Get().busy() }
+	hideAction := func() bool { return busy() || confirming.Get() }
 	channelLocked := func() bool { return !w.configLoaded || w.configStore.ReadOnly() || busy() || u.ready() }
 
 	ui.Column().Style(settingsCardStyle, s.Gap(16)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-					wordmark(22)
-					ui.Badge(version).Style(s.Padding(2, 8), s.FontWeight(s.Medium), s.FontFeatures("tnum"))
-				})
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
+				ui.Text(AppName+" "+version).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.FontFeatures("tnum"))
 				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Role(ui.RoleStatus).Children(func() {
 					ui.Show(busy, u.renderProgress)
 					ui.Text(u.pageStatus).Tooltip(u.failureDetail).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted),
@@ -82,13 +82,34 @@ func (w *Window) renderUpdatesTab() {
 					})
 				})
 			})
-			ui.Show(func() bool { return !busy() }, func() {
-				ui.PrimaryButton(func() string {
-					if u.ready() {
-						return locales.UpdatesRestartNow()
+			ui.PrimaryButton(func() string {
+				if u.ready() {
+					return locales.UpdatesRestartNow()
+				}
+				return u.actionLabel()
+			}).
+				Disabled(func() bool { return !u.enabled.Get() || hideAction() }).
+				IgnoreInput(hideAction).
+				AccessHidden(hideAction).
+				OnClick(func() {
+					if u.phase.Peek() == updateReady && w.snapshot.Peek().Status == ts.StatusConnected {
+						confirming.Set(true)
+						return
 					}
-					return u.actionLabel()
-				}).Disabled(func() bool { return !u.enabled.Get() }).OnClick(w.updateAction).Style(s.NoShrink(true))
+					w.updateAction()
+				}).
+				Style(s.NoShrink(true), s.When(hideAction, s.Opacity(0)))
+		})
+
+		ui.Show(confirming, func() {
+			ui.Divider()
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10)).Children(func() {
+				ui.Text(locales.UpdatesRestartHint()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13), s.TextColor(s.Palette.Warning))
+				ui.Button(locales.Cancel()).OnClick(func() { confirming.Set(false) }).Style(s.NoShrink(true))
+				ui.PrimaryButton(locales.UpdatesRestart()).OnClick(func() {
+					confirming.Set(false)
+					mygo.App.Relaunch()
+				}).Style(s.NoShrink(true))
 			})
 		})
 
@@ -132,13 +153,11 @@ func (w *Window) renderUpdatesTab() {
 
 		ui.Divider()
 
-		ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
-			ui.Text(locales.UpdatesBehavior()).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-
+		ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
 			checkDisabled := func() bool { return !u.enabled.Get() || u.readOnly.Get() }
 			installDisabled := func() bool { return checkDisabled() || !u.automaticChecks.Get() }
 
-			renderSettingsSwitchRow(locales.UpdatesAutomaticCheck(), locales.UpdatesAutomaticCheckHint(), u.automaticChecks, "", func() {
+			renderSettingsSwitchRow(locales.UpdatesAutomaticCheck(), "", u.automaticChecks, "", func() {
 				w.saveUpdatePreferences()
 				w.scheduleUpdateCheck(time.Second)
 			}).Disabled(checkDisabled)

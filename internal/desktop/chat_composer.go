@@ -165,7 +165,11 @@ func (w *Window) renderComposer() {
 			openLink := w.renderFormatToolbar(func() { editor.Focus() })
 			ui.Row().Style(s.Width(s.Fill), s.MinHeight(44), s.Padding(6, 10, 7, 16), s.Align(s.Center), s.Gap(4)).Children(func() {
 				editor = w.renderChatEditor(openLink)
-				ui.Show(w.imageBusy.Get, func() { ui.Spinner() }, func() {
+				ui.Show(w.imageBusy.Get, func() {
+					ui.Box().Style(s.Width(32), s.Height(32), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						ui.Spinner().Style(s.Width(16), s.Height(16))
+					})
+				}, func() {
 					ui.ButtonBase().Label(locales.ChooseImage()).Tooltip(locales.ChooseImage()).
 						Disabled(func() bool { return !canSend() }).OnClick(w.chooseImage).
 						Style(chatButtonStyle...).Children(func() {

@@ -137,20 +137,9 @@ func (w *Window) renderAboutTab() {
 func (w *Window) renderAboutOverview() {
 	version := formatVersion(mygo.App.Version())
 
-	// Brand hero card
 	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
-					wordmark(26)
-					ui.Badge(version).Style(
-						s.Padding(2, 8),
-						s.FontWeight(s.Medium),
-						s.FontFeatures("tnum"),
-					)
-				})
-				ui.Text(locales.AboutTagline()).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			})
+			wordmark(24).Style(s.Grow(1), s.MinWidth(0))
 
 			ui.Button("").
 				Label(locales.AboutCopyInfo()).
@@ -164,48 +153,59 @@ func (w *Window) renderAboutOverview() {
 		})
 
 		ui.Show(w.hasUpdateAttention, func() {
-			ui.Row().Style(
-				s.Width(s.Fill),
-				s.Align(s.Center),
-				s.Gap(10),
-				s.Padding(10, 12),
-				s.Radius(8),
-				s.Dynamic(func() s.Attr {
-					if w.updates.ready() {
-						return s.Background(colorOnlineGreen.Alpha(0.14))
-					}
-					return s.Background(colorActiveChannelFill)
-				}),
-			).Children(func() {
-				ui.Icon(iconArrowDown).Style(
-					s.FontSize(15),
-					s.NoShrink(true),
+			accentColor := func() s.Color {
+				if w.updates.ready() {
+					return colorOnlineGreen
+				}
+				return s.Palette.Accent
+			}
+			ui.ButtonBase().
+				OnClick(func() { w.settings.activeTab.Set(settingsTabUpdates) }).
+				Style(
+					s.Width(s.Fill),
+					s.Align(s.Center),
+					s.Gap(10),
+					s.Padding(10, 12),
+					s.Radius(8),
 					s.Dynamic(func() s.Attr {
 						if w.updates.ready() {
-							return s.TextColor(colorOnlineGreen)
+							return s.Of(
+								s.Background(colorOnlineGreen.Alpha(0.14)),
+								s.Hover(s.Background(colorOnlineGreen.Alpha(0.22))),
+								s.Focused(s.Background(colorOnlineGreen.Alpha(0.22))),
+							)
 						}
-						return s.TextColor(s.Palette.Accent)
+						return s.Of(
+							s.Background(colorActiveChannelFill),
+							s.Hover(s.Background(s.Palette.Accent.Alpha(0.22))),
+							s.Focused(s.Background(s.Palette.Accent.Alpha(0.22))),
+						)
 					}),
-				)
-				ui.Text(func() string {
-					avail := w.updates.version()
-					if w.updates.ready() {
-						if avail != "" {
-							return locales.UpdatesReady(formatVersion(avail))
+				).
+				Children(func() {
+					ui.Icon(iconArrowDown).Style(s.FontSize(15), s.NoShrink(true), s.TextColor(accentColor))
+					ui.Text(func() string {
+						avail := w.updates.version()
+						if w.updates.ready() {
+							if avail != "" {
+								return locales.UpdatesReady(formatVersion(avail))
+							}
+							return locales.UpdatesRestartNow()
 						}
-						return locales.UpdatesRestartNow()
-					}
-					return locales.UpdatesAvailable(formatVersion(avail))
-				}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.FontWeight(s.Medium))
-				ui.Link(locales.UpdatesViewUpdate(), "").
-					OnClick(func() { w.settings.activeTab.Set(settingsTabUpdates) }).
-					Style(s.FontSize(12.5), s.NoShrink(true))
-			})
+						return locales.UpdatesAvailable(formatVersion(avail))
+					}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(12.5), s.FontWeight(s.Medium))
+					ui.Text(locales.UpdatesViewUpdate()).Style(
+						s.FontSize(12.5),
+						s.FontWeight(s.Medium),
+						s.TextColor(accentColor),
+						s.NoShrink(true),
+					)
+					ui.Icon(iconChevronRight).Style(s.FontSize(13), s.TextColor(accentColor), s.NoShrink(true))
+				})
 		})
-	})
 
-	// Client & environment info card (Discord-inspired)
-	settingsCard(locales.AboutClientInfo(), func() {
+		ui.Divider()
+
 		aboutInfoRow(locales.AboutVersion(), func() string { return version })
 		aboutInfoRow(locales.AboutPlatform(), platformSummary)
 		aboutInfoRow(locales.AboutRuntime(), runtimeSummary)

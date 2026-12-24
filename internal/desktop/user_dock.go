@@ -96,8 +96,14 @@ func (w *Window) renderVoiceControls() {
 			ui.Icon(iconMusic).Style(dockIconMotion(shareBtn, 1.5, -7))
 		})
 
-		ui.Popover(shareBtn, w.audio.appAudio.open, func(panel ui.Element) {
-			panel.MaterialFunc(w.panelGlass).Style(panelMotion)
+		ui.PopoverBase(shareBtn, w.audio.appAudio.open, func(panel ui.Element) {
+			panel.MaterialFunc(w.panelGlass).Style(
+				panelMotion,
+				popoverSurface,
+				s.Width(300),
+				s.Padding(14),
+				s.Radius(12),
+			)
 			w.renderAppAudioPopover()
 		}, ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8})
 
@@ -244,7 +250,7 @@ func (w *Window) renderUserDockRow() {
 						s.FontWeight(s.Semibold),
 						s.SingleLine(true),
 					)
-				ui.Box().Style(s.Width(s.Fill), s.Overflow(s.Clip), s.FontSize(11), s.TextColor(s.Palette.TextMuted)).Children(func() {
+				ui.Box().Style(s.Width(s.Fill), s.Height(15), s.Overflow(s.Clip), s.FontSize(11), s.TextColor(s.Palette.TextMuted)).Children(func() {
 					accountName := func() string {
 						if user := w.account.user.Get(); user != nil {
 							return user.Name
@@ -396,13 +402,9 @@ func (w *Window) renderDockAFKControl() {
 func (w *Window) renderAFKPopover(panel ui.Element) {
 	panel.MaterialFunc(w.panelGlass).Style(
 		panelMotion,
+		popoverSurface,
 		s.Width(272),
 		s.Padding(8),
-		s.Radius(10),
-		s.Background(colorUserDockBg),
-		s.BorderWidth(1),
-		s.BorderColor(colorUserDockBorder),
-		s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.36)}),
 	)
 
 	ui.Show(w.afkEditingMsg, func() {
@@ -424,31 +426,23 @@ func (w *Window) renderAFKMenuMainView() {
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Stretch)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8, 4, 8), s.Gap(3)).Children(func() {
-			ui.Text(func() string {
-				if w.away.Get() {
-					return locales.IsAway()
-				}
-				return locales.Status()
-			}).Style(
-				s.FontSize(12),
-				s.FontWeight(s.Medium),
-				s.TextColor(func() s.Color {
-					if w.away.Get() {
-						return s.Palette.Warning
-					}
-					return s.Palette.TextMuted
-				}),
-			)
-
-			ui.Show(func() bool { return w.away.Get() && strings.TrimSpace(w.awayMessage.Get()) != "" }, func() {
-				ui.Text(func() string {
-					return locales.CurrentAwayMessage(w.awayMessage.Get())
-				}).Style(
-					s.FontSize(11.5),
-					s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
+		ui.Show(w.away, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(4, 8, 4, 8), s.Gap(3)).Children(func() {
+				ui.Text(locales.IsAway()).Style(
+					s.FontSize(12),
+					s.FontWeight(s.Medium),
+					s.TextColor(s.Palette.Warning),
 				)
+
+				ui.Show(func() bool { return strings.TrimSpace(w.awayMessage.Get()) != "" }, func() {
+					ui.Text(func() string {
+						return locales.CurrentAwayMessage(w.awayMessage.Get())
+					}).Style(
+						s.FontSize(11.5),
+						s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+					)
+				})
 			})
 		})
 
@@ -466,6 +460,7 @@ func (w *Window) renderAFKMenuMainView() {
 				s.Align(s.Center),
 				s.Gap(10),
 				s.Hover(s.Background(colorElevatedHover)),
+				s.Focused(s.Background(colorElevatedHover)),
 				s.Pressed(s.Background(colorElevatedHover)),
 			).
 			Children(func() {
@@ -492,6 +487,7 @@ func (w *Window) renderAFKMenuMainView() {
 				s.Align(s.Center),
 				s.Gap(10),
 				s.Hover(s.Background(colorElevatedHover)),
+				s.Focused(s.Background(colorElevatedHover)),
 				s.Pressed(s.Background(colorElevatedHover)),
 			).
 			Children(func() {
@@ -567,43 +563,15 @@ func (w *Window) renderAFKMessageEditorView() {
 			})
 		})
 
-		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center)).Children(func() {
-			ui.ButtonBase().
-				Label(locales.Away()).
-				OnClick(w.submitAFKMessage).
-				Style(
-					s.Padding(6, 12),
-					s.Radius(6),
-					s.Hover(s.Background(colorElevatedHover)),
-				).
-				Children(func() {
-					ui.Text(locales.Away()).Style(
-						s.FontSize(13.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(s.Palette.Accent),
-					)
-				})
-
+		ui.Row().Style(s.Width(s.Fill), s.Padding(2, 4, 0, 4), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Spacer()
-
-			ui.ButtonBase().
-				Label(locales.Cancel()).
+			ui.Button(locales.Cancel()).
 				OnClick(func() {
 					w.afkEditingMsg.Set(false)
 					w.afkPopoverOpen.Set(false)
-				}).
-				Style(
-					s.Padding(6, 12),
-					s.Radius(6),
-					s.Hover(s.Background(colorMutedPillBg)),
-				).
-				Children(func() {
-					ui.Text(locales.Cancel()).Style(
-						s.FontSize(13.5),
-						s.FontWeight(s.Semibold),
-						s.TextColor(colorMutedIcon),
-					)
 				})
+			ui.PrimaryButton(locales.Away()).
+				OnClick(w.submitAFKMessage)
 		})
 	})
 }
@@ -741,7 +709,7 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 			Children(func() {
 				ui.Icon(iconChevronDown).Style(
 					s.FontSize(11),
-					controlMotion,
+					chevronMotion,
 					s.Rotate(func() float32 {
 						if cfg.device.popoverOpen.Get() {
 							return 180
@@ -766,13 +734,9 @@ func (w *Window) renderDockAudioControl(cfg dockAudioControlConfig) {
 func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlConfig) {
 	panel.MaterialFunc(w.panelGlass).Style(
 		panelMotion,
+		popoverSurface,
 		s.Width(242),
 		s.Padding(6),
-		s.Radius(10),
-		s.Background(colorUserDockBg),
-		s.BorderWidth(1),
-		s.BorderColor(colorUserDockBorder),
-		s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.34)}),
 	)
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
@@ -787,6 +751,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				s.Align(s.Center),
 				s.Gap(8),
 				s.Hover(s.Background(colorElevatedHover)),
+				s.Focused(s.Background(colorElevatedHover)),
 				s.When(sel.Open, s.Background(colorElevatedHover)),
 			).
 			Children(func() {
@@ -810,9 +775,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 
 		sel.Popup(func(sub ui.Element) {
 			sub.MaterialFunc(w.panelGlass).Style(
-				submenuMotion, s.Width(306), s.MaxHeight(320), s.Padding(6), s.Radius(10),
-				s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder),
-				s.Shadow(s.BoxShadow{Y: 10, Blur: 28, Color: s.RGBA(0, 0, 0, 0.36)}),
+				submenuMotion, popoverSurface, s.Width(306), s.MaxHeight(320), s.Padding(6),
 			)
 			renderDeviceOptions(sel, cfg.device, 306)
 		}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 10})
@@ -836,6 +799,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 				s.Align(s.Center),
 				s.Gap(10),
 				s.Hover(s.Background(colorElevatedHover)),
+				s.Focused(s.Background(colorElevatedHover)),
 				s.Pressed(s.Background(colorElevatedHover)),
 			).
 			Children(func() {

@@ -53,6 +53,18 @@ var (
 	settingsCardStyle = s.Of(s.Width(s.Fill), s.Background(colorElevatedBg), s.Radius(12), s.Padding(18), s.Gap(14))
 )
 
+func skeleton(attrs ...s.Attr) ui.Element {
+	return ui.Box().AccessHidden(true).Style(s.Radius(6), s.Background(colorRowSelectFill)).Style(attrs...)
+}
+
+func skeletonMetricRow(labelW, valueW float32) {
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Height(18), s.Gap(8)).Children(func() {
+		skeleton(s.Width(labelW), s.Height(12))
+		ui.Spacer()
+		skeleton(s.Width(valueW), s.Height(12))
+	})
+}
+
 func settingsCard(title string, children func()) {
 	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
@@ -308,8 +320,6 @@ func settingsGroup(content func()) {
 func (w *Window) renderSettingsVoiceTab() {
 	w.audio.refreshQuickAudioDevices()
 	ui.Column().Style(s.Width(s.Fill), s.Gap(18)).Children(func() {
-		ui.Text(locales.Voice()).Style(s.FontSize(18), s.FontWeight(s.Semibold))
-
 		ui.Box().Style(
 			s.Width(s.Fill),
 			s.Columns(s.Repeat(2, s.Fr(1))),
@@ -567,18 +577,16 @@ func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
 					s.SingleLine(true),
 					s.Grow(1),
 				)
-			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+			ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), chevronMotion, s.When(sel.Open, s.Rotate(180)))
 		})
 
 	sel.Popup(func(panel ui.Element) {
 		panel.MaterialFunc(w.panelGlass).Style(
+			dropdownMotion,
+			popoverSurface,
 			s.Padding(5),
 			s.Radius(8),
 			s.MaxHeight(260),
-			s.Background(colorUserDockBg),
-			s.BorderWidth(1),
-			s.BorderColor(colorUserDockBorder),
-			s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.34)}),
 		)
 
 		renderDeviceOptions(sel, device, 248)
@@ -613,25 +621,35 @@ func renderDeviceOptions(sel *ui.SelectParts[string], device deviceSelector, max
 }
 
 func renderSettingsSwitchRow(title, desc string, sig *ui.Signal[bool], a11yLabel string, onChange func()) ui.Element {
-	return ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
-		var titleEl, descEl ui.Element
+	var titleEl, descEl ui.Element
+	row := ui.SwitchBase(sig).Style(
+		s.Width(s.Fill),
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Gap(16),
+		s.Padding(6, 0),
+		s.Radius(6),
+		s.Hover(s.Background(colorRowHoverSoft)),
+	)
+	row.Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(3)).Children(func() {
 			titleEl = ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Medium))
 			if desc != "" {
 				descEl = ui.Text(desc).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			}
 		})
-		sw := ui.Switch(sig, "")
-		if a11yLabel == "" {
-			sw.LabelledBy(titleEl)
-		} else {
-			sw.Label(a11yLabel)
-		}
-		if descEl.Valid() {
-			sw.DescribedBy(descEl)
-		}
-		if onChange != nil {
-			sw.OnChange(onChange)
-		}
+		ui.Switch(sig, "").IgnoreInput(true).AccessHidden(true)
 	})
+	if a11yLabel == "" {
+		row.LabelledBy(titleEl)
+	} else {
+		row.Label(a11yLabel)
+	}
+	if descEl.Valid() {
+		row.DescribedBy(descEl)
+	}
+	if onChange != nil {
+		row.OnChange(onChange)
+	}
+	return row
 }

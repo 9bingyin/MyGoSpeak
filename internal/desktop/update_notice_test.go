@@ -232,3 +232,60 @@ func TestAutomaticUpdateAndRetry(t *testing.T) {
 		t.Fatal("successful retry retained the previous error")
 	}
 }
+
+func TestUpdateRestartConfirmInlineInSettingsNoNestedModal(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected}), nil)
+	u := &w.updates
+	u.enabled.Set(true)
+	u.release.Set(&mygo.Update{Version: "0.2.0"})
+	u.phase.Set(updateReady)
+	w.showSettings(settingsTabUpdates)
+	flush()
+
+	if err := tt.Click("重启并更新"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if u.confirmRestart.Peek() {
+		t.Fatal("inline confirmation in settings must not set global alert confirmRestart")
+	}
+	if !tt.HasExactText("重启将断开当前语音连接。") {
+		t.Fatal("expected inline restart warning inside updates card")
+	}
+	noAlert := func(phase string) {
+		t.Helper()
+		for _, node := range tt.AccessAll() {
+			if node.Role == ui.RoleAlertDialog {
+				t.Fatalf("%s: must not mount alert dialog", phase)
+			}
+		}
+	}
+	noAlert("inline confirm open")
+
+	// Dismissing Settings while inline confirmation is open must not flash an AlertDialog.
+	tt.Key(0, ui.KeyEscape)
+	flush()
+	noAlert("immediately after Escape")
+	tt.Advance(200 * time.Millisecond)
+	noAlert("after settings exit animation")
+
+	w.showSettings(settingsTabUpdates)
+	flush()
+	if tt.HasExactText("重启将断开当前语音连接。") {
+		t.Fatal("reopening settings should reset inline confirmation")
+	}
+	if err := tt.Click("重启并更新"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if err := tt.Click("取消"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if tt.HasExactText("重启将断开当前语音连接。") {
+		t.Fatal("cancel must dismiss inline restart confirmation")
+	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", untracked)
+	}
+}

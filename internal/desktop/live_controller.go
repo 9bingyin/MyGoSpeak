@@ -29,18 +29,20 @@ type liveController struct {
 	current              *ui.Signal[*liveSession]
 	expanded             *ui.Signal[bool]
 	fullscreen           *ui.Signal[bool]
+	statsEnabled         *ui.Signal[bool]
 	pending              *ui.Signal[*watchRequest]
 }
 
 func newLiveController(w *Window) liveController {
 	return liveController{
 		showToast: w.showToast, dispatch: w.dispatch, notifyError: w.notifyError, snapshot: w.snapshot.Peek, streams: w.service.Streams, sounds: &w.sounds,
-		settings:   ui.NewSignal(live.Settings{}.Normalized()),
-		picker:     ui.NewSignal[*sourcePicker](nil),
-		current:    ui.NewSignal[*liveSession](nil),
-		expanded:   ui.NewSignal(false),
-		fullscreen: ui.NewSignal(false),
-		pending:    ui.NewSignal[*watchRequest](nil),
+		settings:     ui.NewSignal(live.Settings{}.Normalized()),
+		picker:       ui.NewSignal[*sourcePicker](nil),
+		current:      ui.NewSignal[*liveSession](nil),
+		expanded:     ui.NewSignal(false),
+		fullscreen:   ui.NewSignal(false),
+		statsEnabled: ui.NewSignal(false),
+		pending:      ui.NewSignal[*watchRequest](nil),
 	}
 }
 

@@ -79,6 +79,7 @@ func (w *Window) showPoke(snap teamspeak.ServerSnapshot, msg teamspeak.ChatMessa
 			if current.SessionGen != target.Generation || current.ConnectionID != target.Session || current.Status != ts.StatusConnected {
 				return
 			}
+			w.closeDialogs()
 			w.memberPrompt.Set(&memberPrompt{target, msg.SenderName, teamspeak.Poke})
 		}
 	}

@@ -108,7 +108,7 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 		target := teamspeak.MemberTarget{Generation: snap.SessionGen, Session: snap.ConnectionID, ID: id, UID: *member.UID}
 		self := id == snap.SelfID
 		page := ui.NewSignal("")
-		panel.MaterialFunc(w.panelGlass).Style(s.Padding(5), s.Radius(10), s.Background(colorUserDockBg), s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.25)}))
+		panel.MaterialFunc(w.panelGlass).Style(dropdownMotion, popoverSurface, s.Padding(5))
 		ui.Watch(func() bool {
 			cur := w.snapshot.Get()
 			entry, ok := w.serverView.Get().Client(id)
@@ -143,7 +143,10 @@ func (w *Window) memberMenu(row ui.Element, id ts.ClientID) {
 					ui.Text(member.Nickname).TooltipTruncated().Style(s.SingleLine(true), s.Grow(1), s.MinWidth(0), s.TextColor(s.Palette.TextMuted), s.FontSize(13))
 				})
 				action := func(icon *ui.SVG, kind teamspeak.MemberAction) {
-					memberItem(menu, icon, memberActionLabel(kind), func() { w.memberPrompt.Set(&memberPrompt{target, member.Nickname, kind}) }, kind != teamspeak.Poke, false)
+					memberItem(menu, icon, memberActionLabel(kind), func() {
+						w.closeDialogs()
+						w.memberPrompt.Set(&memberPrompt{target, member.Nickname, kind})
+					}, kind != teamspeak.Poke, false)
 				}
 				if !self {
 					action(iconPoke, teamspeak.Poke)
@@ -272,7 +275,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 	ui.OnCleanup(cancel)
 	sample := ui.NewSignal[*teamspeak.ConnectionInfo](nil)
 	var series [3]metricHistory
-	status := ui.NewSignal(locales.LoadingConnection())
+	loadErr := ui.NewSignal("")
 	go func() {
 		for ctx.Err() == nil {
 			info, err := w.service.MemberConnection(ctx, target)
@@ -281,7 +284,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					return
 				}
 				if err != nil {
-					status.Set(errorText(err))
+					loadErr.Set(errorText(err))
 					sample.Set(nil)
 					return
 				}
@@ -295,6 +298,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 				if info.Ping > 0 {
 					series[2].add(info.Ping.Seconds())
 				}
+				loadErr.Set("")
 				sample.Set(&info)
 			})
 			if err != nil {
@@ -339,7 +343,24 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					ui.ButtonBase().Label(locales.CopyIP()).OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
 				})
 			})
-		}, func() { ui.Text(status).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) })
+		}, func() {
+			ui.Show(func() bool { return loadErr.Get() != "" }, func() {
+				ui.Text(loadErr).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			}, func() {
+				ui.Column().Role(ui.RoleStatus).Label(locales.LoadingConnection()).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+					for _, w := range []float32{96, 96, 44} {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+							skeletonMetricRow(w, 48)
+							skeleton(s.Width(s.Fill), s.Height(12), s.Radius(3))
+						})
+					}
+					ui.Divider()
+					for _, w := range []float32{64, 68, 52, 52} {
+						skeletonMetricRow(w, 58)
+					}
+				})
+			})
+		})
 	})
 }
 

@@ -180,6 +180,14 @@ func (w *Window) renderConnection() {
 				ui.Text(status).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 			}
 		})
+		ui.Divider()
+		renderSettingsSwitchRow(locales.StreamStats(), locales.StreamStatsHint(), w.live.statsEnabled, "", func() {
+			if !w.live.statsEnabled.Peek() {
+				if session := w.live.current.Peek(); session != nil {
+					session.statsOpen.Set(false)
+				}
+			}
+		})
 	})
 }
 

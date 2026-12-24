@@ -424,12 +424,13 @@ func (w *Window) renderMemory() {
 					Label(locales.MemoryFree()).
 					Disabled(freeing).
 					OnClick(func() { refresh(true) }).
-					Style(s.Gap(6)).
 					Children(func() {
-						ui.Show(freeing, func() {
-							ui.Spinner().Style(s.Width(13), s.Height(13))
+						ui.ZStack().Style(s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text(locales.MemoryFree()).Style(s.NoWrap(true), s.When(freeing, s.Opacity(0)))
+							ui.Show(freeing, func() {
+								ui.Spinner().Style(s.Width(13), s.Height(13))
+							})
 						})
-						ui.Text(locales.MemoryFree()).Style(s.NoWrap(true))
 					})
 			})
 		})

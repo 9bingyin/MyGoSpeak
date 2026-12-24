@@ -384,15 +384,16 @@ func (w *Window) renderStorageSection() {
 		})
 	}
 
-	settingsCard(locales.StorageCacheGroup(), func() {
+	ui.Column().Style(settingsCardStyle).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-				ui.Text(locales.StorageLocalCache()).Style(s.FontSize(14), s.FontWeight(s.Medium))
+				ui.Text(locales.StorageCacheGroup()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 				ui.Text(func() string {
 					return formatBucketLine(usage.Get().total)
 				}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 			})
 
+			clearingAll := func() bool { return clearing.Get() == storageClearAllKey }
 			ui.Button("").
 				Label(locales.StorageClearAll()).
 				Disabled(func() bool {
@@ -401,12 +402,14 @@ func (w *Window) renderStorageSection() {
 					return busy != "" || u.total.files == 0
 				}).
 				OnClick(func() { runClear(storageClearAllKey) }).
-				Style(s.NoShrink(true), s.Gap(6), s.TextColor(s.Palette.Danger)).
+				Style(s.NoShrink(true), s.TextColor(s.Palette.Danger)).
 				Children(func() {
-					ui.Show(func() bool { return clearing.Get() == storageClearAllKey }, func() {
-						ui.Spinner().Style(s.Width(13), s.Height(13))
+					ui.ZStack().Style(s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Text(locales.StorageClearAll()).Style(s.NoWrap(true), s.When(clearingAll, s.Opacity(0)))
+						ui.Show(clearingAll, func() {
+							ui.Spinner().Style(s.Width(13), s.Height(13))
+						})
 					})
-					ui.Text(locales.StorageClearAll()).Style(s.NoWrap(true))
 				})
 		})
 

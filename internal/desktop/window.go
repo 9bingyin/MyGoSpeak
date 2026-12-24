@@ -64,11 +64,20 @@ var (
 
 	overlayTransition  = ui.Animate(&ui.Transition{Animation: quickMotion, Opacity: true, Pose: true, Flip: true})
 	panelMotion        = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(4)))
+	dropdownMotion     = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.Y(-4)))
 	submenuMotion      = s.Of(overlayTransition, s.Enter(s.Opacity(0), s.X(-4)))
 	liveControlsMotion = s.Of(panelMotion, s.Exit(s.Opacity(0), s.Y(4)))
 
 	// Animating the dialog panel itself makes MyGo fade a window-sized layer.
 	dialogSlide = s.Of(controlMotion, s.Enter(s.Y(4)), s.Exit(s.Y(4)))
+
+	popoverSurface = s.Of(
+		s.Radius(10),
+		s.Background(colorUserDockBg),
+		s.BorderWidth(1),
+		s.BorderColor(colorUserDockBorder),
+		s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.28)}),
+	)
 )
 
 // SessionService defines the TeamSpeak session operations consumed by the desktop UI.
@@ -802,7 +811,23 @@ func (w *Window) sendCurrentMessage() {
 	}()
 }
 
+func (w *Window) closeDialogs() {
+	w.closeQuickAudioPopovers()
+	w.audio.appAudio.open.Set(false)
+	w.afkPopoverOpen.Set(false)
+	w.afkEditingMsg.Set(false)
+	w.settings.open.Set(false)
+	w.connectForm.open.Set(false)
+	w.deleteConfirm.open.Set(false)
+	w.passwordPrompt.Set(nil)
+	w.memberPrompt.Set(nil)
+	w.zoomImage.Set(nil)
+	w.live.picker.Set(nil)
+	w.updates.confirmRestart.Set(false)
+}
+
 func (w *Window) openConnectDialog(existing *storage.Bookmark) {
+	w.closeDialogs()
 	if existing != nil {
 		w.connectForm.identityID.Set(existing.IdentityID)
 		w.connectForm.editingID.Set(existing.ID)
@@ -832,6 +857,7 @@ func (w *Window) openConnectDialog(existing *storage.Bookmark) {
 }
 
 func (w *Window) requestDeleteBookmark(bm storage.Bookmark) {
+	w.closeDialogs()
 	w.deleteConfirm.bookmarkID = bm.ID
 	w.deleteConfirm.bookmarkName.Set(bookmarkDisplayName(bm))
 	w.deleteConfirm.open.Set(true)
@@ -860,10 +886,7 @@ func (w *Window) openConnectionLogs() {
 }
 
 func (w *Window) showSettings(tab string) {
-	w.closeQuickAudioPopovers()
-	w.audio.appAudio.open.Set(false)
-	w.afkPopoverOpen.Set(false)
-	w.afkEditingMsg.Set(false)
+	w.closeDialogs()
 
 	w.settings.activeTab.Set(tab)
 	w.settings.searchQuery.Set("")
@@ -952,6 +975,7 @@ func (w *Window) loadConfig() {
 	w.setUpdateChannel(cfg.UpdateChannel)
 	w.settings.shareClientInfo.Set(cfg.Privacy.ShareClientInfo)
 	w.live.settings.Set(liveFromConfig(cfg.Live))
+	w.live.statsEnabled.Set(cfg.Live.StreamStats)
 	w.themeMode.Set(themeModeFromConfig(cfg.Appearance.Mode))
 	w.lightTheme.Set(themeIndex(lightThemes, cfg.Appearance.LightTheme))
 	w.darkTheme.Set(themeIndex(darkThemes, cfg.Appearance.DarkTheme))
@@ -970,6 +994,8 @@ func (w *Window) watchConfig() {
 	c := ui.Current()
 	first := true
 	ui.WatchFunc(func() storage.Config {
+		liveCfg := liveToConfig(w.live.settings.Get())
+		liveCfg.StreamStats = w.live.statsEnabled.Get()
 		return storage.Config{
 			Language:      tagToConfigLanguage(w.language.Get()),
 			UpdateChannel: w.updates.channel.Get(),
@@ -986,7 +1012,7 @@ func (w *Window) watchConfig() {
 			Audio:        w.audio.appliedAudio.Get(),
 			Transmission: w.ptt.config(),
 			Sounds:       w.sounds.config(),
-			Live:         liveToConfig(w.live.settings.Get()),
+			Live:         liveCfg,
 			Proxy:        w.proxyConfig.Get().Clone(),
 			Memory: storage.MemoryConfig{
 				LimitEnabled: w.memoryLimitEnabled.Get(),

@@ -62,23 +62,6 @@ func (w *Window) renderBrandHeader() {
 		s.Gap(8),
 	).Children(func() {
 		wordmark(18).Style(s.Grow(1))
-
-		ui.ButtonBase().
-			Label(locales.NewConnection()).
-			Tooltip(locales.ConnectBookmark()).
-			OnClick(func() { w.openConnectDialog(nil) }).
-			Style(
-				s.Width(28),
-				s.Height(28),
-				s.Radius(7),
-				s.Align(s.Center),
-				s.Justify(s.Center),
-				s.NoShrink(true),
-				s.Hover(s.Background(colorRowSelectFill)),
-			).
-			Children(func() {
-				ui.Icon(iconPlus).Style(s.FontSize(15), s.TextColor(s.Palette.TextMuted))
-			})
 	})
 }
 
@@ -132,9 +115,9 @@ func (w *Window) renderDisconnectedSidebarBody() {
 						ui.Icon(iconBookmark).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 						ui.Text(locales.Bookmarks()).Style(s.FontSize(12), s.FontWeight(s.Semibold))
 						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
-							ui.Badge(func() string {
+							ui.Text(func() string {
 								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
-							}).Style(s.FontSize(10.5), s.FontFeatures("tnum"))
+							}).Style(s.FontSize(11), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 						})
 						ui.Spacer()
 						ui.Icon(iconChevronDown).Style(
@@ -206,6 +189,7 @@ func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 			s.Align(s.Center),
 			s.Gap(9),
 			s.Hover(s.Background(colorRowSelectFill)),
+			s.Focused(s.Background(colorRowSelectFill)),
 			s.Pressed(s.Background(colorRowSelectFill)),
 		)
 
@@ -229,6 +213,7 @@ func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 				ui.Text(bm.Address).Style(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 			}
 		})
+		ui.Icon(iconChevronRight).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 	})
 }
 
@@ -333,6 +318,8 @@ func (w *Window) renderServerSwitcherHeader() {
 					w.requestDeleteBookmark(bmCopy)
 				})
 			}
+		}, ui.PopoverMenuButtonOptions{
+			Panel: s.Of(dropdownMotion, popoverSurface, s.Padding(5)),
 		})
 	})
 }

@@ -63,30 +63,41 @@ func (w *Window) renderStreamButtons() {
 				}
 				return label
 			}
-			btn := ui.ButtonBase().Group().Label(label).Tooltip(tip).Disabled(disabled).OnClick(func() {
-				if active() {
-					w.stopLive()
-					return
-				}
-				w.live.picker.Set(newSourcePicker(camera, w.live.settings.Peek()))
-			}).Style(
-				controlMotion, s.Grow(1), s.Height(32), s.Radius(7), s.Align(s.Center), s.Justify(s.Center),
-				s.Background(colorRowSelectFill), s.Hover(s.Background(colorActiveChannelFill)),
-				s.When(disabled, s.Opacity(0.45)), s.When(active, s.Background(colorOnlineGreen.Alpha(0.16))),
-			)
-			btn.Children(func() {
-				ui.Icon(func() *ui.SVG {
+			ui.Row().Style(
+				controlMotion, s.Grow(1), s.Height(32), s.Radius(8), s.Align(s.Center),
+				s.Background(colorRowSelectFill),
+				s.When(disabled, s.Opacity(0.45)),
+				s.When(active, s.Background(colorOnlineGreen.Alpha(0.16))),
+			).Children(func() {
+				btn := ui.ButtonBase().Group().Label(label).Tooltip(tip).Disabled(disabled).OnClick(func() {
 					if active() {
-						return sharing
+						w.stopLive()
+						return
 					}
-					return idle
-				}).ContentTransition(ui.ContentTransition{Animation: quickMotion}).Style(
-					s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(s.Palette.Text)),
-					s.When(active, s.TextColor(colorOnlineGreen), s.GroupHover(s.TextColor(colorOnlineGreen))),
-					dockIconMotion(btn, rise, tilt),
+					w.closeDialogs()
+					w.live.picker.Set(newSourcePicker(camera, w.live.settings.Peek()))
+				}).Style(
+					controlMotion, s.Grow(1), s.Height(s.Fill), s.Radius(8), s.Align(s.Center), s.Justify(s.Center),
+					s.Hover(s.Background(colorActiveChannelFill)),
+					s.When(active, s.Radius(8, 0, 0, 8), s.Hover(s.Background(colorOnlineGreen.Alpha(0.24)))),
 				)
+				btn.Children(func() {
+					ui.Icon(func() *ui.SVG {
+						if active() {
+							return sharing
+						}
+						return idle
+					}).ContentTransition(ui.ContentTransition{Animation: quickMotion}).Style(
+						s.TextColor(s.Palette.TextMuted), s.GroupHover(s.TextColor(s.Palette.Text)),
+						s.When(active, s.TextColor(colorOnlineGreen), s.GroupHover(s.TextColor(colorOnlineGreen))),
+						dockIconMotion(btn, rise, tilt),
+					)
+				})
+				ui.Show(active, func() {
+					ui.Box().Style(s.Width(1), s.Height(16), s.Background(colorOnlineGreen.Alpha(0.3)))
+					w.renderStreamMenu(w.live.current.Peek(), nil)
+				})
 			})
-			ui.Show(active, func() { w.renderStreamMenu(w.live.current.Peek(), nil) })
 		}
 		button(true, locales.StartCamera(), iconCameraOff, iconCamera, 1, 12)
 		button(false, locales.ShareScreen(), iconShareScreen, iconScreenStop, 2, -3)
@@ -94,16 +105,24 @@ func (w *Window) renderStreamButtons() {
 }
 
 func (w *Window) renderStreamMenu(session *liveSession, open *ui.Signal[bool]) {
+	if open == nil {
+		open = ui.NewSignal(false)
+	}
 	ui.ButtonBase().Label(locales.StreamSettings()).Tooltip(locales.StreamSettings()).Style(
-		s.Width(24), s.Height(30), s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
-		s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
-	).Children(func() { ui.Icon(iconChevronDown).Style(s.Rotate(180), s.FontSize(15), s.TextColor(colorOnlineGreen)) }).PopoverMenuButton(func(m *ui.Menu) {
+		s.Width(20), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Radius(0, 8, 8, 0), controlMotion,
+		s.Hover(s.Background(colorOnlineGreen.Alpha(0.24))),
+		s.When(open, s.Background(colorOnlineGreen.Alpha(0.24))),
+	).Children(func() {
+		ui.Icon(iconChevronDown).Style(
+			s.FontSize(11), s.TextColor(colorOnlineGreen), chevronMotion,
+			s.When(open, s.Rotate(180)),
+		)
+	}).PopoverMenuButton(func(m *ui.Menu) {
 		m.Item(locales.StopStream()).Danger().OnClick(func() {
 			if w.live.current.Peek() == session {
 				w.stopLive()
 			}
 		})
-		m.Item(locales.StreamStats()).OnClick(func() { w.openStreamStats(session, 0) })
 		m.Item(locales.ChangeStream()).Disabled(!session.ready.Peek() || session.changing.Peek()).OnClick(func() {
 			if w.live.current.Peek() != session || session.changing.Peek() {
 				return
@@ -116,9 +135,14 @@ func (w *Window) renderStreamMenu(session *liveSession, open *ui.Signal[bool]) {
 			p.editing = session
 			p.selected.Set(&c.Source)
 			p.configure.Set(true)
+			w.closeDialogs()
 			w.live.picker.Set(p)
 		})
-	}, ui.PopoverMenuButtonOptions{Open: open})
+	}, ui.PopoverMenuButtonOptions{
+		Open:      open,
+		Placement: ui.Placement{Side: ui.SideTop, Align: s.Start, Offset: 8},
+		Panel:     s.Of(panelMotion, popoverSurface, s.Padding(5)),
+	})
 }
 
 func (w *Window) watchStream(id stream.ID) {
@@ -233,7 +257,7 @@ func (w *Window) renderLiveStage() {
 			ui.OnCleanup(func() { off(); win.SetFullScreen(false) })
 		})
 		ui.Shortcut(0, ui.KeyEscape, func() {
-			if session.statsOpen.Peek() {
+			if w.live.statsEnabled.Peek() && session.statsOpen.Peek() {
 				session.statsOpen.Set(false)
 			} else if fullscreen.Peek() {
 				fullscreen.Set(false)
@@ -295,7 +319,7 @@ func (w *Window) renderLiveStage() {
 					w.renderLiveControls(session, large, mic, dragging, menuOpen)
 				})
 			})
-			ui.Show(func() bool { return expanded.Get() && session.statsOpen.Get() }, func() { w.renderStreamStats(session, stage.Size()) })
+			ui.Show(func() bool { return w.live.statsEnabled.Get() && expanded.Get() && session.statsOpen.Get() }, func() { w.renderStreamStats(session, stage.Size()) })
 		})
 	})
 }
@@ -368,8 +392,10 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 				ui.TooltipBase(avatar, nickname, func(tip ui.Element) {
 					tip.Style(s.Padding(8, 10), s.Radius(8), s.Gap(4), s.Background(colorElevatedBg), s.TextColor(s.Palette.Text), s.FontSize(12))
 					ui.Text(nickname).Style(s.FontWeight(s.Semibold))
-					sample := pollDiagnostics(time.Second, func() live.RTCStats { return session.display.SampleRTC(v.id, nil)[v.id] })
-					ui.Text(func() string { return rtcSummary(sample()) }).Style(s.TextColor(s.Palette.TextMuted))
+					ui.Show(w.live.statsEnabled, func() {
+						sample := pollDiagnostics(time.Second, func() live.RTCStats { return session.display.SampleRTC(v.id, nil)[v.id] })
+						ui.Text(func() string { return rtcSummary(sample()) }).Style(s.TextColor(s.Palette.TextMuted))
+					})
 				})
 			})
 			ui.Show(func() bool { return visible.Get() < len(viewers.Get()) }, func() {
@@ -443,17 +469,24 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 		}
 		ui.Row().MaterialFunc(controls).Style(liveControlGroup, s.Gap(4)).Children(func() {
 			if session.publishing {
-				viewerAction(locales.StopStream(), w.stopLive).Style(
-					s.Width(38), s.Radius(8), s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
+				ui.Row().Style(
+					s.Height(30), s.Radius(8), s.Align(s.Center), s.NoShrink(true), controlMotion,
+					s.Background(colorOnlineGreen.Alpha(0.16)),
 				).Children(func() {
-					ui.Icon(func() *ui.SVG {
-						if session.config.Get().Source.Kind == stream.SourceCamera {
-							return iconCameraOff
-						}
-						return iconScreenStop
-					}).Style(s.FontSize(20), s.TextColor(colorOnlineGreen))
+					viewerAction(locales.StopStream(), w.stopLive).Style(
+						s.Width(34), s.Height(30), s.Radius(8, 0, 0, 8), controlMotion,
+						s.Hover(s.Background(colorOnlineGreen.Alpha(0.24))),
+					).Children(func() {
+						ui.Icon(func() *ui.SVG {
+							if session.config.Get().Source.Kind == stream.SourceCamera {
+								return iconCameraOff
+							}
+							return iconScreenStop
+						}).Style(s.FontSize(18), s.TextColor(colorOnlineGreen))
+					})
+					ui.Box().Style(s.Width(1), s.Height(16), s.Background(colorOnlineGreen.Alpha(0.3)))
+					w.renderStreamMenu(session, menuOpen)
 				})
-				w.renderStreamMenu(session, menuOpen)
 			} else {
 				vol := ui.NewSignal(float64(session.display.Volume.Load()))
 				ui.Icon(iconVolume).Style(s.FontSize(16), s.MarginLeft(6))
@@ -461,12 +494,16 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 					OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
 				viewerButton(locales.StopWatching(), iconClose, w.stopLive)
 			}
-			viewerButton(locales.StreamStats(), iconActivity, func() {
-				if session.statsOpen.Peek() {
-					session.statsOpen.Set(false)
-				} else {
-					w.openStreamStats(session, 0)
-				}
+			ui.Show(w.live.statsEnabled, func() {
+				viewerAction(locales.StreamStats(), func() {
+					if session.statsOpen.Peek() {
+						session.statsOpen.Set(false)
+					} else {
+						w.openStreamStats(session, 0)
+					}
+				}).Style(s.When(session.statsOpen, s.Background(colorActiveChannelFill))).Children(func() {
+					ui.Icon(iconActivity).Style(s.FontSize(16), s.TextColor(s.Palette.Text), s.When(session.statsOpen, s.TextColor(s.Palette.Accent)))
+				})
 			})
 			if large {
 				ui.DynamicOn(w.live.fullscreen.Get, func(on bool) {

@@ -255,7 +255,7 @@ func (w *Window) renderThemeChoices(title string, selected *ui.Signal[int], them
 				name := cmp.Or(preset.name, locales.Default())
 				cards.Segment().Label(title+" "+name).Style(
 					s.Direction(s.Vertical), s.Align(s.Center), s.Gap(6), s.Radius(10), controlMotion,
-					s.TextColor(s.Palette.TextMuted), s.Hover(s.Y(-1), s.TextColor(s.Palette.Text)), s.Pressed(s.Scale(0.98)),
+					s.TextColor(s.Palette.TextMuted), s.Hover(s.TextColor(s.Palette.Text)),
 					s.Checked(s.TextColor(s.Palette.Accent)),
 				).Children(func() {
 					ui.Box().Style(s.Padding(2), s.Radius(10), s.Background(colorHairline),

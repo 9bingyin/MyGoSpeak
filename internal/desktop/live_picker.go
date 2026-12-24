@@ -80,8 +80,10 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 				return
 			}
 			if p.currentSource(src) {
-				ui.Text(locales.Live()).Style(s.FontWeight(s.Semibold))
-				ui.Text(src.Name).Style(s.SingleLine(true), s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+				ui.Column().Style(s.Width(s.Fill), s.Padding(0, 12), s.Align(s.Center), s.Gap(4)).Children(func() {
+					ui.Text(locales.Live()).Style(s.FontWeight(s.Semibold))
+					ui.Text(src.Name).Style(s.SingleLine(true), s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+				})
 				return
 			}
 			display := liveDisplay{Session: w.live.manager.NewSession()}
@@ -138,7 +140,16 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
 	choosing := ui.NewSignal(false)
-	loadLiveOptions(locales.FindingSources(), errorText, func(ctx context.Context) ([]live.Source, error) {
+	renderSourceSkeleton := func() {
+		ui.Box().Role(ui.RoleStatus).Label(locales.FindingSources()).Style(s.Columns(s.Repeat(2, s.Fr(1))), s.Width(s.Fill), s.Gap(10)).Children(func() {
+			for range 4 {
+				ui.Box().AccessHidden(true).Style(s.Width(s.Fill), s.Height(148), s.Radius(10), s.Background(colorRowSelectFill)).Children(func() {
+					skeleton(s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(7), s.Height(26), s.Background(colorElevatedBg.Alpha(0.75)))
+				})
+			}
+		})
+	}
+	loadLiveOptions(renderSourceSkeleton, errorText, func(ctx context.Context) ([]live.Source, error) {
 		return w.live.manager.Sources(ctx, kind)
 	}, func(list []live.Source) {
 		if len(list) == 0 {
@@ -339,7 +350,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					cards.Segment().Label(fmt.Sprintf("%s · %d fps", name, v.FPS)).Style(
 						s.Width(0), s.Grow(1), s.Height(64), s.Direction(s.Vertical), s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
 						s.Background(colorRowHoverSoft), s.Radius(10), s.BorderWidth(1), s.BorderColor(colorHairline), controlMotion,
-						s.Hover(s.Y(-1), s.Background(colorRowSelectFill)), s.Pressed(s.Scale(0.98)),
+						s.Hover(s.Background(colorRowSelectFill)),
 						s.Checked(s.Background(colorActiveChannelFill), s.BorderColor(s.Palette.Accent), s.TextColor(s.Palette.Accent)),
 					).Children(func() {
 						ui.Text(name).Style(s.FontWeight(s.Semibold), s.FontSize(16))
@@ -381,14 +392,16 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				})
 				liveRow(locales.AudioKbps(), func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
 				liveRow(locales.ViewerLimit(), func() {
-					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge(locales.Unlimited()) })
+					ui.Show(func() bool { return limit.Get() == 0 }, func() {
+						ui.Text(locales.Unlimited()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
 					ui.NumberInput(limit, 0, 65535, 1).Label(locales.ViewerLimit()).Tooltip(locales.ZeroUnlimited()).Disabled(p.editing != nil)
 				})
 				liveRow(locales.ConnectionMode(), func() {
 					ui.Row().Tooltip(locales.DirectHint()).Style(
-						s.Background(colorRowSelectFill), s.Radius(8), s.Padding(6, 12), s.Align(s.Center), s.Gap(6),
+						s.Align(s.Center), s.Gap(6), s.TextColor(s.Palette.TextMuted),
 					).Children(func() {
-						ui.Icon(iconPeers).Style(s.FontSize(16))
+						ui.Icon(iconPeers).Style(s.FontSize(15))
 						ui.Text(locales.DirectP2P()).Style(s.FontSize(13))
 					})
 				})
@@ -566,7 +579,23 @@ func (d *audioDraft) render(fetch func(context.Context) ([]live.AudioApp, error)
 				})
 			})
 		}
-		ui.Show(enabled, func() { refresh = loadLiveOptions(locales.FindingApps(), errorText, fetch, showApps) })
+		renderAppsSkeleton := func() {
+			ui.Show(func() bool { return mode.Get() == 0 || runtime.GOOS != "windows" }, func() {
+				ui.Column().Role(ui.RoleStatus).Label(locales.FindingApps()).Style(s.Width(s.Fill), s.Gap(5)).Children(func() {
+					ui.Divider()
+					ui.Column().Style(s.Width(s.Fill), s.Padding(0, 10, 0, 0)).Children(func() {
+						for _, w := range []float32{120, 96, 140} {
+							ui.Row().Style(s.Width(s.Fill), s.Gap(10), s.Align(s.Center), s.Height(32)).Children(func() {
+								skeleton(s.Width(w), s.Height(14))
+								ui.Spacer()
+								skeleton(s.Width(130), s.Height(12))
+							})
+						}
+					})
+				})
+			})
+		}
+		ui.Show(enabled, func() { refresh = loadLiveOptions(renderAppsSkeleton, errorText, fetch, showApps) })
 	})
 }
 

@@ -46,18 +46,6 @@ func (msgs Messages) About() string {
 	return Catalog.Format(msgs.locale, "about", nil)
 }
 
-// AboutClientInfo says "客户端信息"
-// in the language the app shows.
-func AboutClientInfo() string {
-	return Catalog.Say("aboutClientInfo", nil)
-}
-
-// AboutClientInfo says "客户端信息"
-// in the language of msgs.
-func (msgs Messages) AboutClientInfo() string {
-	return Catalog.Format(msgs.locale, "aboutClientInfo", nil)
-}
-
 // AboutCopied says "已复制版本信息"
 // in the language the app shows.
 func AboutCopied() string {
@@ -236,18 +224,6 @@ func AboutSources() string {
 // in the language of msgs.
 func (msgs Messages) AboutSources() string {
 	return Catalog.Format(msgs.locale, "aboutSources", nil)
-}
-
-// AboutTagline says "轻量原生的 TeamSpeak 客户端"
-// in the language the app shows.
-func AboutTagline() string {
-	return Catalog.Say("aboutTagline", nil)
-}
-
-// AboutTagline says "轻量原生的 TeamSpeak 客户端"
-// in the language of msgs.
-func (msgs Messages) AboutTagline() string {
-	return Catalog.Format(msgs.locale, "aboutTagline", nil)
 }
 
 // AboutThirdParty says "第三方许可证"
@@ -1834,18 +1810,6 @@ func (msgs Messages) Connect() string {
 	return Catalog.Format(msgs.locale, "connect", nil)
 }
 
-// ConnectBookmark says "连接服务器 / 添加书签"
-// in the language the app shows.
-func ConnectBookmark() string {
-	return Catalog.Say("connectBookmark", nil)
-}
-
-// ConnectBookmark says "连接服务器 / 添加书签"
-// in the language of msgs.
-func (msgs Messages) ConnectBookmark() string {
-	return Catalog.Format(msgs.locale, "connectBookmark", nil)
-}
-
 // Connected says "已连接"
 // in the language the app shows.
 func Connected() string {
@@ -2206,13 +2170,13 @@ func (msgs Messages) Debug() string {
 	return Catalog.Format(msgs.locale, "debug", nil)
 }
 
-// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 GC debug logs memory"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 统计 GC debug logs memory stats"
 // in the language the app shows.
 func DebugSearch() string {
 	return Catalog.Say("debugSearch", nil)
 }
 
-// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 GC debug logs memory"
+// DebugSearch says "调试 诊断 连接 网络 延迟 丢包 日志 音频 语音 内存 直播 统计 GC debug logs memory stats"
 // in the language of msgs.
 func (msgs Messages) DebugSearch() string {
 	return Catalog.Format(msgs.locale, "debugSearch", nil)
@@ -2950,13 +2914,13 @@ func (msgs Messages) ExpandVideo() string {
 	return Catalog.Format(msgs.locale, "expandVideo", nil)
 }
 
-// Experience says "音频与体验"
+// Experience says "音频与外观"
 // in the language the app shows.
 func Experience() string {
 	return Catalog.Say("experience", nil)
 }
 
-// Experience says "音频与体验"
+// Experience says "音频与外观"
 // in the language of msgs.
 func (msgs Messages) Experience() string {
 	return Catalog.Format(msgs.locale, "experience", nil)
@@ -4798,18 +4762,6 @@ func (msgs Messages) ManageAccount() string {
 	return Catalog.Format(msgs.locale, "manageAccount", nil)
 }
 
-// ManageIdentities says "身份管理"
-// in the language the app shows.
-func ManageIdentities() string {
-	return Catalog.Say("manageIdentities", nil)
-}
-
-// ManageIdentities says "身份管理"
-// in the language of msgs.
-func (msgs Messages) ManageIdentities() string {
-	return Catalog.Format(msgs.locale, "manageIdentities", nil)
-}
-
 // MasterGain says "主音量"
 // in the language the app shows.
 func MasterGain() string {
@@ -5972,30 +5924,6 @@ func NetworkProxyUsername() string {
 // in the language of msgs.
 func (msgs Messages) NetworkProxyUsername() string {
 	return Catalog.Format(msgs.locale, "networkProxyUsername", nil)
-}
-
-// NewBookmark says "新建书签"
-// in the language the app shows.
-func NewBookmark() string {
-	return Catalog.Say("newBookmark", nil)
-}
-
-// NewBookmark says "新建书签"
-// in the language of msgs.
-func (msgs Messages) NewBookmark() string {
-	return Catalog.Format(msgs.locale, "newBookmark", nil)
-}
-
-// NewConnection says "新建连接"
-// in the language the app shows.
-func NewConnection() string {
-	return Catalog.Say("newConnection", nil)
-}
-
-// NewConnection says "新建连接"
-// in the language of msgs.
-func (msgs Messages) NewConnection() string {
-	return Catalog.Format(msgs.locale, "newConnection", nil)
 }
 
 // NewIdentity says "新建身份"
@@ -9838,18 +9766,6 @@ func (msgs Messages) StartStream() string {
 	return Catalog.Format(msgs.locale, "startStream", nil)
 }
 
-// Status says "在线状态"
-// in the language the app shows.
-func Status() string {
-	return Catalog.Say("status", nil)
-}
-
-// Status says "在线状态"
-// in the language of msgs.
-func (msgs Messages) Status() string {
-	return Catalog.Format(msgs.locale, "status", nil)
-}
-
 // StatusAndMessage says "在线状态与离开消息"
 // in the language the app shows.
 func StatusAndMessage() string {
@@ -10378,6 +10294,18 @@ func (msgs Messages) StreamStatsClose() string {
 	return Catalog.Format(msgs.locale, "streamStatsClose", nil)
 }
 
+// StreamStatsHint says "在直播控制栏中显示统计按钮"
+// in the language the app shows.
+func StreamStatsHint() string {
+	return Catalog.Say("streamStatsHint", nil)
+}
+
+// StreamStatsHint says "在直播控制栏中显示统计按钮"
+// in the language of msgs.
+func (msgs Messages) StreamStatsHint() string {
+	return Catalog.Format(msgs.locale, "streamStatsHint", nil)
+}
+
 // StreamTraffic says "发送 / 接收总量"
 // in the language the app shows.
 func StreamTraffic() string {
@@ -10870,18 +10798,6 @@ func (msgs Messages) UpdatesAutomaticCheck() string {
 	return Catalog.Format(msgs.locale, "updatesAutomaticCheck", nil)
 }
 
-// UpdatesAutomaticCheckHint says "在后台定期检查新版本"
-// in the language the app shows.
-func UpdatesAutomaticCheckHint() string {
-	return Catalog.Say("updatesAutomaticCheckHint", nil)
-}
-
-// UpdatesAutomaticCheckHint says "在后台定期检查新版本"
-// in the language of msgs.
-func (msgs Messages) UpdatesAutomaticCheckHint() string {
-	return Catalog.Format(msgs.locale, "updatesAutomaticCheckHint", nil)
-}
-
 // UpdatesAutomaticInstall says "自动下载并安装"
 // in the language the app shows.
 func UpdatesAutomaticInstall() string {
@@ -10930,18 +10846,6 @@ func (msgs Messages) UpdatesAvailableBadge() string {
 	return Catalog.Format(msgs.locale, "updatesAvailableBadge", nil)
 }
 
-// UpdatesBehavior says "自动更新"
-// in the language the app shows.
-func UpdatesBehavior() string {
-	return Catalog.Say("updatesBehavior", nil)
-}
-
-// UpdatesBehavior says "自动更新"
-// in the language of msgs.
-func (msgs Messages) UpdatesBehavior() string {
-	return Catalog.Format(msgs.locale, "updatesBehavior", nil)
-}
-
 // UpdatesChannel says "更新通道"
 // in the language the app shows.
 func UpdatesChannel() string {
@@ -10954,13 +10858,13 @@ func (msgs Messages) UpdatesChannel() string {
 	return Catalog.Format(msgs.locale, "updatesChannel", nil)
 }
 
-// UpdatesChannelHint says "预览版可提前体验新功能，切换后立即生效"
+// UpdatesChannelHint says "预览版包含测试中的变更，切换后立即生效"
 // in the language the app shows.
 func UpdatesChannelHint() string {
 	return Catalog.Say("updatesChannelHint", nil)
 }
 
-// UpdatesChannelHint says "预览版可提前体验新功能，切换后立即生效"
+// UpdatesChannelHint says "预览版包含测试中的变更，切换后立即生效"
 // in the language of msgs.
 func (msgs Messages) UpdatesChannelHint() string {
 	return Catalog.Format(msgs.locale, "updatesChannelHint", nil)
@@ -11552,18 +11456,6 @@ func Viewing() string {
 // in the language of msgs.
 func (msgs Messages) Viewing() string {
 	return Catalog.Format(msgs.locale, "viewing", nil)
-}
-
-// Voice says "语音"
-// in the language the app shows.
-func Voice() string {
-	return Catalog.Say("voice", nil)
-}
-
-// Voice says "语音"
-// in the language of msgs.
-func (msgs Messages) Voice() string {
-	return Catalog.Format(msgs.locale, "voice", nil)
 }
 
 // VoiceAudio says "语音和音频"

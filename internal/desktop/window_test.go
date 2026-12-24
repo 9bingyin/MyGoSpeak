@@ -550,7 +550,7 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 		t.Fatal("expected Download primary button when update is available")
 	}
 
-	// Switch to About tab and verify inline update banner links back to Updates
+	// Switch to About tab and verify clicking anywhere on the update banner opens Updates
 	if err := tester.Click("关于"); err != nil {
 		t.Fatal(err)
 	}
@@ -558,12 +558,12 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 	if !tester.HasText("发现新版本 v0.2.0") {
 		t.Fatal("expected about tab to show available update banner")
 	}
-	if err := tester.Click("查看更新"); err != nil {
+	if err := tester.Click("发现新版本 v0.2.0"); err != nil {
 		t.Fatal(err)
 	}
 	flush()
 	if w.settings.activeTab.Peek() != settingsTabUpdates {
-		t.Fatalf("expected clicking update banner link to open updates tab, got %q", w.settings.activeTab.Peek())
+		t.Fatalf("expected clicking update banner row to open updates tab, got %q", w.settings.activeTab.Peek())
 	}
 
 	// Installed update switches CTA and badge to restart state
@@ -587,6 +587,54 @@ func TestWindowUpdateStatesAndBadges(t *testing.T) {
 	}
 	if untracked := tester.Untracked(); len(untracked) > 0 {
 		t.Fatalf("unexpected untracked signal reads: %v", untracked)
+	}
+}
+
+func TestWindowSettingsSwitchRowFullClickAndKeyboard(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	w.showSettings(settingsTabPrivacy)
+	flush()
+
+	// Click directly on the left title text rather than only the switch track.
+	if err := tt.Click(locales.ShareVersion()); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !w.settings.shareClientInfo.Peek() {
+		t.Fatal("clicking switch row label must toggle setting")
+	}
+
+	// Keyboard Space toggles the focused full-row switch.
+	if err := tt.Focus(locales.ShareRealVersion()); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeySpace)
+	flush()
+	if w.settings.shareClientInfo.Peek() {
+		t.Fatal("pressing Space on focused switch row must toggle setting")
+	}
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("unexpected untracked signal reads: %v", untracked)
+	}
+	if static := tt.StaticEffects(); len(static) > 0 {
+		t.Fatalf("unexpected static effects: %v", static)
+	}
+}
+
+func TestWindowComposerImageBusyPreservesSendPosition(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected}), nil)
+	before, ok := tt.AccessNamed(locales.Send())
+	if !ok {
+		t.Fatal("missing send button")
+	}
+	w.imageBusy.Set(true)
+	flush()
+	after, ok := tt.AccessNamed(locales.Send())
+	if !ok {
+		t.Fatal("missing send button while busy")
+	}
+	if before.Bounds != after.Bounds {
+		t.Fatalf("send button shifted when imageBusy changed: before=%+v after=%+v", before.Bounds, after.Bounds)
 	}
 }
 
@@ -804,7 +852,7 @@ func TestWindowSettingsSearch(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Type("lufs")
-	if !tt.HasExactText("音频与体验") || tt.HasExactText("应用") || tt.HasExactText("提示音") {
+	if !tt.HasExactText("音频与外观") || tt.HasExactText("应用") || tt.HasExactText("提示音") {
 		t.Fatalf("unexpected settings groups for LUFS: %q", tt.Texts())
 	}
 	if err := tt.Click("语音和音频"); err != nil {
@@ -1545,7 +1593,7 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 		t.Fatal("diagnostics must stay in Debug")
 	}
 
-	for _, want := range []string{"语音", "麦克风", "扬声器", "麦克风音量", "扬声器音量", "麦克风调试", "噪音抑制", "回声抵消", "自动平衡成员音量"} {
+	for _, want := range []string{"麦克风", "扬声器", "麦克风音量", "扬声器音量", "麦克风调试", "噪音抑制", "回声抵消", "自动平衡成员音量"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q in voice settings tab", want)
 		}
@@ -2515,10 +2563,13 @@ func TestWindowAFKToggleAndAwayMessagePopover(t *testing.T) {
 	if !win.afkPopoverOpen.Peek() {
 		t.Fatalf("expected afk popover open")
 	}
-	for _, want := range []string{"在线状态", "在当前服务器上设为离开", "设置离开消息"} {
+	for _, want := range []string{"在当前服务器上设为离开", "设置离开消息"} {
 		if _, ok := tester.Find(want); !ok {
 			t.Fatalf("expected %q in AFK main popover", want)
 		}
+	}
+	if tester.HasExactText("在线状态") {
+		t.Fatalf("did not expect redundant status header when not away")
 	}
 
 	if err := tester.Click("设置离开消息"); err != nil {
@@ -2848,7 +2899,7 @@ func TestStreamServerLinkRetry(t *testing.T) {
 
 func TestStreamStatsPanel(t *testing.T) {
 	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true, Streams: []stream.Info{{ID: "test", ClientID: 2, Transport: new(stream.TransportP2P), Bitrate: new(1500000), Viewers: new(9)}}}
-	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)
+	w, tt, flush := newTestHarnessWithStores(t, newFakeSessionService(snap), newTestStores(t.TempDir()))
 	session := w.live.newSession(func() {}, &live.Config{Settings: live.Settings{Kbps: 4000}.Normalized(), Source: live.Source{Name: "Screen"}})
 	session.streamID = "test"
 	session.ready.Set(true)
@@ -2857,6 +2908,39 @@ func TestStreamStatsPanel(t *testing.T) {
 	w.live.viewerChanged(session, 12, true)
 	flush()
 	tt.Advance(300 * time.Millisecond)
+
+	// Disabled by default: neither control bar nor submenu shows stream stats.
+	if _, ok := tt.AccessNamed("直播统计"); ok {
+		t.Fatal("stream stats button must be hidden until enabled in diagnostics")
+	}
+	if err := tt.Click("直播设置"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if tt.HasExactText("直播统计") {
+		t.Fatal("stream stats must not appear in the stream submenu")
+	}
+	tt.Key(0, ui.KeyEscape)
+	flush()
+
+	// Enable stream stats from Diagnostics -> Connection & streams.
+	w.settings.debugSection.Set(debugConnection)
+	w.showSettings(settingsTabDebug)
+	flush()
+	if err := tt.Click("直播统计"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !w.live.statsEnabled.Peek() {
+		t.Fatal("expected diagnostics switch to enable stream stats")
+	}
+	if cfg, err := w.configStore.Load(); err != nil || !cfg.Live.StreamStats {
+		t.Fatalf("expected stream_stats persisted in config, got %+v err=%v", cfg.Live, err)
+	}
+	w.settings.open.Set(false)
+	flush()
+	tt.Advance(300 * time.Millisecond)
+
 	if err := tt.Click("#11"); err != nil {
 		t.Fatal(err)
 	}
@@ -2892,6 +2976,28 @@ func TestStreamStatsPanel(t *testing.T) {
 	flush()
 	if watch.statsOpen.Peek() || !w.live.expanded.Peek() {
 		t.Fatal("Escape did not dismiss only statistics")
+	}
+
+	// Re-open stats, then turn off in Diagnostics -> overlay closes and button hides.
+	if err := tt.Click("直播统计"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	w.settings.debugSection.Set(debugConnection)
+	w.showSettings(settingsTabDebug)
+	flush()
+	if err := tt.Click("直播统计"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	w.settings.open.Set(false)
+	flush()
+	tt.Advance(300 * time.Millisecond)
+	if watch.statsOpen.Peek() {
+		t.Fatal("disabling stream stats must close open stats panel")
+	}
+	if _, ok := tt.AccessNamed("直播统计"); ok {
+		t.Fatal("disabling stream stats must hide the control bar button")
 	}
 }
 

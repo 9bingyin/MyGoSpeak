@@ -103,9 +103,8 @@ func (w *Window) renderUnifiedToolbar() {
 
 func (w *Window) renderAppAudioPopover() {
 	ui.Column().Style(
-		s.Width(284),
-		s.Padding(4),
-		s.Gap(10),
+		s.Width(s.Fill),
+		s.Gap(12),
 		s.Align(s.Stretch),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -123,7 +122,14 @@ func (w *Window) renderAppAudioPopover() {
 			apps := w.audio.appAudio.apps.Get()
 
 			if loading && len(apps) == 0 {
-				ui.Text(locales.FindingApps()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Padding(8, 2))
+				ui.Column().Role(ui.RoleStatus).Label(locales.FindingApps()).Style(s.Width(s.Fill), s.Gap(3), s.Align(s.Stretch)).Children(func() {
+					for _, w := range []float32{136, 108, 152} {
+						ui.Row().Style(s.Width(s.Fill), s.Height(34), s.Padding(6, 8), s.Align(s.Center), s.Gap(8)).Children(func() {
+							skeleton(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true))
+							skeleton(s.Width(w), s.Height(13))
+						})
+					}
+				})
 				return
 			}
 			if loadErr != "" {
@@ -146,14 +152,18 @@ func (w *Window) renderAppAudioPopover() {
 							return w.snapshot.Get().Status != ts.StatusConnected && !selected()
 						}
 
-						ui.Button("").
+						ui.ButtonBase().
 							Label(app.Name).
 							Disabled(disabled).
 							OnClick(func() { w.audio.selectAppAudio(app) }).
 							Style(
 								s.Width(s.Fill),
+								s.MinHeight(34),
 								s.Padding(6, 8),
 								s.Radius(6),
+								s.Align(s.Center),
+								s.Hover(s.Background(colorRowSelectFill)),
+								s.Focused(s.Background(colorRowSelectFill)),
 								s.When(selected, s.Background(colorActiveChannelFill)),
 							).
 							Children(func() {
@@ -360,14 +370,10 @@ func (w *Window) renderWelcomeState() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 						ui.Text(locales.SavedServers()).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 						ui.Show(func() bool { return len(w.profile.Get().Bookmarks) > 0 }, func() {
-							ui.Badge(func() string {
+							ui.Text(func() string {
 								return fmt.Sprintf("%d", len(w.profile.Get().Bookmarks))
-							}).Style(s.FontFeatures("tnum"))
+							}).Style(s.FontSize(12), s.FontFeatures("tnum"), s.TextColor(s.Palette.TextMuted))
 						})
-						ui.Spacer()
-						ui.Button(locales.NewBookmark()).
-							OnClick(func() { w.openConnectDialog(nil) }).
-							Style(s.FontSize(12), s.Padding(4, 10))
 					})
 
 					ui.Show(func() bool { return len(w.profile.Get().Bookmarks) == 0 }, func() {
@@ -426,6 +432,7 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 			s.BorderWidth(1),
 			s.BorderColor(colorHairline),
 			s.Hover(s.Background(colorElevatedHover), s.BorderColor(s.Palette.Accent.Alpha(0.45))),
+			s.Focused(s.Background(colorElevatedHover), s.BorderColor(s.Palette.Accent.Alpha(0.45))),
 			s.Pressed(s.Background(colorElevatedHover)),
 		)
 
@@ -446,7 +453,9 @@ func (w *Window) renderWelcomeBookmarkCard(bm storage.Bookmark) {
 			w.renderBookmarkIcon(bm, 36)
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				ui.Text(name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true))
-				ui.Text(bm.Address).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				if name != bm.Address {
+					ui.Text(bm.Address).Style(s.FontSize(11.5), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+				}
 			})
 			ui.Icon(iconChevronRight).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		})

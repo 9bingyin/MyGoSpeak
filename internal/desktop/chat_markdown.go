@@ -307,7 +307,7 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 			}
 			open := ui.NewSignal(false)
 			ui.ButtonBase().Label(title).OnClick(func() { open.Set(!open.Peek()) }).Style(s.Gap(6), s.Align(s.Center), s.AlignSelf(s.Start), s.Padding(4)).Children(func() {
-				ui.Icon(iconChevronRight).Style(s.FontSize(13), s.When(open, s.Rotate(90)))
+				ui.Icon(iconChevronRight).Style(s.FontSize(13), chevronMotion, s.When(open, s.Rotate(90)))
 				ui.Text(title).Style(s.FontWeight(s.Semibold), s.FontSize(13))
 			})
 			ui.Show(open, func() { show(body, s.Start) })

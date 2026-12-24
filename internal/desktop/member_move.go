@@ -152,6 +152,7 @@ func (w *Window) requestChannelMove(ch ts.Channel, members []teamspeak.MemberTar
 	}
 	move := &channelMove{generation: snap.SessionGen, channelID: ch.ID, name: ch.Name, members: members}
 	if ch.HasPassword {
+		w.closeDialogs()
 		w.passwordPrompt.Set(move)
 		return
 	}

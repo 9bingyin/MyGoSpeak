@@ -320,16 +320,25 @@ func (w *Window) renderNetworkProxySection() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(16)).Children(func() {
 			ui.Text(locales.NetworkProxyMode()).Style(s.Grow(1), s.MinWidth(0), s.FontSize(13.5), s.FontWeight(s.Medium))
 			if hasNetStatus {
-				ui.Badge(func() string {
+				ui.Show(func() bool {
 					st := netStatus.Get()
-					if !st.Online {
-						return locales.Offline()
-					}
-					if st.Metered {
+					return !st.Online || st.Metered
+				}, func() {
+					ui.Badge(func() string {
+						if !netStatus.Get().Online {
+							return locales.Offline()
+						}
 						return locales.NetworkMetered()
-					}
-					return locales.Online()
-				}).Style(s.NoShrink(true))
+					}).Style(
+						s.NoShrink(true),
+						s.Dynamic(func() s.Attr {
+							if !netStatus.Get().Online {
+								return s.Of(s.Background(colorDangerSurface), s.TextColor(s.Palette.Danger))
+							}
+							return s.Of(s.Background(colorWarningSurface), s.TextColor(s.Palette.Warning))
+						}),
+					)
+				})
 			}
 			ui.SelectNamed(mode, []string{storage.ProxyModeSystem, storage.ProxyModeManual, storage.ProxyModeOff}, proxyModeLabel).Disabled(w.proxyApplying).
 				Label(locales.NetworkProxyMode()).

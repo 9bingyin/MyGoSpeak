@@ -17,7 +17,7 @@ import (
 )
 
 func (w *Window) openStreamStats(session *liveSession, id ts.ClientID) {
-	if session == nil || w.live.current.Peek() != session {
+	if !w.live.statsEnabled.Peek() || session == nil || w.live.current.Peek() != session {
 		return
 	}
 	if !session.publishing {
@@ -56,7 +56,7 @@ func (w *Window) renderStreamStats(session *liveSession, stage ui.Reader[ui.Size
 	const inset, top = 12, 50
 	offset := ui.NewSignal(ui.Point{})
 	var bounds ui.Rect
-	panel := ui.Column().Style(s.Position(s.Absolute), s.Top(top), s.Left(inset), s.Width(350), s.MaxWidth(func() float32 { return max(0, stage.Get().Width-2*inset) }), s.Padding(12), s.Gap(8), s.Radius(12), s.Background(colorElevatedBg.Alpha(.96)), s.BorderWidth(1), s.BorderColor(colorHairline), s.FontSize(12)).Draggable(offset, ui.DraggableOptions{Bounds: &bounds, Rigid: true})
+	panel := ui.Column().Style(panelMotion, s.Position(s.Absolute), s.Top(top), s.Left(inset), s.Width(350), s.MaxWidth(func() float32 { return max(0, stage.Get().Width-2*inset) }), s.Padding(12), s.Gap(8), s.Radius(12), s.Background(colorElevatedBg.Alpha(.96)), s.BorderWidth(1), s.BorderColor(colorHairline), s.FontSize(12)).Draggable(offset, ui.DraggableOptions{Bounds: &bounds, Rigid: true})
 	size := panel.Size()
 	ui.WatchFunc(func() ui.Size {
 		box, p := stage.Get(), size.Get()
@@ -138,7 +138,7 @@ func (w *Window) renderStreamViewers(session *liveSession, sample func() map[ts.
 	ui.Show(func() bool { return len(session.viewers.Get()) == 0 }, func() { ui.Text(locales.StreamNoViewers()).Style(s.TextColor(s.Palette.TextMuted)) })
 	ui.For(session.viewers, func(v liveViewer) ts.ClientID { return v.id }, func(v liveViewer) {
 		name := func() string { return w.viewerName(v) }
-		ui.ButtonBase().Label(name).OnClick(func() { session.statsPeer.Set(v.id) }).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(6), s.Radius(7), s.Background(colorContentBg), s.Hover(s.Background(colorElevatedHover))).Children(func() {
+		ui.ButtonBase().Label(name).OnClick(func() { session.statsPeer.Set(v.id) }).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(6), s.Radius(7), s.Background(colorContentBg), s.Hover(s.Background(colorElevatedHover)), s.Focused(s.Background(colorElevatedHover))).Children(func() {
 			w.renderAvatar(26, func() avatarSource { m, _ := w.serverView.Get().Client(v.id); return memberAvatar(m) })
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
 				ui.Text(name).TooltipTruncated().Style(s.SingleLine(true), s.FontWeight(s.Semibold))
@@ -151,6 +151,7 @@ func (w *Window) renderStreamViewers(session *liveSession, sample func() map[ts.
 				}
 				return rtcRate(p.UpBPS)
 			}).Style(s.FontFeatures("tnum"), s.NoShrink(true))
+			ui.Icon(iconChevronRight).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		})
 	})
 }
@@ -304,7 +305,13 @@ func (w *Window) renderStreamServerLink(target teamspeak.MemberTarget) {
 		ui.WatchFunc(info.Get, func(_, _ teamspeak.ConnectionInfo) {
 			ui.OnCleanup(ui.Current().After(teamspeak.ConnectionInfoInterval, func() { ui.Refresh(info) }))
 		}, nil)
-		ui.Loading(func() { ui.Text(locales.LoadingConnection()) }, func() {
+		ui.Loading(func() {
+			ui.Column().Role(ui.RoleStatus).Label(locales.LoadingConnection()).Style(s.Width(s.Fill), s.Gap(7)).Children(func() {
+				for _, w := range []float32{64, 92, 92, 76, 88} {
+					skeletonMetricRow(w, 58)
+				}
+			})
+		}, func() {
 			metricRow("Ping", func() string { return memberPing(info.Get()) })
 			metricRow(locales.LossIn(), func() string { return formatPacketLoss(info.Get().IncomingLoss) })
 			metricRow(locales.LossOut(), func() string { return formatPacketLoss(info.Get().OutgoingLoss) })

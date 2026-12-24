@@ -127,7 +127,7 @@ func (w *Window) renderVoiceConnection() {
 		})
 		ui.Effect(func() { quality.Get(); signal.Repaint() })
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-			ui.Box().OnHover(hovered.Set).Style(s.Width(s.Fill), s.SingleLine(true), s.Overflow(s.Clip), s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colorOnlineGreen)).Children(func() {
+			ui.Box().OnHover(hovered.Set).Style(s.Width(s.Fill), s.Height(17), s.SingleLine(true), s.Overflow(s.Clip), s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(colorOnlineGreen)).Children(func() {
 				ui.Show(hovered, func() { ui.Text(locales.VoiceDetails()).Style(dockNameMotion) }, func() { ui.Text(locales.VoiceConnected()).Style(dockStatusMotion) })
 			})
 			ui.Text(func() string {
@@ -140,8 +140,7 @@ func (w *Window) renderVoiceConnection() {
 		})
 	})
 	ui.PopoverBase(trigger, open, func(panel ui.Element) {
-		panel.MaterialFunc(w.panelGlass).Style(panelMotion, s.Width(296), s.Padding(16), s.Gap(10), s.Radius(12), s.Background(colorUserDockBg),
-			s.BorderWidth(1), s.BorderColor(colorUserDockBorder), s.Shadow(s.BoxShadow{Y: 8, Blur: 24, Color: s.RGBA(0, 0, 0, 0.24)}))
+		panel.MaterialFunc(w.panelGlass).Style(panelMotion, popoverSurface, s.Width(296), s.Padding(16), s.Gap(10), s.Radius(12))
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 			ui.Text(locales.VoiceDetails()).Style(s.Grow(1), s.FontSize(14), s.FontWeight(s.Semibold))
 			ui.Text(func() string { return quality.Get().label }).Style(s.FontSize(12), s.TextColor(func() s.Color { return quality.Get().color }))
@@ -207,13 +206,14 @@ func (w *Window) renderVoiceEncryption() {
 		if status.label == "" {
 			return
 		}
-		icon, bg, fg := iconInfo, colorRowSelectFill, s.Palette.TextMuted
+		icon, bg, fg := iconInfo, colorWarningSurface, s.Palette.Warning
 		if status.enabled {
-			icon, bg, fg = iconLock, colorOnlineGreen.Alpha(0.1), s.LightDark(s.Hex("#15803d"), s.Hex("#43c980"))
+			icon, bg, fg = iconLock, s.Transparent, s.Palette.TextMuted
 		}
 		ui.Row().Style(
 			s.Width(s.Fill), s.Padding(6, 8), s.Gap(6), s.Radius(6), s.Align(s.Center),
 			s.FontSize(12), s.Background(bg), s.TextColor(fg),
+			s.When(status.enabled, s.Padding(2, 0)),
 		).Children(func() {
 			ui.Icon(icon)
 			ui.Text(status.label)

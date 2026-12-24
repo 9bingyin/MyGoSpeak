@@ -180,7 +180,7 @@ func (w *Window) renderFormatToolbar(focus func()) func() {
 			linkOpen.Set(false)
 			focus()
 		}
-		panel.Style(s.Padding(10), s.Gap(8)).Children(func() {
+		panel.MaterialFunc(w.panelGlass).Style(panelMotion, popoverSurface, s.Padding(12), s.Gap(8)).Children(func() {
 			ui.TextInput(value).Placeholder("https://").OnSubmit(apply).Label(locales.FormatURL()).AutoFocus().Style(s.Width(260))
 			ui.Show(func() bool { return value.Get() != "" && chatURL(value.Get()) == "" }, func() { ui.Text(locales.FormatInvalidLink()).Style(s.TextColor(s.Palette.Danger), s.FontSize(12)) })
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {

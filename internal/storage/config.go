@@ -158,6 +158,7 @@ type LiveConfig struct {
 	AudioBitrateKbps int          `json:"audio_bitrate_kbps"`
 	ViewerLimit      int          `json:"viewer_limit"`
 	SoftwareOnly     bool         `json:"software_only"`
+	StreamStats      bool         `json:"stream_stats,omitempty"`
 	Backends         LiveBackends `json:"backends"`
 }
 

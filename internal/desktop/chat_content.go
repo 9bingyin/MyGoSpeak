@@ -269,10 +269,12 @@ func (w *Window) renderChatImage(cacheKey, name string, download func(context.Co
 			ui.Button(locales.Reload()).OnClick(retry)
 		})
 	}, func() {
-		ui.Loading(func() { ui.Spinner() }, func() {
+		imageSkeleton := func() { skeleton(s.Width(240), s.Height(160), s.Radius(8)) }
+		ui.Loading(imageSkeleton, func() {
 			ui.Dynamic(func() {
 				photo := source.Get()
 				if photo == nil {
+					imageSkeleton()
 					return
 				}
 				w.renderChatImageThumbnail(photo)
@@ -284,7 +286,10 @@ func (w *Window) renderChatImage(cacheKey, name string, download func(context.Co
 func (w *Window) renderChatImageThumbnail(photo *chatImage) {
 	width, height := ui.ImageSize(photo.thumbnail)
 	scale := min(1, 300/width, 200/height)
-	ui.ButtonBase().Label(locales.ViewImage(photo.name)).OnClick(func() { w.zoomImage.Set(photo) }).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
+	ui.ButtonBase().Label(locales.ViewImage(photo.name)).OnClick(func() {
+		w.closeDialogs()
+		w.zoomImage.Set(photo)
+	}).Style(s.Radius(8), s.Overflow(s.Clip), s.Width(width*scale), s.Height(height*scale)).Children(func() {
 		ui.Image(photo.thumbnail).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill))
 	})
 }

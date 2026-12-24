@@ -275,6 +275,15 @@ func (w *Window) renderBadgeSlots(user *myteamspeak.Account, owned []string, cat
 	})
 }
 
+func renderBadgeSkeleton() {
+	ui.Row().Style(s.Gap(10)).Children(func() {
+		for range 3 {
+			skeleton(s.Width(48), s.Height(48), s.Radius(9))
+		}
+	})
+	skeleton(s.Width(s.Fill), s.Height(60), s.Radius(9))
+}
+
 func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 	catalog := w.badgeCatalog()
 	ui.Current().Post(func() {
@@ -286,11 +295,11 @@ func (w *Window) renderAccountBadges(user *myteamspeak.Account) {
 		ui.Text(err.Error())
 		ui.Button(locales.Retry()).OnClick(retry)
 	}, func() {
-		ui.Loading(func() { ui.Spinner() }, func() {
+		ui.Loading(renderBadgeSkeleton, func() {
 			ui.Dynamic(func() {
 				owned := w.account.badgeIDs.Get()
 				if owned.user != user {
-					ui.Spinner()
+					renderBadgeSkeleton()
 					return
 				}
 				badges := owned.ids
@@ -355,10 +364,10 @@ func (w *Window) identitySelect(selected *ui.Signal[string], followDefault bool)
 			}
 			return i.Name
 		}).Style(s.Grow(1), s.SingleLine(true)).TooltipTruncated()
-		ui.Icon(iconChevronDown).Style(s.FontSize(12))
+		ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), chevronMotion, s.When(sel.Open, s.Rotate(180)))
 	})
 	sel.Popup(func(panel ui.Element) {
-		panel.Style(s.Background(colorUserDockBg), s.Radius(8), s.Padding(5), s.BorderWidth(1), s.BorderColor(colorHairline))
+		panel.MaterialFunc(w.panelGlass).Style(dropdownMotion, popoverSurface, s.Radius(8), s.Padding(5))
 		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(240)).Children(func() {
 			option := func(id, name string) {
 				sel.Item(id).Label(name).Style(s.Width(s.Fill), s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover)), s.Checked(s.Background(colorActiveChannelFill))).Children(func() { ui.Text(name).Style(s.SingleLine(true)) })
@@ -455,7 +464,7 @@ func (w *Window) upgradeIdentity(item storage.Identity, target int) {
 
 func (w *Window) renderIdentityTab() {
 	a := &w.account
-	settingsCard(locales.ManageIdentities(), func() {
+	settingsGroup(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			w.identitySelect(a.selected, false)
 			ui.Button(locales.NewIdentity()).Disabled(a.busy.Get).OnClick(func() {
