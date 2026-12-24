@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.11) - 2026-12-24
+
+### Added
+
+- Share your camera on macOS or choose among multiple cameras on Windows.
+- Switch sources, adjust video quality or change which apps share audio without stopping your stream.
+- See who's watching in the stream header. Enable Stream statistics under Diagnostics → Network & streams to check each viewer's connection quality and the link to the server.
+
+### Changed
+
+- Click anywhere on a settings row to toggle its switch.
+- If you're connected to a server, confirm the restart directly on the Updates page instead of in a separate dialog.
+
+### Fixed
+
+- Fixed an issue that could make HEVC and AV1 appear unavailable on AMD GPUs.
+- Fixed redundant frame updates and delayed release of video resources on Windows.
+- The stream view now follows the app theme.
+
 ## [0.1.0-alpha.10](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.10) - 2026-12-22
 
 ### Added
