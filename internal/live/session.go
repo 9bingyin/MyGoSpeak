@@ -5,6 +5,8 @@ import "sync/atomic"
 // Session holds the latest preview or decoded frame and controls one broadcast.
 type Session struct {
 	manager       *Manager
+	rtc           rtcConnections
+	inbound       atomic.Pointer[inboundVideo]
 	publishStatus atomic.Pointer[publishStatus]
 	Debug         DebugLog
 	Paused        atomic.Bool

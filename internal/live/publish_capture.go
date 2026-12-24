@@ -144,7 +144,9 @@ func (p *publishCapture) discardIdleTracks(viewers [2]int) {
 
 func (p *publishCapture) waitKeyframes(viewers [2]int, log DebugLog) error {
 	p.discardIdleTracks(viewers)
-	p.status = nil
+	if p.status != nil {
+		p.status = &publishStatus{Width: p.status.Width, Height: p.status.Height}
+	}
 	for {
 		msg := p.receive()
 		if msg.err != nil {
@@ -158,6 +160,7 @@ func (p *publishCapture) waitKeyframes(viewers [2]int, log DebugLog) error {
 			if err := json.Unmarshal(msg.payload, &ready); err != nil {
 				return err
 			}
+			p.status = &publishStatus{Width: ready.Width, Height: ready.Height}
 			log.printf("ready backend=%s color=%s %dx%d", ready.BackendInfo, ready.ColorInfo, ready.Width, ready.Height)
 			if viewers == [2]int{} {
 				return nil

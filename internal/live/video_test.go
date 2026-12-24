@@ -16,6 +16,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 	"github.com/honeybbq/teamspeak-go/stream"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
@@ -207,7 +208,7 @@ func TestClosePublisherAudioTwice(t *testing.T) {
 	}
 }
 
-func forwardTestCapture(t *testing.T, control io.Writer) (chan<- captureChange, *ipcWriter, <-chan error) {
+func forwardTestCapture(t *testing.T, session *Session, control io.Writer) (chan<- captureChange, *ipcWriter, <-chan error) {
 	t.Helper()
 	preview, err := os.Open(os.DevNull)
 	if err != nil {
@@ -219,15 +220,37 @@ func forwardTestCapture(t *testing.T, control io.Writer) (chan<- captureChange, 
 	active := &publishCapture{wp: wp, preview: preview, messages: make(chan captureMessage), done: make(chan struct{})}
 	next := make(chan captureChange)
 	done := make(chan error, 1)
-	go func() { done <- new(Session).forwardCapture(t.Context(), active, new(videoTrack), nil, next) }()
+	go func() { done <- session.forwardCapture(t.Context(), active, new(videoTrack), nil, next) }()
 	return next, newIPCWriter(w), done
+}
+
+func TestPublishedSizeWithoutPreview(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		session := new(Session)
+		session.Paused.Store(true)
+		_, out, done := forwardTestCapture(t, session, io.Discard)
+		for _, size := range [][2]int{{1920, 1080}, {960, 720}} {
+			if err := out.sendJSON(msgPublishStatus, publishStatus{Width: size[0], Height: size[1]}); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			session.ClearFrames()
+			if w, h := session.FrameSize(); w != size[0] || h != size[1] {
+				t.Fatalf("size without preview: %dx%d, want %v", w, h, size)
+			}
+		}
+		out.sendError(ErrNoCapture)
+		if err := <-done; !errors.Is(err, ErrNoCapture) {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestUpdateControlFailureEndsStreamOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, w := io.Pipe()
 		defer func() { _ = w.Close() }()
-		next, _, done := forwardTestCapture(t, w)
+		next, _, done := forwardTestCapture(t, new(Session), w)
 		if _, _, err := newIPCReader(r).recv(); err != nil {
 			t.Fatal(err)
 		}
@@ -244,7 +267,7 @@ func TestUpdateControlFailureEndsStreamOnce(t *testing.T) {
 
 func TestUpdateWatchdogIgnoresInFlightMessages(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		next, out, done := forwardTestCapture(t, io.Discard)
+		next, out, done := forwardTestCapture(t, new(Session), io.Discard)
 		change := captureChange{update: &publishUpdate{}, result: make(chan captureResult, 1)}
 		next <- change
 		if err := out.sendJSON(msgPublishStatus, publishStatus{}); err != nil {
@@ -1553,7 +1576,9 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() {
-				_ = sender.Close()
+				if err := sender.GracefulClose(); err != nil {
+					t.Error(err)
+				}
 				if video.viewers != [2]int{} {
 					t.Errorf("viewers after close: %v", video.viewers)
 				}
@@ -1567,7 +1592,8 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 			viewer.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { got <- track })
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			offer, err := log.offer(sender, &peerVideo{videoTrack: video}, audio)
+			bound := &peerVideo{videoTrack: video}
+			offer, err := log.offer(sender, bound, audio)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1628,10 +1654,73 @@ func TestTS6PublisherNegotiatesConstrainedHighH264(t *testing.T) {
 					if track.Codec().MimeType != webrtc.MimeTypeH264 || !strings.Contains(track.Codec().SDPFmtpLine, "profile-level-id=640c1f") {
 						t.Fatalf("got PT %d (%s), want H.264 640c1f", track.PayloadType(), track.Codec().SDPFmtpLine)
 					}
-					return
+					ssrc := uint32(track.SSRC())
+					inbound := &inboundVideo{ssrc: track.SSRC(), codec: strings.ToUpper(strings.TrimPrefix(track.Codec().MimeType, "video/"))}
+					receiver := &rtcPeer{pc: viewer}
+					rr := &rtcp.ReceiverReport{Reports: []rtcp.ReceptionReport{{SSRC: ssrc}}}
+					if err := viewer.WriteRTCP([]rtcp.Packet{rr, &rtcp.PictureLossIndication{MediaSSRC: ssrc}}); err != nil {
+						t.Fatal(err)
+					}
+					for {
+						sent := (&rtcPeer{pc: sender, video: bound}).sample(RTCStats{}, nil)
+						received := receiver.sample(RTCStats{}, inbound)
+						if sent.PLI > 0 && sent.HasVideo && received.HasVideo && sent.Connected && received.Connected {
+							if sent.Codec != H264 || received.Codec != H264 || sent.Sent == 0 || received.Received == 0 || sent.Route == "" || received.Route == "" || sent.SRTP == "" || sent.Loss == nil {
+								t.Fatalf("invalid RTC samples: send=%+v receive=%+v", sent, received)
+							}
+							if other := receiver.sample(received, &inboundVideo{ssrc: track.SSRC() + 1, codec: H264}); other.HasVideo || other.HasFPS || other.Loss != nil {
+								t.Fatalf("sampled another SSRC: %+v", other)
+							}
+							return
+						}
+						select {
+						case <-ctx.Done():
+							t.Fatalf("missing RTC stats: send=%+v receive=%+v", sent, received)
+						case <-tick.C:
+						}
+					}
 				}
 			}
 		})
+	}
+}
+
+func TestRTCFeedback(t *testing.T) {
+	v := &peerVideo{videoTrack: &videoTrack{codecs: []string{H264}}}
+	now := time.Now()
+	v.report.Store(&videoReport{rtcp.ReceptionReport{FractionLost: 16, TotalLost: 2, Jitter: 900}, now})
+	sample := RTCStats{at: now.Add(time.Second)}
+	sample.sampleOutbound(v)
+	if sample.Loss == nil || *sample.Loss != .0625 || sample.Lost != 2 || sample.Jitter != 10*time.Millisecond || sample.ReportAge != time.Second {
+		t.Fatalf("invalid report: %+v", sample)
+	}
+	v.feedbackClosed.Store(true)
+	var closed RTCStats
+	closed.sampleOutbound(v)
+	if closed.HasFeedback || closed.HasVideo || closed.Loss != nil || closed.Codec != H264 {
+		t.Fatalf("stale feedback: %+v", closed)
+	}
+}
+
+func TestRTCInterval(t *testing.T) {
+	p := new(rtcPeer)
+	video := &inboundVideo{ssrc: 1, codec: H264}
+	prev := RTCStats{peer: p, inbound: video, Connected: true, at: time.Now(), Sent: 300, Received: 400, received: 100, Lost: 1, Codec: H264, frames: 5}
+	next := RTCStats{peer: p, inbound: video, Connected: true, at: prev.at.Add(2 * time.Second), Sent: 5300, Received: 10400, received: 198, Lost: 3, Codec: H264, frames: 65}
+	next.interval(prev)
+	if !next.HasRate || next.UpBPS != 20000 || next.DownBPS != 40000 || !next.HasFPS || next.FPS != 30 || next.Loss == nil || *next.Loss != .02 {
+		t.Fatalf("rates %+v", next)
+	}
+	changed := RTCStats{peer: p, inbound: &inboundVideo{ssrc: 2, codec: H264}, Connected: true, at: next.at.Add(time.Second), Sent: 6300, Received: 11400, received: 208, Codec: H264, frames: 95}
+	replacement := changed
+	replacement.peer = new(rtcPeer)
+	changed.interval(next)
+	if !changed.HasRate || changed.UpBPS != 8000 || changed.HasFPS || changed.Loss != nil {
+		t.Fatalf("video change affected transport or reused counters: %+v", changed)
+	}
+	replacement.interval(next)
+	if replacement.HasRate || replacement.HasFPS || replacement.Loss != nil {
+		t.Fatal("replacement peer inherited previous counters")
 	}
 }
 

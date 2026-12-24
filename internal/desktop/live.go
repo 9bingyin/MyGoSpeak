@@ -15,6 +15,7 @@ import (
 	ts "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/stream"
 
+	"mygospeak/internal/live"
 	"mygospeak/locales"
 )
 
@@ -102,6 +103,7 @@ func (w *Window) renderStreamMenu(session *liveSession, open *ui.Signal[bool]) {
 				w.stopLive()
 			}
 		})
+		m.Item(locales.StreamStats()).OnClick(func() { w.openStreamStats(session, 0) })
 		m.Item(locales.ChangeStream()).Disabled(!session.ready.Peek() || session.changing.Peek()).OnClick(func() {
 			if w.live.current.Peek() != session || session.changing.Peek() {
 				return
@@ -217,7 +219,7 @@ func (w *Window) renderLiveStage() {
 		}
 		expanded := w.live.expanded
 		fullscreen := w.live.fullscreen
-		collapse := func() { fullscreen.Set(false); expanded.Set(false) }
+		collapse := func() { session.statsOpen.Set(false); fullscreen.Set(false); expanded.Set(false) }
 		ui.Watch(fullscreen.Get, func(full, _ bool) {
 			if !full {
 				return
@@ -231,7 +233,9 @@ func (w *Window) renderLiveStage() {
 			ui.OnCleanup(func() { off(); win.SetFullScreen(false) })
 		})
 		ui.Shortcut(0, ui.KeyEscape, func() {
-			if fullscreen.Peek() {
+			if session.statsOpen.Peek() {
+				session.statsOpen.Set(false)
+			} else if fullscreen.Peek() {
 				fullscreen.Set(false)
 			} else {
 				collapse()
@@ -259,14 +263,15 @@ func (w *Window) renderLiveStage() {
 			}
 		}, nil)
 
-		ui.Box().Label(locales.LiveStage()).OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
+		stage := ui.Box().Label(locales.LiveStage()).OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
 			wake()
 			return false
 		}).Style(
 			s.Position(s.Absolute), s.Right(16), s.Bottom(80), s.Width(320), s.Height(180),
 			s.Overflow(s.Clip), s.Radius(12), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center),
 			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
-		).Children(func() {
+		)
+		stage.Children(func() {
 			height := showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
 			ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
 				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
@@ -290,6 +295,7 @@ func (w *Window) renderLiveStage() {
 					w.renderLiveControls(session, large, mic, dragging, menuOpen)
 				})
 			})
+			ui.Show(func() bool { return expanded.Get() && session.statsOpen.Get() }, func() { w.renderStreamStats(session, stage.Size()) })
 		})
 	})
 }
@@ -299,6 +305,16 @@ var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: colorContentBg.Alp
 const liveTitleGap = 8
 
 var liveTitleStyle = s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+
+func (w *Window) viewerName(v liveViewer) string {
+	if m, ok := w.serverView.Get().Client(v.id); ok && m.Nickname != "" {
+		return m.Nickname
+	}
+	if v.name != "" {
+		return v.name
+	}
+	return fmt.Sprintf("#%d", v.id)
+}
 
 func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui.Size]) {
 	c := ui.Current()
@@ -332,15 +348,6 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 		}
 		return count
 	})
-	name := func(v liveViewer) string {
-		if m, ok := w.serverView.Get().Client(v.id); ok && m.Nickname != "" {
-			return m.Nickname
-		}
-		if v.name != "" {
-			return v.name
-		}
-		return fmt.Sprintf("#%d", v.id)
-	}
 	ui.Show(func() bool {
 		n := len(viewers.Get())
 		return visible.Get() > 0 || n > 0 && badgeWidth(n)+liveTitleGap <= available.Get().Width
@@ -351,19 +358,25 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 		)
 		ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.PaddingLeft(diameter-step)).Children(func() {
 			ui.For(func() []liveViewer { return viewers.Get()[:visible.Get()] }, func(v liveViewer) ts.ClientID { return v.id }, func(v liveViewer) {
-				nickname := func() string { return name(v) }
-				ui.Box().Label(nickname).Tooltip(nickname).Style(chip).Children(func() {
+				nickname := func() string { return w.viewerName(v) }
+				avatar := ui.ButtonBase().Label(nickname).OnClick(func() { w.openStreamStats(session, v.id) }).Style(chip).Children(func() {
 					w.renderAvatar(diameter-4, func() avatarSource {
 						member, _ := w.serverView.Get().Client(v.id)
 						return memberAvatar(member)
 					})
 				})
+				ui.TooltipBase(avatar, nickname, func(tip ui.Element) {
+					tip.Style(s.Padding(8, 10), s.Radius(8), s.Gap(4), s.Background(colorElevatedBg), s.TextColor(s.Palette.Text), s.FontSize(12))
+					ui.Text(nickname).Style(s.FontWeight(s.Semibold))
+					sample := pollDiagnostics(time.Second, func() live.RTCStats { return session.display.SampleRTC(v.id, nil)[v.id] })
+					ui.Text(func() string { return rtcSummary(sample()) }).Style(s.TextColor(s.Palette.TextMuted))
+				})
 			})
 			ui.Show(func() bool { return visible.Get() < len(viewers.Get()) }, func() {
-				ui.Box().Style(chip, s.Padding(0, padding)).Tooltip(func() string {
+				ui.ButtonBase().Label(locales.StreamViewers()).OnClick(func() { w.openStreamStats(session, 0) }).Style(chip, s.Padding(0, padding)).Tooltip(func() string {
 					var names []string
 					for _, v := range viewers.Get()[visible.Get():] {
-						names = append(names, name(v))
+						names = append(names, w.viewerName(v))
 					}
 					return strings.Join(names, ", ")
 				}).Children(func() {
@@ -448,6 +461,13 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 					OnChange(func() { session.display.Volume.Store(int32(vol.Peek())) })
 				viewerButton(locales.StopWatching(), iconClose, w.stopLive)
 			}
+			viewerButton(locales.StreamStats(), iconActivity, func() {
+				if session.statsOpen.Peek() {
+					session.statsOpen.Set(false)
+				} else {
+					w.openStreamStats(session, 0)
+				}
+			})
 			if large {
 				ui.DynamicOn(w.live.fullscreen.Get, func(on bool) {
 					if on {

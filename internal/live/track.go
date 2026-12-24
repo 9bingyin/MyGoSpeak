@@ -91,7 +91,11 @@ func (t *videoTrack) writeEncoded(trackIdx byte, data []byte, ptsUs int64, log D
 // bound to the primary codec or the H.264 fallback track.
 type peerVideo struct {
 	*videoTrack
-	fallback atomic.Bool
+	fallback       atomic.Bool
+	ssrc           atomic.Uint32
+	report         atomic.Pointer[videoReport]
+	feedbackClosed atomic.Bool
+	nack, pli, fir atomic.Uint32
 }
 
 func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
@@ -103,6 +107,7 @@ func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParamete
 	}
 	if err == nil {
 		v.fallback.Store(fallback)
+		v.ssrc.Store(uint32(peer.SSRC()))
 		t.changeViewers(v.trackIndex(), 1)
 	}
 	return codec, err

@@ -10222,6 +10222,222 @@ func (msgs Messages) StreamSettings() string {
 	return Catalog.Format(msgs.locale, "streamSettings", nil)
 }
 
+// StreamConnection says "连接 / ICE"
+// in the language the app shows.
+func StreamConnection() string {
+	return Catalog.Say("streamConnection", nil)
+}
+
+// StreamConnection says "连接 / ICE"
+// in the language of msgs.
+func (msgs Messages) StreamConnection() string {
+	return Catalog.Format(msgs.locale, "streamConnection", nil)
+}
+
+// StreamDownload says "下载速率"
+// in the language the app shows.
+func StreamDownload() string {
+	return Catalog.Say("streamDownload", nil)
+}
+
+// StreamDownload says "下载速率"
+// in the language of msgs.
+func (msgs Messages) StreamDownload() string {
+	return Catalog.Format(msgs.locale, "streamDownload", nil)
+}
+
+// StreamFeedback says "距上次 RTCP 报告"
+// in the language the app shows.
+func StreamFeedback() string {
+	return Catalog.Say("streamFeedback", nil)
+}
+
+// StreamFeedback says "距上次 RTCP 报告"
+// in the language of msgs.
+func (msgs Messages) StreamFeedback() string {
+	return Catalog.Format(msgs.locale, "streamFeedback", nil)
+}
+
+// StreamJitter says "视频抖动"
+// in the language the app shows.
+func StreamJitter() string {
+	return Catalog.Say("streamJitter", nil)
+}
+
+// StreamJitter says "视频抖动"
+// in the language of msgs.
+func (msgs Messages) StreamJitter() string {
+	return Catalog.Format(msgs.locale, "streamJitter", nil)
+}
+
+// StreamLoss says "视频丢包率"
+// in the language the app shows.
+func StreamLoss() string {
+	return Catalog.Say("streamLoss", nil)
+}
+
+// StreamLoss says "视频丢包率"
+// in the language of msgs.
+func (msgs Messages) StreamLoss() string {
+	return Catalog.Format(msgs.locale, "streamLoss", nil)
+}
+
+// StreamLost says "视频丢包数"
+// in the language the app shows.
+func StreamLost() string {
+	return Catalog.Say("streamLost", nil)
+}
+
+// StreamLost says "视频丢包数"
+// in the language of msgs.
+func (msgs Messages) StreamLost() string {
+	return Catalog.Format(msgs.locale, "streamLost", nil)
+}
+
+// StreamNoViewers says "暂无观众"
+// in the language the app shows.
+func StreamNoViewers() string {
+	return Catalog.Say("streamNoViewers", nil)
+}
+
+// StreamNoViewers says "暂无观众"
+// in the language of msgs.
+func (msgs Messages) StreamNoViewers() string {
+	return Catalog.Format(msgs.locale, "streamNoViewers", nil)
+}
+
+// StreamRTT says "ICE RTT / 平均"
+// in the language the app shows.
+func StreamRTT() string {
+	return Catalog.Say("streamRTT", nil)
+}
+
+// StreamRTT says "ICE RTT / 平均"
+// in the language of msgs.
+func (msgs Messages) StreamRTT() string {
+	return Catalog.Format(msgs.locale, "streamRTT", nil)
+}
+
+// StreamRoute says "ICE 路径"
+// in the language the app shows.
+func StreamRoute() string {
+	return Catalog.Say("streamRoute", nil)
+}
+
+// StreamRoute says "ICE 路径"
+// in the language of msgs.
+func (msgs Messages) StreamRoute() string {
+	return Catalog.Format(msgs.locale, "streamRoute", nil)
+}
+
+// StreamServerInfo says "服务器公告"
+// in the language the app shows.
+func StreamServerInfo() string {
+	return Catalog.Say("streamServerInfo", nil)
+}
+
+// StreamServerInfo says "服务器公告"
+// in the language of msgs.
+func (msgs Messages) StreamServerInfo() string {
+	return Catalog.Format(msgs.locale, "streamServerInfo", nil)
+}
+
+// StreamServerLink says "对端 ↔ TS 服务器"
+// in the language the app shows.
+func StreamServerLink() string {
+	return Catalog.Say("streamServerLink", nil)
+}
+
+// StreamServerLink says "对端 ↔ TS 服务器"
+// in the language of msgs.
+func (msgs Messages) StreamServerLink() string {
+	return Catalog.Format(msgs.locale, "streamServerLink", nil)
+}
+
+// StreamStats says "直播统计"
+// in the language the app shows.
+func StreamStats() string {
+	return Catalog.Say("streamStats", nil)
+}
+
+// StreamStats says "直播统计"
+// in the language of msgs.
+func (msgs Messages) StreamStats() string {
+	return Catalog.Format(msgs.locale, "streamStats", nil)
+}
+
+// StreamStatsClose says "关闭直播统计"
+// in the language the app shows.
+func StreamStatsClose() string {
+	return Catalog.Say("streamStatsClose", nil)
+}
+
+// StreamStatsClose says "关闭直播统计"
+// in the language of msgs.
+func (msgs Messages) StreamStatsClose() string {
+	return Catalog.Format(msgs.locale, "streamStatsClose", nil)
+}
+
+// StreamTraffic says "发送 / 接收总量"
+// in the language the app shows.
+func StreamTraffic() string {
+	return Catalog.Say("streamTraffic", nil)
+}
+
+// StreamTraffic says "发送 / 接收总量"
+// in the language of msgs.
+func (msgs Messages) StreamTraffic() string {
+	return Catalog.Format(msgs.locale, "streamTraffic", nil)
+}
+
+// StreamUpload says "上传速率"
+// in the language the app shows.
+func StreamUpload() string {
+	return Catalog.Say("streamUpload", nil)
+}
+
+// StreamUpload says "上传速率"
+// in the language of msgs.
+func (msgs Messages) StreamUpload() string {
+	return Catalog.Format(msgs.locale, "streamUpload", nil)
+}
+
+// StreamVideoFps says "视频 / 帧率"
+// in the language the app shows.
+func StreamVideoFps() string {
+	return Catalog.Say("streamVideoFps", nil)
+}
+
+// StreamVideoFps says "视频 / 帧率"
+// in the language of msgs.
+func (msgs Messages) StreamVideoFps() string {
+	return Catalog.Format(msgs.locale, "streamVideoFps", nil)
+}
+
+// StreamVideoTarget says "视频目标码率"
+// in the language the app shows.
+func StreamVideoTarget() string {
+	return Catalog.Say("streamVideoTarget", nil)
+}
+
+// StreamVideoTarget says "视频目标码率"
+// in the language of msgs.
+func (msgs Messages) StreamVideoTarget() string {
+	return Catalog.Format(msgs.locale, "streamVideoTarget", nil)
+}
+
+// StreamViewers says "观看成员"
+// in the language the app shows.
+func StreamViewers() string {
+	return Catalog.Say("streamViewers", nil)
+}
+
+// StreamViewers says "观看成员"
+// in the language of msgs.
+func (msgs Messages) StreamViewers() string {
+	return Catalog.Format(msgs.locale, "streamViewers", nil)
+}
+
 // StreamStatus says "直播状态"
 // in the language the app shows.
 func StreamStatus() string {

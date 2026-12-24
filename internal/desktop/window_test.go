@@ -140,7 +140,10 @@ func (f *fakeAudioService) EndStream(uint64) {}
 func (f *fakeSessionService) PublishProfile(ctx context.Context, gen, connection uint64, badges, matrix string) error {
 	return f.publishProfile(ctx, gen, connection, badges, matrix)
 }
-func (f *fakeSessionService) MemberConnection(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
+func (f *fakeSessionService) MemberConnection(ctx context.Context, target teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
+	if f.memberConnection != nil {
+		return f.memberConnection(ctx, target)
+	}
 	return teamspeak.ConnectionInfo{}, nil
 }
 func (f *fakeSessionService) ActOnMember(context.Context, teamspeak.MemberTarget, teamspeak.MemberAction, string, time.Duration) error {
@@ -155,16 +158,17 @@ type fakeSessionService struct {
 	onStreamLog  func()
 	nextListener uint64
 
-	clientInfo     string
-	channelImage   []byte
-	connectCalls   []teamspeak.ConnectParams
-	publishProfile func(context.Context, uint64, uint64, string, string) error
-	sentMessages   []sentRecord
-	rtt            time.Duration
-	awayChanges    []awayRecord
-	moveCalls      []ts.ChannelID
-	moveMembers    func([]teamspeak.MemberTarget, ts.ChannelID, string) error
-	sendErr        error
+	memberConnection func(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error)
+	clientInfo       string
+	channelImage     []byte
+	connectCalls     []teamspeak.ConnectParams
+	publishProfile   func(context.Context, uint64, uint64, string, string) error
+	sentMessages     []sentRecord
+	rtt              time.Duration
+	awayChanges      []awayRecord
+	moveCalls        []ts.ChannelID
+	moveMembers      func([]teamspeak.MemberTarget, ts.ChannelID, string) error
+	sendErr          error
 
 	connectedCh  chan struct{}
 	sentCh       chan struct{}
@@ -2775,9 +2779,127 @@ func TestLiveViewerStackOnlyForPublisher(t *testing.T) {
 	}
 }
 
+func TestStreamUploadWhileViewerConnects(t *testing.T) {
+	stats := map[ts.ClientID]live.RTCStats{1: {HasRate: true, UpBPS: 2e6}, 2: {}}
+	if v := totalUpload(stats); !v.valid || !v.partial || v.bps != 2e6 {
+		t.Fatalf("connecting viewer hid active upload: %+v", v)
+	}
+	stats[2] = live.RTCStats{HasRate: true, UpBPS: 1e6}
+	if v := totalUpload(stats); !v.valid || v.partial || v.bps != 3e6 {
+		t.Fatalf("missing upload after connection: %+v", v)
+	}
+}
+
+func TestStreamUploadHistoryClearsWhenEmpty(t *testing.T) {
+	stats := ui.NewSignalFunc(map[ts.ClientID]live.RTCStats{}, nil)
+	tt := ui.NewTester(func() {
+		ui.Column().Children(func() {
+			streamRateChart(locales.StreamUpload(), func() streamRate { return totalUpload(stats.Get()) })
+		})
+	}, 300, 92)
+	defer tt.Close()
+	tt.Frame()
+	empty := bytes.Clone(tt.Image().Pix)
+	stats.Set(map[ts.ClientID]live.RTCStats{1: {HasRate: true, UpBPS: 4e6}})
+	tt.Frame()
+	stats.Set(map[ts.ClientID]live.RTCStats{2: {}})
+	tt.Frame()
+	if !tt.HasExactText("—") || bytes.Equal(empty, tt.Image().Pix) {
+		t.Fatal("lost upload history while a viewer was connecting")
+	}
+	stats.Set(nil)
+	tt.Frame()
+	if !bytes.Equal(empty, tt.Image().Pix) {
+		t.Fatal("upload history remained after the last viewer left")
+	}
+}
+
+func TestStreamServerLinkRetry(t *testing.T) {
+	target := teamspeak.MemberTarget{Generation: 1, Session: 2, ID: 3, UID: "viewer"}
+	replies := make(chan error, 1)
+	svc := &fakeSessionService{memberConnection: func(ctx context.Context, got teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
+		if got != target {
+			return teamspeak.ConnectionInfo{}, teamspeak.ErrStaleSession
+		}
+		select {
+		case <-ctx.Done():
+			return teamspeak.ConnectionInfo{}, ctx.Err()
+		case err := <-replies:
+			var info teamspeak.ConnectionInfo
+			info.Ping, info.PingDeviation = 10*time.Millisecond, 2*time.Millisecond
+			return info, err
+		}
+	}}
+	w := &Window{service: svc}
+	tt := ui.NewTester(func() { ui.Column().Children(func() { w.renderStreamServerLink(target) }) }, 350, 300)
+	defer tt.Close()
+	tt.Frame()
+	if !tt.HasExactText(locales.LoadingConnection()) {
+		t.Fatal("missing connection loading state")
+	}
+	replies <- errors.New("denied")
+	waitForUI(t, tt.Frame, "connection error", func() bool { return tt.HasExactText("denied") })
+	if err := tt.Click(locales.Retry()); err != nil {
+		t.Fatal(err)
+	}
+	replies <- nil
+	waitForUI(t, tt.Frame, "retried connection", func() bool { return tt.HasExactText("10.0 ± 2.0 ms") && !tt.HasExactText("denied") })
+}
+
+func TestStreamStatsPanel(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true, Streams: []stream.Info{{ID: "test", ClientID: 2, Transport: new(stream.TransportP2P), Bitrate: new(1500000), Viewers: new(9)}}}
+	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)
+	session := w.live.newSession(func() {}, &live.Config{Settings: live.Settings{Kbps: 4000}.Normalized(), Source: live.Source{Name: "Screen"}})
+	session.streamID = "test"
+	session.ready.Set(true)
+	w.live.current.Set(session)
+	w.live.viewerChanged(session, 11, true)
+	w.live.viewerChanged(session, 12, true)
+	flush()
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("#11"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	tt.Advance(300 * time.Millisecond)
+	if !tt.HasExactText("#11 · 直播统计") || !tt.HasExactText("P2P · 1.50 Mbps") {
+		t.Fatal("missing selected peer or server announcement")
+	}
+	w.live.viewerChanged(session, 11, false)
+	flush()
+	if !tt.HasExactText("4.00 Mbps") || !tt.HasExactText("1") {
+		t.Fatal("overview did not use the active viewers and local target")
+	}
+	tt.Advance(4 * time.Second)
+	if err := tt.Click("关闭直播统计"); err != nil {
+		t.Fatal(err)
+	}
+	w.live.stop(false)
+	watch := w.live.newSession(func() {}, nil)
+	watch.streamID, watch.hostID = "test", 2
+	w.live.current.Set(watch)
+	w.live.expanded.Set(true)
+	flush()
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("直播统计"); err != nil {
+		t.Fatal(err)
+	}
+	flush()
+	if !tt.HasExactText("#2 · 直播统计") || tt.HasExactText("观看成员") {
+		t.Fatal("watcher must see only the publisher connection")
+	}
+	tt.Key(0, ui.KeyEscape)
+	flush()
+	if watch.statsOpen.Peek() || !w.live.expanded.Peek() {
+		t.Fatal("Escape did not dismiss only statistics")
+	}
+}
+
 func TestLiveStageFollowsTheme(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}), nil)
-	w.live.current.Set(&liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, title: "Test", cancel: func() {}, ready: ui.NewSignal(true)})
+	watch := w.live.newSession(func() {}, nil)
+	watch.title = "Test"
+	w.live.current.Set(watch)
 	w.live.expanded.Set(true)
 	flush()
 	tt.SetDark(true)

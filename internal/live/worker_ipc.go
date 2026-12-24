@@ -358,6 +358,8 @@ type publishReadyResp struct {
 }
 
 type publishStatus struct {
+	Width    int       `json:"width"`
+	Height   int       `json:"height"`
 	Viewers  [2]int    `json:"viewers"`
 	Encoders [2]string `json:"encoders"`
 }

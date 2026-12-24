@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,11 +233,25 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 	for {
 		packets, _, err := sender.ReadRTCP()
 		if err != nil {
+			if video != nil {
+				video.feedbackClosed.Store(true)
+			}
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, net.ErrClosed) {
+				log.failure("read RTCP", err)
+			}
 			return
 		}
 		for _, packet := range packets {
 			switch feedback := packet.(type) {
 			case *rtcp.ReceiverReport:
+				if video != nil {
+					for _, r := range feedback.Reports {
+						if r.SSRC == video.ssrc.Load() {
+							video.report.Store(&videoReport{r, time.Now()})
+							break
+						}
+					}
+				}
 				if log == nil || len(feedback.Reports) == 0 || time.Since(lastReport) < 5*time.Second {
 					continue
 				}
@@ -257,8 +273,17 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 				}
 				log.printf("%s RTCP receiver report%s: %+v", track.Kind(), detail, feedback.Reports)
 				lastReport = now
+			case *rtcp.TransportLayerNack:
+				if video != nil {
+					video.nack.Add(1)
+				}
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 				if video != nil {
+					if _, ok := packet.(*rtcp.PictureLossIndication); ok {
+						video.pli.Add(1)
+					} else {
+						video.fir.Add(1)
+					}
 					video.requestKeyframe(video.trackIndex())
 				}
 			}
@@ -277,7 +302,7 @@ func (log DebugLog) offer(pc *webrtc.PeerConnection, video *peerVideo, audio *we
 	return pc.CreateOffer(nil)
 }
 
-func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP, refreshViewer func(*stream.ViewerPeer)) error {
+func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP, refreshViewer func(*rtcPeer)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pc, err := log.connection(video.codecs)
@@ -299,8 +324,9 @@ func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinReque
 		return err
 	}
 	log.printf("offer accepted by server")
-	refreshViewer(peer)
-	defer refreshViewer(peer)
+	rtc := &rtcPeer{peer.Peer, pc, video}
+	refreshViewer(rtc)
+	defer refreshViewer(rtc)
 	defer log.closePeer(peer.Peer)
 	return m.signal(log, ctx, pc, peer.Peer, local)
 }
@@ -375,6 +401,9 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 		return err
 	}
 	defer log.closePeer(view.Peer)
+	rtc := &rtcPeer{view.Peer, pc, nil}
+	d.rtc.add(rtc)
+	defer d.rtc.remove(rtc)
 	local := log.gather(ctx, pc)
 	answer := func(offer string) error {
 		log.printf("recv SDP offer\n%s", offer)
@@ -440,6 +469,9 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 
 func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
 	defer d.pending.Store(nil)
+	video := &inboundVideo{ssrc: track.SSRC(), codec: codec}
+	d.inbound.Store(video)
+	defer d.inbound.CompareAndSwap(video, nil)
 	if len(decoders) == 0 {
 		return &CodecError{Codec: codec, Decoder: true}
 	}
@@ -564,6 +596,7 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 			sendPLI(false)
 		}
 		for _, f := range frames {
+			video.frames.Add(1)
 			writeStarted.Store(time.Now().UnixNano())
 			err := wp.in.sendWatchPacket(f, d.Paused.Load())
 			writeStarted.Store(0)

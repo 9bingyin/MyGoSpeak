@@ -16,7 +16,7 @@ import (
 )
 
 type Events struct {
-	Started       func(change func(Config) error)
+	Started       func(id stream.ID, change func(Config) error)
 	Approve       func(context.Context, stream.Viewer) bool
 	ViewerChanged func(id ts.ClientID, joined bool)
 }
@@ -104,26 +104,18 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		stop(context.Canceled)
 	})
 	var viewerMu sync.Mutex
-	viewers := make(map[ts.ClientID]*stream.ViewerPeer)
-	refreshViewer := func(peer *stream.ViewerPeer) {
-		if events.ViewerChanged == nil {
-			return
-		}
+	refreshViewer := func(peer *rtcPeer) {
 		viewerMu.Lock()
 		defer viewerMu.Unlock()
 		// Ending a publication closes all its peers before OnEnded is delivered.
-		closed := peer.Closed()
-		if pub.Ended() || ctx.Err() != nil {
+		joined := !peer.Closed()
+		if joined {
+			d.rtc.add(peer)
+		} else if !d.rtc.remove(peer) {
 			return
 		}
-		id := peer.ClientID()
-		if !closed {
-			viewers[id] = peer
-			events.ViewerChanged(id, true)
-		} else if viewers[id] == peer {
-			// A late close must not remove a replacement peer for the same client.
-			delete(viewers, id)
-			events.ViewerChanged(id, false)
+		if events.ViewerChanged != nil && !pub.Ended() && ctx.Err() == nil {
+			events.ViewerChanged(peer.ClientID(), joined)
 		}
 	}
 	slots := make(chan struct{}, max(1, c.Limit))
@@ -169,7 +161,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	if events.Started != nil {
 		current := c
 		var changeMu sync.Mutex
-		events.Started(func(config Config) error {
+		events.Started(pub.ID(), func(config Config) error {
 			changeMu.Lock()
 			defer changeMu.Unlock()
 			if ctx.Err() != nil {

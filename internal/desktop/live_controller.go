@@ -54,6 +54,9 @@ type liveSession struct {
 	viewers    *ui.Signal[[]liveViewer]
 	title      string
 	streamID   stream.ID
+	hostID     ts.ClientID
+	statsOpen  *ui.Signal[bool]
+	statsPeer  *ui.Signal[ts.ClientID]
 	ready      *ui.Signal[bool]
 }
 
@@ -70,6 +73,8 @@ type liveViewer struct {
 func (l *liveController) newSession(cancel context.CancelFunc, config *live.Config) *liveSession {
 	session := &liveSession{display: liveDisplay{Session: l.manager.NewSession()}, cancel: cancel, ready: ui.NewSignal(false), publishing: config != nil}
 	session.display.Volume.Store(100)
+	session.statsOpen = ui.NewSignal(false)
+	session.statsPeer = ui.NewSignal(ts.ClientID(0))
 	if config != nil {
 		session.config = ui.NewSignal(config)
 		session.changing = ui.NewSignal(false)
@@ -96,6 +101,9 @@ func (l *liveController) viewerChanged(session *liveSession, id ts.ClientID, joi
 			name = viewers[i].name
 		}
 		session.viewers.Set(slices.Delete(slices.Clone(viewers), i, i+1))
+		if session.statsPeer.Peek() == id {
+			session.statsPeer.Set(0)
+		}
 	}
 	l.sounds.event(ternaryString(joined, "stream_user_joined", "stream_user_left"), name)
 }
@@ -131,7 +139,7 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 	session := l.newSession(cancel, config)
 	session.display.Debug = debug
 	if config == nil {
-		session.streamID, session.title = info.ID, info.Name
+		session.streamID, session.title, session.hostID = info.ID, info.Name, info.ClientID
 		if member, ok := snap.View.Client(info.ClientID); ok {
 			session.title = member.Nickname + " · " + info.Name
 		}
@@ -146,9 +154,10 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 		if config != nil {
 			err = session.display.Publish(ctx, streams, *config, live.Events{
 				Approve: l.approveViewer,
-				Started: func(change func(live.Config) error) {
+				Started: func(id stream.ID, change func(live.Config) error) {
 					l.dispatch(func() {
 						if l.current.Peek() == session {
+							session.streamID = id
 							session.change = change
 							session.ready.Set(true)
 							l.sounds.notify(ternaryString(config.Source.Kind == stream.SourceCamera, "camera_on", "stream_started"))

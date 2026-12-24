@@ -560,7 +560,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			return
 		}
 		ptsUs := time.Since(pub.start).Microseconds()
-		status := publishStatus{Viewers: *viewers.Load()}
+		status := publishStatus{Width: slot.info.Width, Height: slot.info.Height, Viewers: *viewers.Load()}
 		// Release unused hardware sessions before opening another codec.
 		for i, n := range status.Viewers {
 			if n == 0 {

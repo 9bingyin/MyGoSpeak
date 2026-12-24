@@ -271,11 +271,7 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 	ctx, cancel := context.WithCancel(w.mediaCtx)
 	ui.OnCleanup(cancel)
 	sample := ui.NewSignal[*teamspeak.ConnectionInfo](nil)
-	type history struct {
-		bars  [30]float32
-		count int
-	}
-	var series [3]history
+	var series [3]metricHistory
 	status := ui.NewSignal(locales.LoadingConnection())
 	go func() {
 		for ctx.Err() == nil {
@@ -290,22 +286,15 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 					return
 				}
 
-				add := func(index int, value float64) {
-					h := &series[index]
-					copy(h.bars[:], h.bars[1:])
-					h.bars[len(h.bars)-1] = float32(value)
-					h.count = min(h.count+1, len(h.bars))
-				}
 				if info.IncomingLoss != nil {
-					add(0, *info.IncomingLoss)
+					series[0].add(*info.IncomingLoss)
 				}
 				if info.OutgoingLoss != nil {
-					add(1, *info.OutgoingLoss)
+					series[1].add(*info.OutgoingLoss)
 				}
 				if info.Ping > 0 {
-					add(2, info.Ping.Seconds())
+					series[2].add(info.Ping.Seconds())
 				}
-
 				sample.Set(&info)
 			})
 			if err != nil {
@@ -323,32 +312,13 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 			metric := func(index int, label string, value func() string) {
 				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 					metricRow(label, value)
-					graph := ui.Box().Style(s.Width(s.Fill), s.Height(12)).Draw(func(p *ui.Painter, r ui.Rect) {
-						h := series[index]
-						bars := h.bars[:]
-						peak := slices.Max(bars)
-						step := r.W / float32(len(bars))
-						for j := len(bars) - h.count; j < len(bars); j++ {
-							v := bars[j]
-							height := float32(2)
-							if peak > 0 {
-								height += v / peak * (r.H - height)
-							}
-							p.Fill(ui.Rect{X: r.X + float32(j)*step, Y: r.Y + r.H - height, W: step - 2, H: height}, colorOnlineGreen, 1)
-						}
-					})
+					graph := series[index].chart(12)
 					ui.Effect(func() { sample.Get(); graph.Repaint() })
 				})
 			}
 			metric(0, locales.PacketLossIn(), func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
 			metric(1, locales.PacketLossOut(), func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
-			metric(2, "Ping", func() string {
-				v := sample.Get()
-				if v.Ping == 0 {
-					return "—"
-				}
-				return fmt.Sprintf("%.1f ± %.1f ms", v.Ping.Seconds()*1000, v.PingDeviation.Seconds()*1000)
-			})
+			metric(2, "Ping", func() string { return memberPing(*sample.Get()) })
 			ui.Divider()
 			metricRow(locales.IdleTime(), func() string { return memberTime(sample.Get().IdleTime) })
 			metricRow(locales.ConnectedTime(), func() string { return memberTime(sample.Get().ConnectedTime) })
@@ -371,6 +341,38 @@ func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
 			})
 		}, func() { ui.Text(status).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted)) })
 	})
+}
+
+type metricHistory struct {
+	bars  [30]float32
+	count int
+}
+
+func (h *metricHistory) add(v float64) {
+	copy(h.bars[:], h.bars[1:])
+	h.bars[len(h.bars)-1] = float32(v)
+	h.count = min(h.count+1, len(h.bars))
+}
+
+func (h *metricHistory) chart(height float32) ui.Element {
+	return ui.Box().Style(s.Width(s.Fill), s.Height(height)).Draw(func(p *ui.Painter, r ui.Rect) {
+		peak := slices.Max(h.bars[:])
+		step := r.W / float32(len(h.bars))
+		for i := len(h.bars) - h.count; i < len(h.bars); i++ {
+			bar := float32(2)
+			if peak > 0 {
+				bar += h.bars[i] / peak * (r.H - bar)
+			}
+			p.Fill(ui.Rect{X: r.X + float32(i)*step, Y: r.Y + r.H - bar, W: step - 2, H: bar}, colorOnlineGreen, 1)
+		}
+	})
+}
+
+func memberPing(v teamspeak.ConnectionInfo) string {
+	if v.Ping == 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%.1f ± %.1f ms", v.Ping.Seconds()*1000, v.PingDeviation.Seconds()*1000)
 }
 
 func memberBytes(traffic ts.ConnectionTrafficByClass) string {
