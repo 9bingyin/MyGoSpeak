@@ -56,19 +56,12 @@ func (w *Window) showUpdateNotice() bool {
 	}
 }
 
-func (w *Window) updateNoticeBottom() float32 {
-	if w.workspaceMode() == workspaceConnected {
-		return max(72, w.composerHeight.Get()+8)
-	}
-	return 16
-}
-
 func (w *Window) renderUpdateNotice() {
 	u := &w.updates
 	ui.Show(w.showUpdateNotice, func() {
 		ui.Overlay(func() {
 			ui.Row().Role(ui.RoleStatus).Label(u.status).Style(
-				s.Position(s.Absolute), s.Right(16), s.Bottom(w.updateNoticeBottom), s.Height(40),
+				s.Position(s.Absolute), s.Right(16), s.Bottom(w.chatOverlayBottom), s.Height(40),
 				s.Align(s.Center), s.Gap(8), s.Padding(0, 6, 0, 12), s.Radius(8),
 				s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 				s.Shadow(s.BoxShadow{Y: 4, Blur: 16, Color: s.RGBA(0, 0, 0, 0.2)}),

@@ -44,6 +44,13 @@ func (w *Window) workspaceMode() workspaceMode {
 	return workspaceConnected
 }
 
+func (w *Window) chatOverlayBottom() float32 {
+	if w.workspaceMode() == workspaceConnected {
+		return max(72, w.composerHeight.Get()+8)
+	}
+	return 16
+}
+
 func (w *Window) renderMainWorkspace() ui.Element {
 	return ui.Column().Style(
 		s.Width(s.Fill),

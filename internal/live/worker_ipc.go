@@ -327,7 +327,9 @@ type listSourcesResp struct {
 	Err     string                    `json:"err,omitempty"`
 }
 
-type previewOpenReq struct {
+type captureRequest struct {
+	SourcePID  uint32 `json:"source_pid,omitempty"`
+	Locale     string `json:"locale,omitempty"`
 	CapKind    string `json:"cap_kind"`
 	Target     string `json:"target"`
 	HasExtraFD bool   `json:"has_extra_fd"`
@@ -342,6 +344,8 @@ type publishStartReq struct {
 	Encoders         []string `json:"encoders"`
 	FallbackEncoders []string `json:"fallback_encoders"`
 	CapKind          string   `json:"cap_kind"`
+	SourcePID        uint32   `json:"source_pid,omitempty"`
+	Locale           string   `json:"locale,omitempty"`
 	Target           string   `json:"target"`
 	HasExtraFD       bool     `json:"has_extra_fd"`
 	PreviewFD        uintptr  `json:"preview_fd"`

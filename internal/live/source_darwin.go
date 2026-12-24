@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"log"
 	"math"
 	"os"
 	"os/exec"
@@ -89,17 +90,26 @@ func windowSources() ([]Source, error) {
 
 func configureWorkerCmd(_ *exec.Cmd, _ *os.File) {}
 
+type sckWindowStatus struct {
+	window screencapture.Window
+	err    error
+}
+
 type sckCapture struct {
 	*screencapture.Stream
-	start      time.Time
-	engine     liveengine.Engine
-	maxHeight  int
-	bgraBuf    *native.Buffer
-	pendingW   int
-	pendingH   int
-	pendingStr int
-	pendingLen int
-	pendingPTS int64
+	start       time.Time
+	engine      liveengine.Engine
+	maxHeight   int
+	windowID    uint32
+	checkAt     time.Time
+	check       <-chan sckWindowStatus
+	checkFailed bool
+	bgraBuf     *native.Buffer
+	pendingW    int
+	pendingH    int
+	pendingStr  int
+	pendingLen  int
+	pendingPTS  int64
 }
 
 func sckTargetSize(content *screencapture.Content, kind string, id uint32, maxHeight int) (int, int, error) {
@@ -170,8 +180,57 @@ func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (livee
 	if err != nil {
 		return nil, err
 	}
-	return &sckCapture{Stream: stream, start: time.Now(), engine: eng, maxHeight: cfg.MaxHeight}, nil
+	c := &sckCapture{Stream: stream, start: time.Now(), engine: eng, maxHeight: cfg.MaxHeight}
+	if cfg.Kind == "sck_window" {
+		c.windowID = id
+		c.checkAt = c.start.Add(time.Second)
+	}
+	return c, nil
 }
+
+// A still window also stops producing frames. Query its state only while idle,
+// off the capture thread, and discard the result if a new frame arrives first.
+func (c *sckCapture) idleFrame() (liveengine.CapturedFrameInfo, error) {
+	if c.checkAt.IsZero() || time.Now().Before(c.checkAt) {
+		return liveengine.CapturedFrameInfo{}, nil
+	}
+	if c.check == nil {
+		result := make(chan sckWindowStatus, 1)
+		c.check = result
+		go func(id uint32) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			content, err := screencapture.Shareable(ctx)
+			var w screencapture.Window
+			if err == nil {
+				w, err = content.Window(id)
+			}
+			result <- sckWindowStatus{window: w, err: err}
+		}(c.windowID)
+	}
+	select {
+	case status := <-c.check:
+		c.check = nil
+		c.checkAt = time.Now().Add(time.Second)
+		if err := status.err; err != nil {
+			if errors.Is(err, screencapture.ErrPermissionDenied) || errors.Is(err, screencapture.ErrNotFound) {
+				return liveengine.CapturedFrameInfo{}, err
+			}
+			if !c.checkFailed {
+				log.Printf("ScreenCaptureKit window status: %v", err)
+				c.checkFailed = true
+			}
+			return liveengine.CapturedFrameInfo{}, nil
+		}
+		c.checkFailed = false
+		if !status.window.OnScreen && !status.window.Active {
+			return liveengine.CapturedFrameInfo{PauseReason: "unavailable"}, nil
+		}
+	default:
+	}
+	return liveengine.CapturedFrameInfo{}, nil
+}
+
 func (c *sckCapture) BackendInfo() (string, error) { return "ScreenCaptureKit", nil }
 func (c *sckCapture) NextFrame(timeoutMs int, dst *native.Buffer) (liveengine.CapturedFrameInfo, error) {
 	if err := c.Err(); err != nil {
@@ -186,11 +245,16 @@ func (c *sckCapture) NextFrame(timeoutMs int, dst *native.Buffer) (liveengine.Ca
 			var err error
 			f, err = c.WaitFrame(ctx)
 			if errors.Is(err, screencapture.ErrNoFrame) {
-				return liveengine.CapturedFrameInfo{}, nil
+				return c.idleFrame()
 			}
 			if err != nil {
 				return liveengine.CapturedFrameInfo{}, err
 			}
+		}
+		if c.windowID != 0 {
+			c.check = nil
+			c.checkFailed = false
+			c.checkAt = time.Now().Add(time.Second)
 		}
 		c.bgraBuf = growBuffer(c.bgraBuf, len(f.Pix))
 		copy(c.bgraBuf.Bytes(), f.Pix)

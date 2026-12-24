@@ -21,6 +21,27 @@ var user32 = windows.NewLazySystemDLL("user32.dll")
 var getTitle = user32.NewProc("GetWindowTextW")
 var isMinimized = user32.NewProc("IsIconic")
 
+func (req captureRequest) windowCheck() func() (bool, error) {
+	if req.CapKind != "window" {
+		return nil
+	}
+	handle, parseErr := strconv.ParseUint(req.Target, 10, strconv.IntSize)
+	return func() (bool, error) {
+		if parseErr != nil {
+			return false, parseErr
+		}
+		var pid uint32
+		if _, err := windows.GetWindowThreadProcessId(windows.HWND(handle), &pid); err != nil {
+			return false, err
+		}
+		if pid != req.SourcePID {
+			return false, windows.ERROR_INVALID_WINDOW_HANDLE
+		}
+		minimized, _, _ := isMinimized.Call(uintptr(handle))
+		return minimized != 0, nil
+	}
+}
+
 var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
 	if !windows.IsWindowVisible(hwnd) {
 		return 1

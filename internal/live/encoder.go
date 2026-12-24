@@ -24,6 +24,7 @@ type yuvSlot struct {
 	info         liveengine.YUVFrameInfo
 	gpuFrameID   int64
 	gpuDeviceID  int64
+	pauseReason  string
 	cpuReady     bool
 	readErr      error
 	sourceWidth  int
@@ -104,6 +105,7 @@ func (p *yuvSlotPool) get(initialBytes int) *yuvSlot {
 	} else if initialBytes > 0 {
 		s.ensureSize(initialBytes)
 	}
+	s.pauseReason = ""
 	s.cpuReady = false
 	s.refs.Store(1)
 	return s
@@ -134,6 +136,7 @@ type publishEncoder struct {
 	width, height            int
 	headers                  parameterSets
 	ready                    bool
+	pauseReason              string
 	gpuDeviceID              int64
 	gpuDisabled              bool
 	gpuLogged                bool
@@ -224,9 +227,13 @@ func (e *publishEncoder) encode(slot *yuvSlot, ptsUs int64, force bool) ([]encod
 			e.gpuDisabled, e.gpuLogged = false, false
 			e.width = 0
 		}
-		if e.width != f.Width || e.height != f.Height {
+		formatChanged := e.width != f.Width || e.height != f.Height
+		if formatChanged {
 			e.width, e.height = f.Width, f.Height
 			e.headers = parameterSets{}
+		}
+		if formatChanged || e.pauseReason != slot.pauseReason {
+			e.pauseReason = slot.pauseReason
 			e.ready = false
 			e.lastOutput, e.keyRequested = now, now
 			e.lastReport, e.frames = now, 0

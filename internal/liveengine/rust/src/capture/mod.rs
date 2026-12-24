@@ -42,6 +42,8 @@ struct BgraFrame {
 }
 
 enum RawFrame {
+    #[cfg(target_os = "linux")]
+    Paused(&'static str),
     Bgra(BgraFrame),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     Gpu {
@@ -137,6 +139,11 @@ impl VideoCapture for Capture {
             },
         };
         match raw_frame {
+            #[cfg(target_os = "linux")]
+            RawFrame::Paused(reason) => Ok(CapturedFrameInfo {
+                pause_reason: reason.into(),
+                ..Default::default()
+            }),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             RawFrame::Gpu {
                 frame,
@@ -159,6 +166,7 @@ impl VideoCapture for Capture {
                     color_info,
                     gpu_frame_id,
                     gpu_device_id,
+                    ..Default::default()
                 })
             }
             RawFrame::Bgra(frame) => {

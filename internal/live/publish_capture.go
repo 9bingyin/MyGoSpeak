@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"os"
 	"time"
+
+	"github.com/egoist/mygo/i18n"
 )
 
 const captureStartupTimeout = 15 * time.Second
@@ -90,6 +92,8 @@ func (d *Session) prepareCapture(ctx context.Context, c Config, encoders, fallba
 		Encoders:         encoders,
 		FallbackEncoders: fallbackEncoders,
 		CapKind:          c.Source.CapKind,
+		SourcePID:        c.Source.PID,
+		Locale:           i18n.Locale(),
 		Target:           target,
 		HasExtraFD:       extraFD != nil,
 		PreviewFD:        wp.previewFD,

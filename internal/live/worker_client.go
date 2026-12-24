@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo/i18n"
 	"github.com/egoist/mygo/plugins/permissionflow"
 	"github.com/honeybbq/teamspeak-go/stream"
 )
@@ -354,7 +355,10 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*F
 			p.resetWorkerLocked()
 		}
 	}()
-	req := previewOpenReq{CapKind: src.CapKind, Target: target, HasExtraFD: fd != nil, One: one, MaxHeight: 480, FPS: 15}
+	req := captureRequest{
+		CapKind: src.CapKind, Target: target, SourcePID: src.PID, HasExtraFD: fd != nil,
+		One: one, MaxHeight: 480, FPS: 15, Locale: i18n.Locale(),
+	}
 	if one {
 		req.MaxHeight = 270
 	}

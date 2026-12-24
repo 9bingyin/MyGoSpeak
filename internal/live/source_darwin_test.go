@@ -1,10 +1,36 @@
 package live
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/go-macos/screencapture"
 )
+
+func TestSCKIdleWindow(t *testing.T) {
+	c := sckCapture{windowID: 1}
+	for _, tc := range []struct {
+		status  sckWindowStatus
+		reason  string
+		wantErr error
+	}{
+		{sckWindowStatus{window: screencapture.Window{OnScreen: true}}, "", nil},
+		{sckWindowStatus{window: screencapture.Window{Active: true}}, "", nil},
+		{sckWindowStatus{err: context.DeadlineExceeded}, "", nil},
+		{sckWindowStatus{}, "unavailable", nil},
+		{sckWindowStatus{err: screencapture.ErrNotFound}, "", screencapture.ErrNotFound},
+		{sckWindowStatus{err: screencapture.ErrPermissionDenied}, "", screencapture.ErrPermissionDenied},
+	} {
+		check := make(chan sckWindowStatus, 1)
+		check <- tc.status
+		c.check, c.checkAt = check, time.Now()
+		frame, err := c.idleFrame()
+		if frame.PauseReason != tc.reason || err != tc.wantErr || c.checkAt.IsZero() {
+			t.Fatalf("idle window %+v: reason=%q err=%v next=%v", tc.status, frame.PauseReason, err, c.checkAt)
+		}
+	}
+}
 
 func TestSCKTargetSize(t *testing.T) {
 	content := &screencapture.Content{

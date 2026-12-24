@@ -10222,6 +10222,42 @@ func (msgs Messages) StreamNoViewers() string {
 	return Catalog.Format(msgs.locale, "streamNoViewers", nil)
 }
 
+// StreamPaused says "画面已暂停"
+// in the language the app shows.
+func StreamPaused() string {
+	return Catalog.Say("streamPaused", nil)
+}
+
+// StreamPaused says "画面已暂停"
+// in the language of msgs.
+func (msgs Messages) StreamPaused() string {
+	return Catalog.Format(msgs.locale, "streamPaused", nil)
+}
+
+// StreamPausedGeneric says "共享内容恢复后将自动继续"
+// in the language the app shows.
+func StreamPausedGeneric() string {
+	return Catalog.Say("streamPausedGeneric", nil)
+}
+
+// StreamPausedGeneric says "共享内容恢复后将自动继续"
+// in the language of msgs.
+func (msgs Messages) StreamPausedGeneric() string {
+	return Catalog.Format(msgs.locale, "streamPausedGeneric", nil)
+}
+
+// StreamPausedHint says "共享窗口已最小化，还原后自动恢复"
+// in the language the app shows.
+func StreamPausedHint() string {
+	return Catalog.Say("streamPausedHint", nil)
+}
+
+// StreamPausedHint says "共享窗口已最小化，还原后自动恢复"
+// in the language of msgs.
+func (msgs Messages) StreamPausedHint() string {
+	return Catalog.Format(msgs.locale, "streamPausedHint", nil)
+}
+
 // StreamRTT says "ICE RTT / 平均"
 // in the language the app shows.
 func StreamRTT() string {

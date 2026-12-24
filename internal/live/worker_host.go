@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/native"
 
+	"mygospeak/internal/errutil"
 	"mygospeak/internal/liveengine"
 )
 
@@ -108,7 +109,7 @@ func runWorkerPreviewLoop(payload []byte, in *ipcReader, out *ipcWriter) {
 		}
 	}()
 	for {
-		var req previewOpenReq
+		var req captureRequest
 		err = json.Unmarshal(payload, &req)
 		if err == nil {
 			err = renderPreview(eng, req, out, stop)
@@ -142,19 +143,87 @@ func captureNextInto(cap liveengine.VideoCapture, timeoutMs int, buf **native.Bu
 	return info, err
 }
 
-func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, stop <-chan struct{}) error {
-	cap, err := openCapture(eng, req.CapKind, req.Target, req.HasExtraFD, req.FPS, req.MaxHeight)
-	if err != nil {
-		return err
+const frameTimeout = 5 * time.Second
+
+// Preview and publishing must observe the same window lifetime. Only WGC
+// needs to release and reopen its capture when a window is minimized.
+type captureReader struct {
+	eng          liveengine.Engine
+	req          captureRequest
+	windowCheck  func() (bool, error)
+	cap          liveengine.VideoCapture
+	restoreUntil time.Time
+}
+
+func (r *captureReader) close() error {
+	if r.cap == nil {
+		return nil
 	}
-	defer func() { _ = cap.Close() }()
+	cap := r.cap
+	r.cap = nil
+	return cap.Close()
+}
+
+func (r *captureReader) minimized() (liveengine.CapturedFrameInfo, error) {
+	r.restoreUntil = time.Now().Add(frameTimeout)
+	return liveengine.CapturedFrameInfo{PauseReason: "minimized"}, r.close()
+}
+
+func (r *captureReader) next(timeout int, buf **native.Buffer) (liveengine.CapturedFrameInfo, error) {
+	if r.windowCheck != nil {
+		minimized, err := r.windowCheck()
+		if err != nil {
+			return liveengine.CapturedFrameInfo{}, err
+		}
+		if minimized {
+			return r.minimized()
+		}
+	}
+	if r.cap == nil {
+		req := r.req
+		cap, err := openCapture(r.eng, req.CapKind, req.Target, req.HasExtraFD, req.FPS, req.MaxHeight)
+		if err != nil {
+			// IsIconic can clear before WGC has a usable window size.
+			if time.Now().Before(r.restoreUntil) {
+				return liveengine.CapturedFrameInfo{PauseReason: "minimized"}, nil
+			}
+			return liveengine.CapturedFrameInfo{}, err
+		}
+		r.cap = cap
+		if !r.restoreUntil.IsZero() {
+			r.restoreUntil = time.Now().Add(frameTimeout)
+		}
+	}
+	frame, err := captureNextInto(r.cap, timeout, buf)
+	if err != nil {
+		if r.windowCheck != nil {
+			if minimized, _ := r.windowCheck(); minimized {
+				return r.minimized()
+			}
+		}
+		return frame, err
+	}
+	if frame.Image.HasFrame {
+		r.restoreUntil = time.Time{}
+	} else if !r.restoreUntil.IsZero() && time.Now().After(r.restoreUntil) {
+		return liveengine.CapturedFrameInfo{}, ErrNoCapture
+	}
+	return frame, nil
+}
+
+func renderPreview(eng liveengine.Engine, req captureRequest, out *ipcWriter, stop <-chan struct{}) (result error) {
+	reader := captureReader{eng: eng, req: req, windowCheck: req.windowCheck()}
+	defer func() { result = errutil.Join(result, reader.close()) }()
+	var pool yuvSlotPool
+	var width, height int
+	var pauseReason string
 	deadline := time.Now().Add(4 * time.Second)
 	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.FPS)))
 	defer ticker.Stop()
 	var buf *native.Buffer
 	var readbackErr error
 	for {
-		frame, err := captureNextInto(cap, 80, &buf)
+		frame, err := reader.next(80, &buf)
 		if err != nil {
 			return err
 		}
@@ -172,12 +241,32 @@ func renderPreview(eng liveengine.Engine, req previewOpenReq, out *ipcWriter, st
 			}
 			frame.Image, buf = slot.info, slot.buf
 		}
-		if frame.Image.HasFrame {
+		switch {
+		case frame.PauseReason != "":
+			if req.One {
+				return ErrNoPreview
+			}
+			if frame.PauseReason != pauseReason {
+				pauseReason = frame.PauseReason
+				slot, err := pausedWindowFrame(eng, &pool, req, pauseReason, width, height)
+				if err != nil {
+					return err
+				}
+				err = out.sendYUVInfo(slot.info, slot.buf.Bytes(), 0)
+				slot.release()
+				if err != nil {
+					return err
+				}
+				deadline = time.Time{}
+			}
+		case frame.Image.HasFrame:
+			width, height = frame.Image.Width, frame.Image.Height
+			pauseReason = ""
 			if err = out.sendYUVInfo(frame.Image, buf.Bytes(), 0); err != nil || req.One {
 				return err
 			}
 			deadline = time.Time{}
-		} else if !deadline.IsZero() && time.Now().After(deadline) {
+		case !deadline.IsZero() && time.Now().After(deadline):
 			if readbackErr != nil {
 				return readbackErr
 			}
@@ -326,30 +415,50 @@ func (s *latestSlotSender) close() {
 	})
 }
 
-func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool, frames chan *yuvSlot, stop <-chan struct{}, log func(string, ...any)) error {
+func (in *publishInput) captureFrames(eng liveengine.Engine, req captureRequest, pool *yuvSlotPool, windowCheck func() (bool, error), log func(string, ...any)) (result error) {
 	// WinRT capture and teardown must run in the apartment that opened it.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	cap, err := openCapture(eng, req.CapKind, req.Target, req.HasExtraFD, req.Settings.FPS, req.Settings.Height)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = cap.Close() }()
+	reader := captureReader{eng: eng, req: req, windowCheck: windowCheck}
+	defer func() { result = errutil.Join(result, reader.close()) }()
 	var backend string
-	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.Settings.FPS)))
+	var width, height int
+	const pausedInterval = time.Second / 5
+	ticker := time.NewTicker(time.Second / time.Duration(max(1, req.FPS)))
 	defer ticker.Stop()
 	lastCapture := time.Now()
 	lastReport := lastCapture
 	count := 0
 	var current *yuvSlot
 	defer func() { current.release() }()
-	expectedBytes := max(1, req.Settings.Height*16/9*req.Settings.Height*3/2)
+	expectedBytes := max(1, req.MaxHeight*16/9*req.MaxHeight*3/2)
 	for {
 		slot := pool.get(expectedBytes)
-		f, err := captureNextInto(cap, 1, &slot.buf)
+		f, err := reader.next(1, &slot.buf)
 		if err != nil {
 			slot.release()
 			return err
+		}
+		if current != nil && f.PauseReason == "" && !f.Image.HasFrame {
+			f.PauseReason = current.pauseReason
+		}
+		if f.PauseReason != "" {
+			slot.release()
+			if current == nil || current.pauseReason != f.PauseReason {
+				log("capture source=%s paused: %s", req.CapKind, f.PauseReason)
+				current.release()
+				current, err = pausedWindowFrame(eng, pool, req, f.PauseReason, width, height)
+				if err != nil {
+					return err
+				}
+			}
+			pushLatestSlot(in.frames, current)
+			select {
+			case <-in.stop:
+				return nil
+			case <-time.After(pausedInterval):
+				continue
+			}
 		}
 		now := time.Now()
 		if f.Image.HasFrame {
@@ -359,8 +468,13 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool
 			slot.gpuDeviceID = f.GPUDeviceID
 			slot.sourceWidth = f.SourceWidth
 			slot.sourceHeight = f.SourceHeight
-			if current == nil || current.gpuDeviceID != f.GPUDeviceID {
-				backend, _ = cap.BackendInfo()
+			if current != nil && current.pauseReason != "" {
+				log("capture source=%s resumed", req.CapKind)
+				lastReport, count = now, 0
+			}
+			width, height = f.Image.Width, f.Image.Height
+			if current == nil || current.pauseReason != "" || current.gpuDeviceID != f.GPUDeviceID {
+				backend, _ = reader.cap.BackendInfo()
 			}
 			slot.backend, slot.colorInfo = backend, f.ColorInfo
 			if f.GPUFrameID == 0 {
@@ -374,7 +488,7 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool
 			count++
 		} else {
 			slot.release()
-			if now.Sub(lastCapture) > 5*time.Second {
+			if now.Sub(lastCapture) > frameTimeout {
 				if current == nil {
 					return ErrNoCapture
 				}
@@ -385,14 +499,14 @@ func captureFrames(eng liveengine.Engine, req publishStartReq, pool *yuvSlotPool
 		}
 		// A still desktop still needs a frame when a viewer requests an IDR.
 		if current != nil {
-			pushLatestSlot(frames, current)
+			pushLatestSlot(in.frames, current)
 		}
 		if elapsed := now.Sub(lastReport); elapsed >= 5*time.Second {
-			log("capture backend=%s fresh=%.1ffps target=%d", backend, float64(count)/elapsed.Seconds(), req.Settings.FPS)
+			log("capture backend=%s fresh=%.1ffps target=%d", backend, float64(count)/elapsed.Seconds(), req.FPS)
 			lastReport, count = now, 0
 		}
 		select {
-		case <-stop:
+		case <-in.stop:
 			return nil
 		case <-ticker.C:
 		}

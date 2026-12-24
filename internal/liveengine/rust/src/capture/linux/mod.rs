@@ -148,8 +148,11 @@ impl RawCapture for LinuxCapture {
                 .into_owned();
             return Err(LiveError::Backend(msg));
         }
-        if rc == 0 {
-            return Ok(None);
+        match rc {
+            0 => return Ok(None),
+            2 => return Ok(Some(RawFrame::Paused("unavailable"))),
+            3 => return Ok(Some(RawFrame::Paused("minimized"))),
+            _ => {}
         }
         let mut data = data.ok_or(LiveError::Invalid("missing BGRA capture buffer"))?;
         data.len =

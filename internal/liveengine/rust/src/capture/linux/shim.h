@@ -30,7 +30,9 @@ LeLinuxCapture *le_linux_capture_open(
     size_t err_cap
 );
 
-/* Returns: 1 = frame available, 0 = timeout, -1 = error.
+enum { LE_CAPTURE_PAUSED = 2, LE_CAPTURE_MINIMIZED = 3 };
+
+/* Returns: 1 = frame available, 0 = timeout, -1 = error, or a pause code above.
  * If *out_owned != 0, the caller must free *out_data via le_capture_free_bytes.
  * Otherwise *out_data points to a capture-owned buffer valid until the next call or close. */
 int le_linux_capture_next(

@@ -738,6 +738,23 @@ func (e *testGPUFallback) EncodeI420(_, _ int, _ *native.Buffer, _ int64, force 
 	return liveengine.EncodedBatch{}, nil
 }
 
+func TestPauseKeepsHeadersInSameEncoder(t *testing.T) {
+	enc := &testGPUFallback{}
+	p := publishEncoder{enc: enc, settings: Settings{Codec: H264}, width: 2, height: 2, ready: true, log: t.Logf}
+	p.headers.prepare(H264, []byte{0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2})
+	slot := &yuvSlot{buf: native.NewBuffer(6), info: liveengine.YUVFrameInfo{
+		HasFrame: true, Format: "nv12", Width: 2, Height: 2, YStride: 2, UStride: 2, YLen: 4, ULen: 2,
+	}}
+	for i, reason := range []string{"unavailable", "minimized", ""} {
+		slot.pauseReason = reason
+		enc.forced = false
+		out, err := p.encode(slot, int64(i+1)*33_333, false)
+		if err != nil || !enc.forced || len(out) != 1 || !out[0].Keyframe {
+			t.Fatalf("reason=%q: err=%v forced=%v packets=%v", reason, err, enc.forced, out)
+		}
+	}
+}
+
 func TestGPUInputRecovery(t *testing.T) {
 	for name, enc := range map[string]*testGPUFallback{
 		"unsupported":   {},
@@ -878,6 +895,16 @@ func TestPublishEncoderReopensAfterLastViewerLeaves(t *testing.T) {
 	}
 	if len(packets) == 0 || !packets[0].Keyframe {
 		t.Fatal("expected a decodable keyframe for NV12 input")
+	}
+	for i, reason := range []string{"minimized", ""} {
+		nv12Slot.pauseReason = reason
+		packets, err = enc.encode(nv12Slot, int64(i+2)*33_333, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(packets) == 0 || !packets[0].Keyframe {
+			t.Fatalf("missing keyframe on pause transition: reason=%q", reason)
+		}
 	}
 }
 

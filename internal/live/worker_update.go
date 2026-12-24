@@ -39,11 +39,13 @@ type publishInput struct {
 func (p *workerPublisher) openInput(settings Settings) (*yuvSlot, error) {
 	input := &publishInput{frames: make(chan *yuvSlot, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	p.input = input
-	req := p.req
-	req.Settings = settings
+	req := captureRequest{
+		CapKind: p.req.CapKind, Target: p.req.Target, SourcePID: p.req.SourcePID, HasExtraFD: p.req.HasExtraFD,
+		MaxHeight: settings.Height, FPS: settings.FPS, Locale: p.req.Locale,
+	}
 	go func() {
 		defer close(input.done)
-		input.err = captureFrames(p.eng, req, &p.pool, input.frames, input.stop, p.log)
+		input.err = input.captureFrames(p.eng, req, &p.pool, req.windowCheck(), p.log)
 	}()
 	return input.next(p.stop)
 }

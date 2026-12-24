@@ -2813,6 +2813,18 @@ func TestLiveViewerStackOnlyForPublisher(t *testing.T) {
 			}
 		}
 	}
+	for _, label := range []string{session.config.Peek().Source.Name, "#11", locales.StreamViewers()} {
+		bounds, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("missing %s", label)
+		}
+		tt.ClickAt(bounds.Center())
+		if !w.live.expanded.Peek() {
+			t.Fatalf("clicking %s did not expand the preview", label)
+		}
+		tt.Key(0, ui.KeyEscape)
+		tt.Advance(300 * time.Millisecond)
+	}
 	cfg := *session.config.Peek()
 	cfg.Source.Name = "A"
 	session.config.Set(&cfg)
@@ -3019,16 +3031,26 @@ func TestStreamStatsPanel(t *testing.T) {
 	}
 }
 
-func TestLiveStageFollowsTheme(t *testing.T) {
+func TestLiveStageKeepsBlackCanvasAndThemedControls(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}), nil)
 	watch := w.live.newSession(func() {}, nil)
 	watch.title = "Test"
 	w.live.current.Set(watch)
-	w.live.expanded.Set(true)
 	flush()
 	tt.SetDark(true)
 	for _, mode := range []int{2, 1, 2, 0} {
 		w.themeMode.Set(mode)
+		w.live.expanded.Set(false)
+		flush()
+		tt.Advance(400 * time.Millisecond)
+		preview, ok := tt.Find(locales.LiveStage())
+		if !ok {
+			t.Fatal("missing preview")
+		}
+		if bg := tt.Image().RGBAAt(int(preview.X+12), int(preview.Center().Y)); bg.R != 0 || bg.G != 0 || bg.B != 0 {
+			t.Errorf("mode=%d: preview background=%v", mode, bg)
+		}
+		tt.ClickAt(preview.Center())
 		flush()
 		tt.Advance(400 * time.Millisecond)
 		stage, ok := tt.Find("直播画面")
@@ -3036,6 +3058,20 @@ func TestLiveStageFollowsTheme(t *testing.T) {
 			t.Fatal("missing stage")
 		}
 		img := tt.Image()
+		hint, ok := tt.Find(locales.ConnectingStream())
+		if !ok {
+			t.Fatal("missing connection hint")
+		}
+		var brightest uint8
+		for y := int(hint.Y); y < int(hint.Y+hint.H); y++ {
+			for x := int(hint.X); x < int(hint.X+hint.W); x++ {
+				brightest = max(brightest, img.RGBAAt(x, y).G)
+			}
+		}
+		// On black, neutral text needs at least #757575 for 4.5:1 contrast.
+		if brightest < 0x75 {
+			t.Errorf("mode=%d: connection hint too dim: %d", mode, brightest)
+		}
 		bg := img.RGBAAt(int(stage.X+stage.W/4), int(stage.Y+stage.H/2))
 		full, ok := tt.Find("全屏")
 		if !ok {
@@ -3043,7 +3079,7 @@ func TestLiveStageFollowsTheme(t *testing.T) {
 		}
 		controls := img.RGBAAt(int(full.X+3), int(full.Y+3))
 		dark := mode != 2
-		if (bg.R < 128) != dark || (controls.R < 128) != dark {
+		if bg.R != 0 || bg.G != 0 || bg.B != 0 || (controls.R < 128) != dark {
 			t.Errorf("mode=%d: background=%v controls=%v", mode, bg, controls)
 		}
 	}
@@ -3072,6 +3108,17 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	session.ready.Set(true)
 	w.live.current.Set(session)
 	flush()
+	for _, text := range []string{"", "1\n2\n3\n4\n5"} {
+		if text != "" {
+			w.composer.InsertText(text)
+		}
+		tt.Advance(300 * time.Millisecond)
+		preview, ok := tt.Find(locales.LiveStage())
+		toolbar, found := tt.Find(locales.FormatToolbar())
+		if !ok || !found || preview.Y+preview.H >= toolbar.Y {
+			t.Fatalf("preview %v must stay above composer toolbar %v", preview, toolbar)
+		}
+	}
 	if err := tt.Click("展开画面"); err != nil {
 		t.Fatal(err)
 	}

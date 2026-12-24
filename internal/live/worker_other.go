@@ -18,6 +18,8 @@ func attachWorkerProcess(_ *exec.Cmd) error { return nil }
 
 func initMediaWorkerOS() {}
 
+func (captureRequest) windowCheck() func() (bool, error) { return nil }
+
 type textureLease struct{}
 
 func (*textureLease) retain(*shmRing, *liveengine.YUVFrameInfo) error { return nil }

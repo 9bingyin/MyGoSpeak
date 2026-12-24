@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 
@@ -65,6 +66,7 @@ struct LeLinuxCapture {
     struct spa_video_info_raw pw_format;
     int pw_has_format;
     int pw_closed;
+    int64_t pw_paused_since_us;
     char pw_error[256];
     pthread_mutex_t pw_mu;
     pthread_cond_t pw_cv;
@@ -98,22 +100,29 @@ struct LeLinuxCapture {
 /* ---------------- PipeWire ---------------- */
 
 static void pw_on_state_changed(void *userdata, enum pw_stream_state old, enum pw_stream_state state, const char *error) {
-    (void)old;
     LeLinuxCapture *c = (LeLinuxCapture *)userdata;
+    pthread_mutex_lock(&c->pw_mu);
     if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
-        pthread_mutex_lock(&c->pw_mu);
         if (error && *error) set_cap_err(c->pw_error, sizeof(c->pw_error), error);
         c->pw_closed = 1;
-        pthread_cond_broadcast(&c->pw_cv);
-        pthread_mutex_unlock(&c->pw_mu);
     }
+    if (state == PW_STREAM_STATE_STREAMING && old == PW_STREAM_STATE_PAUSED) {
+        c->pw_seen = c->pw_seq;
+    }
+    c->pw_paused_since_us = state == PW_STREAM_STATE_PAUSED ? now_us() : 0;
+    pthread_cond_broadcast(&c->pw_cv);
+    pthread_mutex_unlock(&c->pw_mu);
 }
 
 static void pw_on_param_changed(void *userdata, uint32_t id, const struct spa_pod *param) {
     LeLinuxCapture *c = (LeLinuxCapture *)userdata;
-    if (!param || id != SPA_PARAM_Format) return;
-    if (spa_format_video_raw_parse(param, &c->pw_format) < 0) return;
-    c->pw_has_format = 1;
+    if (id != SPA_PARAM_Format) return;
+    int valid = param && spa_format_video_raw_parse(param, &c->pw_format) >= 0;
+    pthread_mutex_lock(&c->pw_mu);
+    c->pw_has_format = valid;
+    if (valid && c->pw_paused_since_us) c->pw_paused_since_us = now_us();
+    pthread_mutex_unlock(&c->pw_mu);
+    if (!valid) return;
 
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
@@ -338,6 +347,15 @@ static int open_x11(LeLinuxCapture *c, int is_window, const char *target, char *
             set_cap_err(err_buf, err_cap, "invalid X11 window id");
             return -1;
         }
+        XErrorHandler prev = XSetErrorHandler(x11_err_handler);
+        x11_error_flag = 0;
+        XSelectInput(c->dpy, c->xid, StructureNotifyMask);
+        XSync(c->dpy, False);
+        XSetErrorHandler(prev);
+        if (x11_error_flag) {
+            set_cap_err(err_buf, err_cap, "X11 window closed or unavailable");
+            return -1;
+        }
         snprintf(c->info, sizeof(c->info), "linux-x11-window xid=%lu", (unsigned long)c->xid);
     } else {
         c->xid = DefaultRootWindow(c->dpy);
@@ -353,6 +371,50 @@ static int open_x11(LeLinuxCapture *c, int is_window, const char *target, char *
         snprintf(c->info, sizeof(c->info), "linux-x11-screen %dx%d+%d+%d", c->req_w, c->req_h, c->x_off, c->y_off);
     }
     return 0;
+}
+
+// Unmapped windows can also be on another workspace. Only claim minimization
+// when the window manager supplies both the ICCCM and EWMH hints.
+static int x11_pause_reason(LeLinuxCapture *c) {
+    Display *d = c->dpy;
+    Atom wm = XInternAtom(d, "WM_STATE", True);
+    Atom net = XInternAtom(d, "_NET_WM_STATE", True);
+    Atom hidden = XInternAtom(d, "_NET_WM_STATE_HIDDEN", True);
+    if (!wm || !net || !hidden) return LE_CAPTURE_PAUSED;
+
+    Atom type;
+    int format;
+    unsigned long count, remaining;
+    unsigned char *data = NULL;
+    int rc = XGetWindowProperty(d, c->xid, wm, 0, 1, False, wm, &type, &format, &count, &remaining, &data);
+    int iconic = rc == Success && type == wm && format == 32 && count && *(long *)data == IconicState;
+    XFree(data);
+    if (!iconic) return LE_CAPTURE_PAUSED;
+
+    data = NULL;
+    rc = XGetWindowProperty(d, c->xid, net, 0, INT32_MAX / 4, False, XA_ATOM, &type, &format, &count, &remaining, &data);
+    int reason = LE_CAPTURE_PAUSED;
+    if (rc == Success && type == XA_ATOM && format == 32) {
+        for (unsigned long i = 0; i < count; ++i) {
+            if (((Atom *)data)[i] == hidden) reason = LE_CAPTURE_MINIMIZED;
+        }
+    }
+    XFree(data);
+    return reason;
+}
+
+// Each synchronous X reply queues earlier events. A destroyed XID can
+// already name a different window by the time the next request runs.
+static int x11_window_destroyed(LeLinuxCapture *c) {
+    XEvent event;
+    while (XEventsQueued(c->dpy, QueuedAlready)) {
+        XNextEvent(c->dpy, &event);
+        if (event.type == DestroyNotify && event.xdestroywindow.window == c->xid) {
+            c->xid = None;
+            break;
+        }
+    }
+    return c->xid == None;
 }
 
 static int capture_x11_frame(
@@ -371,15 +433,35 @@ static int capture_x11_frame(
     int x = c->x_off, y = c->y_off, w = c->req_w, h = c->req_h;
     if (c->backend == CAP_X11_WINDOW) {
         XWindowAttributes attr;
-        if (!XGetWindowAttributes(c->dpy, c->xid, &attr) || x11_error_flag || attr.width <= 0 || attr.height <= 0) {
+        if (!c->xid || !XGetWindowAttributes(c->dpy, c->xid, &attr) || x11_window_destroyed(c) ||
+            x11_error_flag || attr.width <= 0 || attr.height <= 0) {
             XSetErrorHandler(prev);
             set_cap_err(err_buf, err_cap, "X11 window closed or unavailable");
             return -1;
+        }
+        if (attr.map_state != IsViewable) {
+            int reason = x11_pause_reason(c);
+            XSetErrorHandler(prev);
+            return reason;
         }
         x = 0; y = 0; w = attr.width; h = attr.height;
     }
 
     XImage *img = XGetImage(c->dpy, c->xid, x, y, (unsigned int)w, (unsigned int)h, AllPlanes, ZPixmap);
+    if (c->backend == CAP_X11_WINDOW && x11_window_destroyed(c)) {
+        XSetErrorHandler(prev);
+        if (img) XDestroyImage(img);
+        set_cap_err(err_buf, err_cap, "X11 window closed or unavailable");
+        return -1;
+    }
+    // Unmapping can race the attributes query above.
+    if (!img && c->backend == CAP_X11_WINDOW) {
+        XWindowAttributes attr;
+        if (XGetWindowAttributes(c->dpy, c->xid, &attr) && attr.map_state != IsViewable) {
+            XSetErrorHandler(prev);
+            return 0;
+        }
+    }
     XSetErrorHandler(prev);
     if (!img || x11_error_flag) {
         if (img) XDestroyImage(img);
@@ -645,7 +727,7 @@ int le_linux_capture_next(
     }
 
     pthread_mutex_lock(&c->pw_mu);
-    while (c->pw_seq == c->pw_seen && !c->pw_closed) {
+    while (c->pw_seq == c->pw_seen && !c->pw_closed && !c->pw_paused_since_us) {
         int r = pthread_cond_timedwait(&c->pw_cv, &c->pw_mu, &ts);
         if (r == ETIMEDOUT) break;
     }
@@ -653,6 +735,14 @@ int le_linux_capture_next(
         set_cap_err(err_buf, err_cap, *c->pw_error ? c->pw_error : "PipeWire stream closed");
         pthread_mutex_unlock(&c->pw_mu);
         return -1;
+    }
+    if (c->pw_paused_since_us) {
+        // Buffer renegotiation also passes through PAUSED. Allow two 5 fps
+        // pause-frame intervals before replacing the last picture.
+        const int64_t grace_us = 400000;
+        int paused = (c->pw_has_format || c->pw_seq) && now_us() - c->pw_paused_since_us >= grace_us;
+        pthread_mutex_unlock(&c->pw_mu);
+        return paused ? LE_CAPTURE_PAUSED : 0;
     }
     if (c->pw_ready < 0 || !c->pw_buf[c->pw_ready] || c->pw_seq == c->pw_seen) {
         pthread_mutex_unlock(&c->pw_mu);

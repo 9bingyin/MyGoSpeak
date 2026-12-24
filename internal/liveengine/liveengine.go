@@ -97,6 +97,7 @@ type YUVFrameInfo struct {
 // can be encoded zero-copy via VideoEncoder.EncodeGPU or read back via Engine.ReadGPUFrame;
 // the caller must release it with Engine.ReleaseGPUFrame when done.
 type CapturedFrameInfo struct {
+	PauseReason  string // "minimized" or "unavailable"; empty for a frame or ordinary idle.
 	Image        YUVFrameInfo
 	SourceWidth  int
 	SourceHeight int

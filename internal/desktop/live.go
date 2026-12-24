@@ -291,14 +291,17 @@ func (w *Window) renderLiveStage() {
 			wake()
 			return false
 		}).Style(
-			s.Position(s.Absolute), s.Right(16), s.Bottom(80), s.Width(320), s.Height(180),
-			s.Overflow(s.Clip), s.Radius(12), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center),
+			s.Position(s.Absolute), s.Right(16), s.Bottom(w.chatOverlayBottom), s.Width(320), s.Height(180),
+			s.Overflow(s.Clip), s.Radius(12), s.Background(s.RGB(0, 0, 0)), s.Align(s.Center), s.Justify(s.Center),
 			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
 		)
 		stage.Children(func() {
-			height := showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
-			ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
-				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
+			var height *ui.Signal[int]
+			ui.Themed(ui.DarkTheme()).Style(
+				s.Background(s.Transparent), s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(5),
+			).Children(func() {
+				height = showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
+				ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
 					ui.Text(locales.StillStreaming()).Style(s.FontWeight(s.Semibold))
 					ui.Text(locales.PreviewPaused()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
@@ -324,7 +327,7 @@ func (w *Window) renderLiveStage() {
 	})
 }
 
-var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: colorContentBg.Alpha(0.94), To: colorContentBg.Alpha(0), Start: 0.55, End: 1, Angle: 180})
+var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: s.RGBA(0, 0, 0, 0.75), To: s.Transparent, Start: 0.55, End: 1, Angle: 180})
 
 const liveTitleGap = 8
 
@@ -422,11 +425,14 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 }
 
 func (w *Window) renderLiveHeader(session *liveSession, large bool, height *ui.Signal[int], collapse func()) {
-	header := ui.Row().Style(
+	header := ui.Themed(ui.DarkTheme()).Style(
+		s.Direction(s.Horizontal), s.Background(s.Transparent),
 		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Padding(8, 12, 24),
 		s.Align(s.Center), s.Gap(8), liveHeaderShade, dockTextMotion(-4),
 	)
-	if large && runtime.GOOS == "windows" {
+	if !large {
+		header.OnClick(func() { w.live.expanded.Set(true) })
+	} else if runtime.GOOS == "windows" {
 		bar := ui.Current().TitleBar()
 		header.DragWindow().Style(s.PaddingRight(func() float32 { return 12 + bar.Get().Right }))
 	}
