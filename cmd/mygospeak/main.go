@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 
@@ -56,7 +57,7 @@ func main() {
 	mygo.App.SetPath(mygo.PathCache, dirs.Cache)
 	mygo.App.SetPath(mygo.PathLogs, logsDir)
 	netimage.SetClient(&http.Client{Transport: netproxy.Default().Transport(), Timeout: 30 * time.Second})
-	mygo.Updater.SetHTTPClient(&http.Client{Transport: netproxy.Default().Transport()})
+	updater.SetHTTPClient(&http.Client{Transport: netproxy.Default().Transport()})
 
 	mygo.App.WhenReady(func() {
 		secrets := keychain{mygo.Secrets}

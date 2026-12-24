@@ -326,11 +326,11 @@ func canvasMatches(cv *ui.Canvas, w, h int) bool {
 	return cw == w && ch == h
 }
 
-func (r *livePictureRenderer) draw(p *ui.Painter, box ui.Rect, bm *ui.Bitmap, frameGen uint64) {
-	if bm == nil {
+func (r *livePictureRenderer) draw(p *ui.Painter, box ui.Rect, pic livePicture, frameGen uint64) {
+	if pic.src == nil {
 		return
 	}
-	srcW, srcH := bm.Size()
+	srcW, srcH := pic.width, pic.height
 	fitted := fitContainRect(box, float32(srcW), float32(srcH))
 	if fitted.W <= 0 || fitted.H <= 0 {
 		return
@@ -344,7 +344,7 @@ func (r *livePictureRenderer) draw(p *ui.Painter, box ui.Rect, bm *ui.Bitmap, fr
 	ratio := min(float32(physW)/float32(srcW), float32(physH)/float32(srcH))
 	// A GPU backend can skip either pass if its driver rejects the shader.
 	// Keep the direct image underneath; a missing pass is transparent.
-	p.Image(bm, box, ui.Contain)
+	p.Image(pic.src, box, ui.Contain)
 	upscale := ratio > liveUpscaleMinRatio && max(physW, physH) <= liveUpscaleMaxSide
 	mildDownscale := physW < srcW && physH < srcH && ratio >= liveDownscaleMinRatio && ratio < liveDownscaleMaxRatio && max(srcW, srcH) <= liveUpscaleMaxSide
 	if (!p.Accelerated() && !r.forceShader) || (!upscale && !mildDownscale) {
@@ -359,7 +359,7 @@ func (r *livePictureRenderer) draw(p *ui.Painter, box ui.Rect, bm *ui.Bitmap, fr
 	sourceChanged := resized || r.srcGen != frameGen
 	if sourceChanged {
 		r.srcCanvas.Draw(p, func(cp *ui.Painter) {
-			cp.Image(bm, ui.Rect{W: float32(srcW), H: float32(srcH)}, ui.FillBox)
+			cp.Image(pic.src, ui.Rect{W: float32(srcW), H: float32(srcH)}, ui.FillBox)
 		})
 		r.srcGen = frameGen
 	}

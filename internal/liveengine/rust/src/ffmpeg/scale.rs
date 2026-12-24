@@ -18,8 +18,17 @@ pub(super) fn yuv_frame_info(f: &LeYuvFrameMeta) -> YUVFrameInfo {
     .to_string();
     YUVFrameInfo {
         has_frame: f.has_frame != 0,
+        shared_handle: f.shared_handle,
+        shared_id: f.shared_id,
         required_bytes: f.required_bytes as i64,
-        format: if f.is_nv12 != 0 { "nv12" } else { "i420" }.to_string(),
+        format: if f.shared_handle != 0 {
+            "bgra"
+        } else if f.is_nv12 != 0 {
+            "nv12"
+        } else {
+            "i420"
+        }
+        .to_string(),
         width: i64::from(f.width),
         height: i64::from(f.height),
         y_stride: i64::from(f.y_stride),

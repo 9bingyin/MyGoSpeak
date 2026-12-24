@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
@@ -57,7 +58,7 @@ func displaySources() ([]Source, error) {
 			Kind:    stream.SourceScreen,
 			Name:    name,
 			CapKind: "sck_display",
-			Target:  strconv.FormatUint(uint64(d.ID), 10),
+			Target:  fmt.Sprintf("%d,%d,%d", d.ID, d.PixelWidth, d.PixelHeight),
 		})
 	}
 	return sources, nil
@@ -83,7 +84,8 @@ func windowSources() ([]Source, error) {
 			Name:    cmp.Or(w.Title, w.AppName),
 			PID:     uint32(w.PID),
 			CapKind: "sck_window",
-			Target:  strconv.FormatUint(uint64(w.ID), 10),
+			// Points are a lower bound on the native pixel size, even on Retina.
+			Target: fmt.Sprintf("%d,%d,%d", w.ID, int(w.Frame.W), int(w.Frame.H)),
 		})
 	}
 	return sources, nil
@@ -105,19 +107,26 @@ type sckCapture struct {
 }
 
 func platformCapture(eng liveengine.Engine, cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
-	id, err := strconv.ParseUint(cfg.Target, 10, 32)
+	var id uint32
+	var width, height int
+	_, err := fmt.Sscanf(cfg.Target, "%d,%d,%d", &id, &width, &height)
 	if err != nil {
 		return nil, err
 	}
 	opts := screencapture.Options{FPS: float64(cfg.FPS), ShowsCursor: true, ScalesToFit: true}
+	// Downscale before copying the borrowed IOSurface into the encoder buffer.
+	if width > 0 && width <= screencapture.MaxDimension && cfg.MaxHeight > 0 && height > cfg.MaxHeight {
+		opts.Width = max(2, (width*cfg.MaxHeight/height+1)&^1)
+		opts.Height = cfg.MaxHeight
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var stream *screencapture.Stream
 	switch cfg.Kind {
 	case "sck_display":
-		stream, err = screencapture.CaptureDisplay(ctx, screencapture.Display{ID: uint32(id)}, opts)
+		stream, err = screencapture.CaptureDisplay(ctx, screencapture.Display{ID: id}, opts)
 	case "sck_window":
-		stream, err = screencapture.CaptureWindow(ctx, screencapture.Window{ID: uint32(id)}, opts)
+		stream, err = screencapture.CaptureWindow(ctx, screencapture.Window{ID: id}, opts)
 	default:
 		return nil, ErrMacCapture
 	}
@@ -135,8 +144,16 @@ func (c *sckCapture) NextFrame(timeoutMs int, dst *native.Buffer) (liveengine.Ca
 	if n == 0 {
 		f, fresh := c.Frame()
 		if !fresh {
-			time.Sleep(time.Duration(timeoutMs) * time.Millisecond)
-			return liveengine.CapturedFrameInfo{}, nil
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+			defer cancel()
+			var err error
+			f, err = c.WaitFrame(ctx)
+			if errors.Is(err, screencapture.ErrNoFrame) {
+				return liveengine.CapturedFrameInfo{}, nil
+			}
+			if err != nil {
+				return liveengine.CapturedFrameInfo{}, err
+			}
 		}
 		c.bgraBuf = growBuffer(c.bgraBuf, len(f.Pix))
 		copy(c.bgraBuf.Bytes(), f.Pix)

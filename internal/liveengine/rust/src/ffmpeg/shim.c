@@ -1045,6 +1045,10 @@ int le_encoder_encode_d3d11_into(
 /* ---------------- Decoder ---------------- */
 
 struct LeDecoder {
+#ifdef LIVEENGINE_OS_WINDOWS
+    LeShare *share;
+    int share_texture;
+#endif
     AVCodecContext *ctx;
     enum AVPixelFormat hw_pix_fmt;
     int require_hw;
@@ -1178,8 +1182,20 @@ LeDecoder *le_decoder_open(
     return dec;
 }
 
+void le_decoder_set_share_texture(LeDecoder *dec, int enabled) {
+#ifdef LIVEENGINE_OS_WINDOWS
+    dec->share_texture = enabled;
+#else
+    (void)dec;
+    (void)enabled;
+#endif
+}
+
 void le_decoder_close(LeDecoder *dec) {
     if (!dec) return;
+#ifdef LIVEENGINE_OS_WINDOWS
+    le_share_close(dec->share);
+#endif
     if (dec->sws) sws_freeContext(dec->sws);
     av_frame_free(&dec->scratch);
     if (dec->frame) av_frame_free(&dec->frame);
@@ -1272,6 +1288,29 @@ static int copy_frame_into_buf(
     return 1;
 }
 
+#ifdef LIVEENGINE_OS_WINDOWS
+static int share_decoded_frame(LeDecoder *dec, int64_t pts_us, LeYuvFrameMeta *out) {
+    const AVFrame *src = dec->frame;
+    if (!dec->share_texture || src->format != AV_PIX_FMT_D3D11 || !src->hw_frames_ctx ||
+        src->crop_left || src->crop_top || src->crop_right || src->crop_bottom ||
+        (src->flags & AV_FRAME_FLAG_INTERLACED) || src->colorspace == AVCOL_SPC_BT2020_CL ||
+        src->color_trc == AVCOL_TRC_SMPTE2084 || src->color_trc == AVCOL_TRC_ARIB_STD_B67)
+        return 0;
+
+    AVHWFramesContext *frames = (AVHWFramesContext *)src->hw_frames_ctx->data;
+    AVD3D11VADeviceContext *dev = frames->device_ctx->hwctx;
+    *out = (LeYuvFrameMeta){
+        .width = src->width, .height = src->height,
+        .matrix = frame_matrix(src), .full_range = src->color_range == AVCOL_RANGE_JPEG,
+        .pts_us = src->pts != AV_NOPTS_VALUE ? src->pts : pts_us,
+    };
+    dev->lock(dev->lock_ctx);
+    int ok = le_share_nv12(&dec->share, src->data[0], (uintptr_t)src->data[1], out);
+    dev->unlock(dev->lock_ctx);
+    return ok;
+}
+#endif
+
 static int decoder_receive_next(
     LeDecoder *dec,
     int64_t pts_us,
@@ -1296,6 +1335,9 @@ static int decoder_receive_next(
     }
     const AVFrame *src = dec->frame;
     if (dec->hw_pix_fmt != AV_PIX_FMT_NONE && dec->frame->format == dec->hw_pix_fmt) {
+#ifdef LIVEENGINE_OS_WINDOWS
+        if (share_decoded_frame(dec, pts_us, out)) return 1;
+#endif
         av_frame_unref(dec->sw_frame);
         ret = av_hwframe_transfer_data(dec->sw_frame, dec->frame, 0);
         if (ret < 0) {

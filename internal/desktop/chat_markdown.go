@@ -277,14 +277,15 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 			markdown.View(restore(md), &markdown.Options{
 				Extensions: chatExtensions, PreserveLineBreaks: true, WrapCode: true,
 				Theme: &markdown.Theme{FontSize: 13, LineHeight: 1.45, BlockSpacing: 0.32},
-				OnLink: func(dest string) {
+				OnLink: func(dest string) bool {
 					if n, ok := strings.CutPrefix(dest, "reveal:"); ok {
 						if i, err := strconv.Atoi(n); err == nil && i > 0 && i <= id {
 							revealed.Add(i)
 						}
-						return
+					} else {
+						openChatLink(dest)
 					}
-					openChatLink(dest)
+					return true
 				},
 			}).Style(s.Width(s.Fill), s.TextAlign(align))
 		}

@@ -30,12 +30,16 @@ use mygo::{
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     Ok(Arc::new(LiveEngine {
         scaler: ffmpeg::Scaler::new()?,
+        #[cfg(target_os = "windows")]
+        preview: std::sync::Mutex::new(Some(ffmpeg::Preview::default())),
         gpu_frames: Arc::new(gpu::GpuFrameStore::new()),
     }))
 }
 
 struct LiveEngine {
     scaler: ffmpeg::Scaler,
+    #[cfg(target_os = "windows")]
+    preview: std::sync::Mutex<Option<ffmpeg::Preview>>,
     gpu_frames: Arc<gpu::GpuFrameStore>,
 }
 
@@ -71,6 +75,11 @@ fn buffer_overlap_includes_partial_aliases_but_not_adjacent_ranges() {
 
 impl Engine for LiveEngine {
     fn close(&self) -> Result<(), Error> {
+        #[cfg(target_os = "windows")]
+        self.preview
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("preview"))?
+            .take();
         Ok(())
     }
 
@@ -132,6 +141,22 @@ impl Engine for LiveEngine {
             target_height,
             dst.bytes_mut(),
         )?)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn share_gpu_frame(&self, gpu_frame_id: i64) -> Result<YUVFrameInfo, Error> {
+        let frame = self.gpu_frames.get(gpu_frame_id)?;
+        let mut guard = self
+            .preview
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("preview"))?;
+        let preview = guard.as_mut().ok_or(LiveError::Closed("engine"))?;
+        Ok(preview.share(&frame))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn share_gpu_frame(&self, _gpu_frame_id: i64) -> Result<YUVFrameInfo, Error> {
+        Ok(YUVFrameInfo::default())
     }
 
     fn read_gpu_frame(&self, gpu_frame_id: i64, mut dst: Buffer) -> Result<YUVFrameInfo, Error> {
@@ -241,6 +266,10 @@ impl VideoEncoder for ffmpeg::Encoder {
 }
 
 impl VideoDecoder for ffmpeg::Decoder {
+    fn set_share_texture(&self, enabled: bool) -> Result<(), Error> {
+        Ok(self.set_share_texture(enabled)?)
+    }
+
     fn close(&self) -> Result<(), Error> {
         Ok(self.close()?)
     }

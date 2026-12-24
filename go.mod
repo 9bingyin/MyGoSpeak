@@ -6,7 +6,7 @@ replace github.com/honeybbq/teamspeak-go => github.com/9bingyin/teamspeak-go v0.
 
 require (
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v1.0.0-beta.14
+	github.com/egoist/mygo v1.0.0-beta.15
 	github.com/go-macos/screencapture v0.2.0
 	github.com/godbus/dbus/v5 v5.2.4
 	github.com/honeybbq/teamspeak-go v1.0.0-beta.28

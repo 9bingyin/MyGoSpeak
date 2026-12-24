@@ -3,18 +3,17 @@ package desktop
 import (
 	"errors"
 	"fmt"
-	"image"
 	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/native"
 	"github.com/egoist/mygo/plugins/glass"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
 	"github.com/honeybbq/teamspeak-go/stream"
 
-	"mygospeak/internal/live"
 	"mygospeak/locales"
 )
 
@@ -132,18 +131,12 @@ func (w *Window) renderLiveBadge(id ts.ClientID) {
 	})
 }
 
-// The UI reads only the newest YUV frame and uploads it directly to MyGo's GPU
-// YUV shader (NV12/I420). An occluded window never queues frames on the main
-// thread, and an inactive publisher pauses preview IPC in the media worker.
+// Only the newest frame reaches the UI. An inactive publisher pauses preview IPC.
 func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 	c := ui.Current()
 	hidden, active := c.WindowHidden(), c.WindowActive()
 	paused := func() bool { return hidden.Get() || local && !active.Get() }
 	height := ui.NewSignal(0)
-	interval := time.Second / 60
-	if local {
-		interval = time.Second / live.PreviewFPS
-	}
 	ui.OnCleanup(func() {
 		d.Paused.Store(true)
 		d.ClearFrames()
@@ -155,24 +148,19 @@ func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 			height.Set(0)
 		}
 	})
-	// The bitmap borrows the YUV planes until the next frame. Drop it on pause too.
+	// Drop borrowed planes and shared textures when the view pauses.
 	ui.Show(func() bool { return !paused() }, func() {
-		bm := ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+		var picture livePicture
 		frameGen := ui.NewSignal(uint64(0))
 		var renderer livePictureRenderer
-		var cancel func()
-		var tick func()
-		tick = func() {
-			if d.UpdateBitmap(bm) {
-				_, h := bm.Size()
-				height.Set(h)
+		unsubscribe := d.OnFrame(c.Post, func() {
+			if d.ConsumeFrame(picture.update) {
+				height.Set(picture.height)
 				frameGen.Set(frameGen.Peek() + 1)
 			}
-			cancel = c.After(interval, tick)
-		}
-		cancel = c.After(0, tick)
+		})
 		ui.OnCleanup(func() {
-			cancel()
+			unsubscribe()
 			renderer.reset()
 		})
 		ui.Show(func() bool { return height.Get() > 0 }, func() {
@@ -182,7 +170,11 @@ func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 				box.Repaint()
 			})
 			box.Draw(func(p *ui.Painter, r ui.Rect) {
-				renderer.draw(p, r, bm, frameGen.Peek())
+				if _, shared := picture.src.(*native.Texture); shared && !p.Accelerated() {
+					d.DisableTextures()
+					return
+				}
+				renderer.draw(p, r, picture, frameGen.Peek())
 			})
 		}, func() { ui.Text(empty).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13)) })
 	})

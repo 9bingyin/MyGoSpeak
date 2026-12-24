@@ -14,6 +14,7 @@ fn shim(source: &str, target_os: &str) -> cc::Build {
 fn main() {
     println!("cargo:rerun-if-changed=src/ffmpeg/shim.h");
     println!("cargo:rerun-if-changed=src/ffmpeg/shim.c");
+    println!("cargo:rerun-if-changed=src/ffmpeg/share_windows.c");
     println!("cargo:rerun-if-changed=src/capture/linux/shim.h");
     println!("cargo:rerun-if-changed=src/capture/linux/shim.c");
     println!("cargo:rerun-if-env-changed=LIVEENGINE_FFMPEG_DIR");
@@ -38,7 +39,9 @@ fn main() {
     }
 
     if target_os == "windows" {
-        ff_build.define("LIVEENGINE_OS_WINDOWS", "1");
+        ff_build
+            .define("LIVEENGINE_OS_WINDOWS", "1")
+            .file("src/ffmpeg/share_windows.c");
     } else if target_os == "linux" {
         ff_build.define("LIVEENGINE_OS_LINUX", "1");
     } else if target_os == "macos" {

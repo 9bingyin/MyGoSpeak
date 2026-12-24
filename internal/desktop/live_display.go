@@ -1,15 +1,32 @@
 package desktop
 
 import (
-	"mygospeak/internal/live"
+	"image"
 
 	"github.com/egoist/mygo/ui"
+
+	"mygospeak/internal/live"
 )
 
 type liveDisplay struct{ *live.Session }
 
-func (d *liveDisplay) UpdateBitmap(bitmap *ui.Bitmap) bool {
-	return d.ConsumeFrame(func(frame *live.Frame) { bitmap.UpdateYUV(yuvImage(frame)) })
+type livePicture struct {
+	src           ui.ImageSource
+	width, height int
+}
+
+func (pic *livePicture) update(frame *live.Frame) {
+	pic.width, pic.height = frame.Width, frame.Height
+	if frame.Texture != nil {
+		pic.src = frame.Texture
+		return
+	}
+	bm, ok := pic.src.(*ui.Bitmap)
+	if !ok {
+		bm = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
+		pic.src = bm
+	}
+	bm.UpdateYUV(yuvImage(frame))
 }
 
 func yuvImage(frame *live.Frame) *ui.YUVImage {

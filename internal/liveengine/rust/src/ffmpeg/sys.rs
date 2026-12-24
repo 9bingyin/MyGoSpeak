@@ -40,6 +40,8 @@ pub(super) struct LeYuvFrameMeta {
     pub(super) matrix: c_int,
     pub(super) full_range: c_int,
     pub(super) pts_us: i64,
+    pub(super) shared_handle: u64,
+    pub(super) shared_id: u64,
 }
 
 unsafe extern "C" {
@@ -133,6 +135,16 @@ unsafe extern "C" {
         err_cap: usize,
     ) -> *mut LeDecoder;
     pub(super) fn le_decoder_close(dec: *mut LeDecoder);
+    pub(super) fn le_decoder_set_share_texture(dec: *mut LeDecoder, enabled: c_int);
+    #[cfg(target_os = "windows")]
+    pub(super) fn le_share_close(share: *mut std::ffi::c_void);
+    #[cfg(target_os = "windows")]
+    pub(super) fn le_share_nv12(
+        cache: *mut *mut std::ffi::c_void,
+        texture: *mut std::ffi::c_void,
+        slice: usize,
+        frame: *mut LeYuvFrameMeta,
+    ) -> c_int;
     pub(super) fn le_decoder_decode_into(
         dec: *mut LeDecoder,
         data: *const u8,

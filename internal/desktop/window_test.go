@@ -2233,9 +2233,9 @@ func TestWindowRedesignedHomeQuickConnectAndDiscordDock(t *testing.T) {
 	flush()
 	// Both bookmarks stay on the home page. Only Beta should also appear in the sidebar.
 	buttons := make(map[string]int)
-	for _, node := range tester.Access().Nodes {
+	for _, node := range tester.AccessAll() {
 		if node.Role == ui.RoleButton {
-			buttons[node.Label]++
+			buttons[node.Name]++
 		}
 	}
 	if buttons["连接 Alpha Guild"] != 1 || buttons["连接 Beta Lounge"] != 2 {

@@ -9,6 +9,8 @@ import (
 	"io"
 	"sync"
 
+	"github.com/egoist/mygo/native"
+
 	"mygospeak/internal/liveengine"
 )
 
@@ -34,6 +36,7 @@ const (
 	msgError
 	msgDone
 	msgProbeReady
+	msgSharedTexture
 )
 
 const maxIPCMessageSize = 64 << 20
@@ -169,7 +172,18 @@ func (iw *ipcWriter) sendYUVInfo(info liveengine.YUVFrameInfo, pixels []byte, se
 	return iw.send(msgYUVFrame, buf[:], pixels[:total])
 }
 
+func (iw *ipcWriter) sendTexture(info liveengine.YUVFrameInfo, seq uint64) error {
+	var buf [32]byte
+	binary.LittleEndian.PutUint64(buf[:], seq)
+	binary.LittleEndian.PutUint64(buf[8:], info.SharedID)
+	binary.LittleEndian.PutUint64(buf[16:], info.SharedHandle)
+	binary.LittleEndian.PutUint32(buf[24:], uint32(info.Width))
+	binary.LittleEndian.PutUint32(buf[28:], uint32(info.Height))
+	return iw.send(msgSharedTexture, buf[:])
+}
+
 type Frame struct {
+	Texture        *native.Texture
 	seq            uint64
 	Format, Matrix string
 	Width, Height  int

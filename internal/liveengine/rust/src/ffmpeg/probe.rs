@@ -121,6 +121,32 @@ mod tests {
     use super::*;
     use crate::{error::LiveError, ffmpeg::Decoder, mygo::VideoDecoderConfig};
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore = "requires D3D11VA H.264 and NV12 to shared BGRA video processing"]
+    fn d3d11va_reuses_texture_until_cpu_fallback() -> Result<(), LiveError> {
+        let decoder = Decoder::open(VideoDecoderConfig {
+            codec: "H264".into(),
+            backend: "h264_d3d11va".into(),
+            share_texture: true,
+        })?;
+        let first = decoder.decode(H264.2, 1, &mut [])?;
+        assert!(first.has_frame && first.shared_handle != 0 && first.shared_id != 0);
+        assert_eq!((first.width, first.height), (256, 144));
+        let next = decoder.decode(H264.2, 2, &mut [])?;
+        assert_eq!(next.shared_handle, first.shared_handle);
+        assert_eq!(next.shared_id, first.shared_id);
+        assert_eq!(next.pts_us, 2);
+
+        decoder.set_share_texture(false)?;
+        let pending = decoder.decode(H264.2, 3, &mut [])?;
+        assert!(!pending.has_frame && pending.required_bytes > 0);
+        let cpu = decoder.drain(&mut vec![0; pending.required_bytes as usize])?;
+        assert!(cpu.has_frame && cpu.shared_handle == 0 && cpu.shared_id == 0);
+        assert_eq!(cpu.pts_us, 3);
+        Ok(())
+    }
+
     #[test]
     fn samples_decode_but_software_output_never_passes_a_hardware_probe() -> Result<(), LiveError> {
         let inv = probe_codecs("");
@@ -136,9 +162,11 @@ mod tests {
                 let decoder = Decoder::open(VideoDecoderConfig {
                     codec: codec.to_string_lossy().into_owned(),
                     backend: backend.clone(),
+                    share_texture: true,
                 })?;
                 let out = decoder.decode(data, 0, &mut dst)?;
                 assert!(out.has_frame, "{backend}");
+                assert_eq!((out.shared_handle, out.shared_id), (0, 0));
                 assert_eq!((out.width, out.height), (256, 144));
                 let name = CString::new(backend).map_err(|_| LiveError::Invalid("backend"))?;
                 // SAFETY: the C strings and keyframe live through the probe.

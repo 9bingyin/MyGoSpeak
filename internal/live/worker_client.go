@@ -66,6 +66,7 @@ func (m *Manager) MediaStats() (active int, peers int64, lastCleanup time.Time) 
 }
 
 type workerProc struct {
+	textures  textureReceiver
 	previewFD uintptr
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser

@@ -61,16 +61,21 @@ type EncodedBatch struct {
 
 // VideoDecoderConfig configures a video decoder instance.
 type VideoDecoderConfig struct {
-	Codec   string
-	Backend string
+	Codec        string
+	Backend      string
+	ShareTexture bool
 }
 
-// YUVFrameInfo describes an NV12 or I420 frame written into a caller-owned native.Buffer.
+// YUVFrameInfo describes a shared BGRA texture or an NV12/I420 frame in a native.Buffer.
+// A nonzero SharedHandle is a borrowed worker-local NT handle until replacement or close.
+// SharedID identifies the texture allocation within the process, not each update.
 // Planes are packed tightly at offsets 0, YLen, and YLen+ULen.
 // When HasFrame is false and RequiredBytes > 0, the caller must grow the output buffer
 // and retry (or call Drain on VideoDecoder).
 type YUVFrameInfo struct {
 	HasFrame      bool
+	SharedHandle  uint64
+	SharedID      uint64
 	RequiredBytes int
 	Format        string
 	Width         int
@@ -152,6 +157,8 @@ type VideoEncoder interface {
 // VideoDecoder decodes Annex-B H.264/HEVC, AV1 OBU, VP8 or VP9 access units into a shared YUV buffer.
 type VideoDecoder interface {
 	io.Closer
+	// SetShareTexture enables or disables shared texture output on subsequent frames.
+	SetShareTexture(enabled bool) error
 	// Decode submits an encoded access unit in src and writes the first decoded frame into dst.
 	Decode(src *native.Buffer, srcLen int, ptsUs int64, dst *native.Buffer) (YUVFrameInfo, error)
 	// Drain writes the next buffered or previously oversized decoded frame into dst.
@@ -185,6 +192,8 @@ type Engine interface {
 	OpenLiveAudio(cfg LiveAudioConfig) (LiveAudio, error)
 	// ConvertBGRAToI420 scales and converts BGRA pixels from src into dst using a cached scaler.
 	ConvertBGRAToI420(width, height, stride int, src *native.Buffer, srcLen int, targetHeight int, dst *native.Buffer) (YUVFrameInfo, error)
+	// ShareGPUFrame returns an empty result if sharing is unavailable. Retry with ReadGPUFrame.
+	ShareGPUFrame(gpuFrameID int64) (YUVFrameInfo, error)
 	// ReadGPUFrame copies a GPU-resident NV12 frame into dst for local preview or CPU fallback.
 	ReadGPUFrame(gpuFrameID int64, dst *native.Buffer) (YUVFrameInfo, error)
 	// ReleaseGPUFrame releases a previously captured GPU-resident frame handle.

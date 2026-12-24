@@ -190,6 +190,8 @@ func openCapture(eng liveengine.Engine, kind, target string, extra bool, fps, he
 }
 
 type latestSlotSender struct {
+	leases      textureLeases
+	shm         *shmRing
 	ch          chan *yuvSlot
 	done        chan struct{}
 	once        sync.Once
@@ -201,20 +203,37 @@ func (s *latestSlotSender) preview(slot *yuvSlot, now time.Time) error {
 	if now.Before(s.nextPreview) {
 		return nil
 	}
-	if err := slot.ensureCPU(); err != nil {
-		return err
-	}
 	const interval = time.Second / PreviewFPS
 	if now.Sub(s.nextPreview) >= interval {
 		s.nextPreview = now
 	}
 	s.nextPreview = s.nextPreview.Add(interval)
+	if slot.gpuFrameID != 0 && !slot.cpuReady && s.shm.shareTexture() {
+		info, err := slot.engine.ShareGPUFrame(slot.gpuFrameID)
+		if err == nil && info.SharedHandle != 0 && s.retainTexture(&info) {
+			// Keep the encoder's NV12 metadata independent of the BGRA preview.
+			pushLatestSlot(s.ch, &yuvSlot{info: info})
+			return nil
+		}
+	}
+	if err := slot.ensureCPU(); err != nil {
+		return err
+	}
 	pushLatestSlot(s.ch, slot)
 	return nil
 }
 
-func newLatestSlotSender(out *ipcWriter, shm *shmRing, notifyShm bool) *latestSlotSender {
+func (s *latestSlotSender) retainTexture(info *liveengine.YUVFrameInfo) bool {
+	if s.leases.retain(s.shm.imported.Load(), info) {
+		return true
+	}
+	s.shm.textures.Store(false)
+	return false
+}
+
+func newLatestSlotSender(out *ipcWriter, shm *shmRing) *latestSlotSender {
 	s := &latestSlotSender{
+		shm:  shm,
 		ch:   make(chan *yuvSlot, 1),
 		done: make(chan struct{}),
 	}
@@ -223,11 +242,13 @@ func newLatestSlotSender(out *ipcWriter, shm *shmRing, notifyShm bool) *latestSl
 		for slot := range s.ch {
 			var err error
 			switch {
+			case shm != nil && slot.info.SharedHandle != 0:
+				err = out.sendTexture(slot.info, shm.sent.Add(1))
 			case shm == nil:
 				err = out.sendYUVInfo(slot.info, slot.buf.Bytes(), 0)
 			case !shm.WriteInfo(slot.info, slot.buf.Bytes()):
 				err = out.sendYUVInfo(slot.info, slot.buf.Bytes(), shm.sent.Load())
-			case notifyShm:
+			default:
 				err = out.send(msgYUVShmNotify)
 			}
 			slot.release()
@@ -262,6 +283,7 @@ func (s *latestSlotSender) close() {
 	s.once.Do(func() {
 		close(s.ch)
 		<-s.done
+		s.leases.close()
 	})
 }
 
@@ -473,7 +495,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		return
 	}
 	defer func() { _ = preview.Close() }()
-	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm, false)
+	previewSender := newLatestSlotSender(newIPCWriter(preview), previewShm)
 	defer previewSender.close()
 
 	sendPreview := func(slot *yuvSlot) {
@@ -602,6 +624,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		}
 	}
 
+	sharing := frameShm.shareTexture()
 	decIdx := 0
 	var dec liveengine.VideoDecoder
 	var lastOutput time.Time
@@ -616,8 +639,9 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			name := req.Decoders[decIdx]
 			decIdx++
 			d, err := eng.OpenVideoDecoder(liveengine.VideoDecoderConfig{
-				Codec:   req.Codec,
-				Backend: name,
+				Codec:        req.Codec,
+				Backend:      name,
+				ShareTexture: sharing,
 			})
 			if err != nil {
 				cause = err
@@ -648,7 +672,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	}
 
 	pool := &yuvSlotPool{}
-	frameSender := newLatestSlotSender(out, frameShm, true)
+	frameSender := newLatestSlotSender(out, frameShm)
 	defer frameSender.close()
 
 	inBuf := native.NewBuffer(256 * 1024)
@@ -666,6 +690,13 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 		pkt, err := decodeWatchPacketPayload(body)
 		if err != nil {
 			continue
+		}
+		if sharing && !frameShm.shareTexture() {
+			if err := dec.SetShareTexture(false); err != nil {
+				out.sendError(err)
+				return
+			}
+			sharing = false
 		}
 		inBuf = growBuffer(inBuf, len(pkt.data))
 		copy(inBuf.Bytes(), pkt.data)
@@ -687,7 +718,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				} else {
 					lastOutput = time.Now()
 					expectedOutBytes = info.YLen + info.ULen + info.VLen
-					if kind == msgWatchPacket {
+					if kind == msgWatchPacket && (info.SharedHandle == 0 || frameSender.retainTexture(&info)) {
 						slot.info = info
 						pushLatestSlot(frameSender.ch, slot)
 						slot.release()

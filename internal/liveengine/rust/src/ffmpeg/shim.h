@@ -34,7 +34,15 @@ typedef struct LeYuvFrameMeta {
     int matrix;     /* 0 = bt601, 1 = bt709, 2 = bt2020 */
     int full_range; /* 0 = limited, 1 = full */
     int64_t pts_us;
+    uint64_t shared_handle;
+    uint64_t shared_id;
 } LeYuvFrameMeta;
+
+#ifdef LIVEENGINE_OS_WINDOWS
+typedef struct LeShare LeShare;
+void le_share_close(LeShare *share);
+int le_share_nv12(LeShare **cache, void *texture, uintptr_t slice, LeYuvFrameMeta *frame);
+#endif
 
 int le_has_encoder(const char *name);
 int le_has_decoder(const char *name);
@@ -147,6 +155,7 @@ LeDecoder *le_decoder_open(
     size_t err_cap
 );
 void le_decoder_close(LeDecoder *dec);
+void le_decoder_set_share_texture(LeDecoder *dec, int enabled);
 
 /* Returns: 1 = frame written into dst, 0 = no frame, 2 = dst too small (out->required_bytes set, call drain), -1 = error */
 int le_decoder_decode_into(

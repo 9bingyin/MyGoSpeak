@@ -219,6 +219,63 @@ func (g *testGPUFrames) ReleaseGPUFrame(int64) error {
 	return nil
 }
 
+func (g *testGPUFrames) ShareGPUFrame(id int64) (liveengine.YUVFrameInfo, error) {
+	return liveengine.YUVFrameInfo{HasFrame: true, Width: 2, Height: 2, SharedID: uint64(id), SharedHandle: uint64(os.Stderr.Fd())}, nil
+}
+
+func TestPreviewTextureFallsBackToSharedYUV(t *testing.T) {
+	reader, err := createShmRing()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.unlink()
+	reader.textures.Store(true)
+	writer, err := openShmRing(reader.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d Session
+	d.attachShm(reader)
+	gpu := &testGPUFrames{}
+	slot := (&yuvSlotPool{}).get(6)
+	defer slot.release()
+	slot.engine, slot.gpuFrameID = gpu, 2
+	slot.info = liveengine.YUVFrameInfo{HasFrame: true, Format: "nv12", YLen: 4, ULen: 2}
+	preview := func(want byte) {
+		t.Helper()
+		var wire bytes.Buffer
+		sender := newLatestSlotSender(newIPCWriter(&wire), writer)
+		err := sender.preview(slot, time.Now())
+		sender.close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		kind, payload, err := newIPCReader(&wire).recv()
+		if err != nil || kind != want {
+			t.Fatalf("preview kind=%d want=%d err=%v", kind, want, err)
+		}
+		if kind == msgSharedTexture {
+			if len(payload) != 32 || gpu.reads != 0 || slot.info.SharedHandle != 0 {
+				t.Fatal("texture preview copied pixels or replaced the encoder input")
+			}
+			return
+		}
+		if err := d.receiveFrame(nil, kind, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	preview(msgSharedTexture)
+	d.DisableTextures()
+	preview(msgYUVShmNotify)
+	if gpu.reads != 1 || !d.ConsumeFrame(func(f *Frame) {
+		if f.Format != "nv12" || f.seq != 2 {
+			t.Fatalf("fallback format=%s seq=%d", f.Format, f.seq)
+		}
+	}) {
+		t.Fatal("missing fallback frame")
+	}
+}
+
 func TestPreviewThrottlesBeforeReadbackAndRetainsFrame(t *testing.T) {
 	engine := &testGPUFrames{}
 	pool := &yuvSlotPool{}
@@ -792,6 +849,42 @@ func TestSlotGrowthDuringResize(t *testing.T) {
 	}
 	if changes > 3 {
 		t.Fatalf("100 small resizes allocated %d buffers", changes)
+	}
+}
+
+func TestFrameNotificationsCoalesceAndExpire(t *testing.T) {
+	var d Session
+	var queue []func()
+	post := func(fn func()) { queue = append(queue, fn) }
+	var seen []int
+	show := func() {
+		d.ConsumeFrame(func(f *Frame) { seen = append(seen, f.Height) })
+	}
+	d.SetPreview(&Frame{Height: 1})
+	stop := d.OnFrame(post, show)
+	for i := range 20 {
+		d.SetPreview(&Frame{Height: i + 2})
+	}
+	if len(queue) != 1 {
+		t.Fatalf("queued %d updates for one burst", len(queue))
+	}
+	queue[0]()
+	if len(seen) != 1 || seen[0] != 21 {
+		t.Fatalf("expected newest frame, got %v", seen)
+	}
+	d.SetPreview(&Frame{Height: 22})
+	stop()
+	defer d.OnFrame(post, show)()
+	if len(queue) != 3 {
+		t.Fatalf("missing remount notification: %d", len(queue))
+	}
+	queue[1]()
+	if len(seen) != 1 {
+		t.Fatal("stale view consumed a frame")
+	}
+	queue[2]()
+	if len(seen) != 2 || seen[1] != 22 {
+		t.Fatalf("remounted view lost pending frame: %v", seen)
 	}
 }
 

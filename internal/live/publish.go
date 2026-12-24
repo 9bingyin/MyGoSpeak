@@ -162,9 +162,7 @@ published:
 			if err != nil {
 				return
 			}
-			if kind == msgYUVFrame && !d.Paused.Load() {
-				d.Debug.failure("preview frame", d.queueFrame(payload))
-			}
+			d.Debug.failure("preview frame", d.receiveFrame(wp, kind, payload))
 		}
 	}()
 	d.Debug.printf("ready backend=%s color=%s %dx%d",

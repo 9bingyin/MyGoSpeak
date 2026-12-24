@@ -1,6 +1,7 @@
 package live
 
 import (
+	"runtime"
 	"sync/atomic"
 )
 
@@ -12,9 +13,38 @@ type Session struct {
 	Paused        atomic.Bool
 	Volume        atomic.Int32
 	shm           atomic.Pointer[shmRing]
+	listener      atomic.Pointer[frameListener]
 	pending       atomic.Pointer[displayFrame]
 	spare         atomic.Pointer[displayFrame]
 	shown         *displayFrame // UI thread only
+}
+
+type frameListener struct {
+	queued atomic.Bool
+	wake   func()
+}
+
+// OnFrame schedules at most one UI update, including frames received before mounting.
+// Register and unsubscribe on the UI thread.
+func (d *Session) OnFrame(post func(func()), show func()) func() {
+	l := &frameListener{}
+	l.wake = func() {
+		post(func() {
+			l.queued.Store(false)
+			if d.listener.Load() == l {
+				show()
+			}
+		})
+	}
+	d.listener.Store(l)
+	d.notifyFrame()
+	return func() { d.listener.CompareAndSwap(l, nil) }
+}
+
+func (d *Session) notifyFrame() {
+	if l := d.listener.Load(); l != nil && l.queued.CompareAndSwap(false, true) {
+		l.wake()
+	}
 }
 
 type displayFrame struct {
@@ -32,7 +62,43 @@ func (d *Session) detachShm(ring *shmRing) {
 }
 
 func (d *Session) SetPreview(img *Frame) {
-	d.pending.Store(&displayFrame{image: img})
+	d.recycle(d.pending.Swap(&displayFrame{image: img}))
+	d.notifyFrame()
+}
+
+func (d *Session) receiveFrame(wp *workerProc, kind byte, payload []byte) error {
+	if d.Paused.Load() {
+		return nil
+	}
+	switch kind {
+	case msgYUVShmNotify:
+		d.notifyFrame()
+	case msgYUVFrame:
+		return d.queueFrame(payload)
+	case msgSharedTexture:
+		ring := d.shm.Load()
+		if !ring.shareTexture() {
+			return nil
+		}
+		frame, err := wp.textures.open(wp.cmd.Process, payload)
+		if err != nil {
+			d.DisableTextures()
+			d.Debug.failure("shared texture", err)
+			return nil
+		}
+		ring.imported.Store(wp.textures.id)
+		runtime.KeepAlive(ring)
+		d.SetPreview(frame)
+	}
+	return nil
+}
+
+// DisableTextures asks the worker to send YUV for the rest of this stream.
+func (d *Session) DisableTextures() {
+	if ring := d.shm.Load(); ring != nil {
+		ring.textures.Store(false)
+		runtime.KeepAlive(ring)
+	}
 }
 
 func (d *Session) queueFrame(payload []byte) error {
@@ -41,6 +107,7 @@ func (d *Session) queueFrame(payload []byte) error {
 		return err
 	}
 	d.recycle(d.pending.Swap(&displayFrame{image: img, payload: payload}))
+	d.notifyFrame()
 	return nil
 }
 

@@ -2,7 +2,7 @@ use super::{
     scale::yuv_frame_info,
     sys::{
         LeDecoder, LeYuvFrameMeta, c_err_string, le_decoder_close, le_decoder_decode_into,
-        le_decoder_drain_into, le_decoder_open,
+        le_decoder_drain_into, le_decoder_open, le_decoder_set_share_texture,
     },
 };
 use crate::{
@@ -51,9 +51,22 @@ impl Decoder {
         if ptr.is_null() {
             return Err(LiveError::Backend(c_err_string(&err_buf)));
         }
+        // SAFETY: the new decoder has not been published yet.
+        unsafe { le_decoder_set_share_texture(ptr, cfg.share_texture.into()) };
         Ok(Self {
             inner: Mutex::new(Some(RawDecoder(ptr))),
         })
+    }
+
+    pub fn set_share_texture(&self, enabled: bool) -> Result<(), LiveError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| LiveError::LockPoisoned("decoder"))?;
+        let raw = guard.as_ref().ok_or(LiveError::Closed("decoder"))?;
+        // SAFETY: serialized with decode, drain and close.
+        unsafe { le_decoder_set_share_texture(raw.0, enabled.into()) };
+        Ok(())
     }
 
     pub fn close(&self) -> Result<(), LiveError> {

@@ -511,15 +511,11 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 				return
 			}
 			switch kind {
-			case msgYUVShmNotify:
+			case msgYUVShmNotify, msgYUVFrame, msgSharedTexture:
 				lastFrameNs.Store(time.Now().UnixNano())
-			case msgYUVFrame:
-				lastFrameNs.Store(time.Now().UnixNano())
-				if !d.Paused.Load() {
-					if err := d.queueFrame(payload); err != nil {
-						workerErr <- err
-						return
-					}
+				if err := d.receiveFrame(wp, kind, payload); err != nil {
+					workerErr <- err
+					return
 				}
 			case msgWatchNeedPLI:
 				sendPLI(true)

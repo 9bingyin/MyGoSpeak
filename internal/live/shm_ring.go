@@ -20,7 +20,7 @@ const (
 // shmRing is a lock-free cross-process triple-buffered YUV frame ring.
 // Memory layout:
 //
-//	[0..64):     ready slot + dirty bit, then frame sequence at offset 8
+//	[0..64):     ready slot + dirty bit, frame sequence at offset 8, texture opt-in at 16, imported ID at 24
 //	[64..):      3 slots of shmSlotCap bytes each:
 //	             [0..64):  frame metadata (YUV header)
 //	             [64..):   tightly packed Y, U, V plane bytes
@@ -35,25 +35,39 @@ type shmRing struct {
 	writeSlot uint32
 	readSlot  uint32
 	sent      *atomic.Uint64 // includes in-flight pipe frames
-	lastShown uint64         // UI thread only
+	textures  *atomic.Bool
+	imported  *atomic.Uint64
+	lastShown uint64 // UI thread only
 	lastBytes atomic.Int64
 }
 
 func newShmRingFromMapping(name string, m *shmMapping, initHeader bool) *shmRing {
 	ready := (*atomic.Uint32)(unsafe.Pointer(&m.data[0]))
+	textures := (*atomic.Bool)(unsafe.Pointer(&m.data[16]))
 	if initHeader {
 		// Producer owns slot 0, shared ready holds slot 1, reader owns slot 2.
 		ready.Store(1)
+		textures.Store(runtime.GOOS == "windows")
 	}
 	return &shmRing{
 		name:      name,
 		mapping:   m,
 		ready:     ready,
 		sent:      (*atomic.Uint64)(unsafe.Pointer(&m.data[8])),
+		textures:  textures,
+		imported:  (*atomic.Uint64)(unsafe.Pointer(&m.data[24])),
 		writer:    !initHeader,
 		writeSlot: 0,
 		readSlot:  2,
 	}
+}
+
+func (r *shmRing) shareTexture() bool {
+	if r == nil {
+		return false
+	}
+	defer runtime.KeepAlive(r)
+	return r.textures.Load()
 }
 
 func (r *shmRing) Name() string {
