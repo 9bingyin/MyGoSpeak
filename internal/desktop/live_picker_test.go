@@ -22,7 +22,9 @@ func TestChangeStreamKeepsSession(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	cfg := &live.Config{Settings: live.Settings{Limit: 4, Codec: live.AV1}.Normalized(), Source: live.Source{Kind: stream.SourceScreen, Name: "Screen A"}, Private: true}
-	session := &liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, publishing: true, config: ui.NewSignal(cfg), changing: ui.NewSignal(false), ready: ui.NewSignal(true), cancel: cancel, change: func(live.Config) error { return nil }}
+	session := w.live.newSession(cancel, cfg)
+	session.ready.Set(true)
+	session.change = func(live.Config) error { return nil }
 	w.live.current.Set(session)
 	flush()
 	for _, label := range []string{locales.StreamSettings(), locales.ChangeStream(), "720p · 30 fps", locales.Apply()} {

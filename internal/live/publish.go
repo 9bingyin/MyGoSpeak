@@ -103,17 +103,28 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		d.Debug.printf("stream=%s ended: %+v", pub.ID(), ev)
 		stop(context.Canceled)
 	})
-	if events.ViewerChanged != nil {
-		defer s.OnViewerJoined(func(ev stream.ViewerEvent) {
-			if ev.Info.ID == pub.ID() {
-				events.ViewerChanged(ev.ClientID, true)
-			}
-		})()
-		defer s.OnViewerLeft(func(ev stream.ViewerEvent) {
-			if ev.Info.ID == pub.ID() {
-				events.ViewerChanged(ev.ClientID, false)
-			}
-		})()
+	var viewerMu sync.Mutex
+	viewers := make(map[ts.ClientID]*stream.ViewerPeer)
+	refreshViewer := func(peer *stream.ViewerPeer) {
+		if events.ViewerChanged == nil {
+			return
+		}
+		viewerMu.Lock()
+		defer viewerMu.Unlock()
+		// Ending a publication closes all its peers before OnEnded is delivered.
+		closed := peer.Closed()
+		if pub.Ended() || ctx.Err() != nil {
+			return
+		}
+		id := peer.ClientID()
+		if !closed {
+			viewers[id] = peer
+			events.ViewerChanged(id, true)
+		} else if viewers[id] == peer {
+			// A late close must not remove a replacement peer for the same client.
+			delete(viewers, id)
+			events.ViewerChanged(id, false)
+		}
 	}
 	slots := make(chan struct{}, max(1, c.Limit))
 	offRequest := pub.OnRequest(func(r *stream.JoinRequest) {
@@ -137,7 +148,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 				deny(locales.NotApproved())
 				return
 			}
-			if err := d.manager.serve(log, request, r, &peerVideo{videoTrack: videoTrack}, audioTrack); err != nil {
+			if err := d.manager.serve(log, request, r, &peerVideo{videoTrack: videoTrack}, audioTrack, refreshViewer); err != nil {
 				log.failure("serve", err)
 				if request.Err() == nil && r.State() == stream.RequestPending {
 					deny(locales.CannotConnect())
@@ -146,6 +157,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		}()
 	})
 	defer func() {
+		stop(nil)
 		timeout, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		d.Debug.failure("stop", pub.Stop(timeout, stream.StopOptions{}))

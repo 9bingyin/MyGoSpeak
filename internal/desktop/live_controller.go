@@ -3,11 +3,11 @@ package desktop
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	ts "github.com/honeybbq/teamspeak-go"
-	tsclient "github.com/honeybbq/teamspeak-go/client"
 	"github.com/honeybbq/teamspeak-go/stream"
 
 	"mygospeak/internal/live"
@@ -51,9 +51,9 @@ type liveSession struct {
 	config     *ui.Signal[*live.Config]
 	change     func(live.Config) error
 	changing   *ui.Signal[bool]
+	viewers    *ui.Signal[[]liveViewer]
 	title      string
 	streamID   stream.ID
-	viewers    map[ts.ClientID]string
 	ready      *ui.Signal[bool]
 }
 
@@ -62,21 +62,42 @@ type watchRequest struct {
 	response chan bool
 }
 
-func (s *liveSession) viewerChanged(fx *soundEffects, view tsclient.ServerView, id ts.ClientID, joined bool) {
-	member, _ := view.Client(id)
+type liveViewer struct {
+	id   ts.ClientID
+	name string
+}
+
+func (l *liveController) newSession(cancel context.CancelFunc, config *live.Config) *liveSession {
+	session := &liveSession{display: liveDisplay{Session: l.manager.NewSession()}, cancel: cancel, ready: ui.NewSignal(false), publishing: config != nil}
+	session.display.Volume.Store(100)
+	if config != nil {
+		session.config = ui.NewSignal(config)
+		session.changing = ui.NewSignal(false)
+		session.viewers = ui.NewSignalFunc([]liveViewer(nil), nil)
+	}
+	return session
+}
+
+func (l *liveController) viewerChanged(session *liveSession, id ts.ClientID, joined bool) {
+	if l.current.Peek() != session || !session.publishing || id == 0 {
+		return
+	}
+	viewers := session.viewers.Peek()
+	i := slices.IndexFunc(viewers, func(v liveViewer) bool { return v.id == id })
+	if joined == (i >= 0) {
+		return
+	}
+	member, _ := l.snapshot().View.Client(id)
 	name := member.Nickname
 	if joined {
-		if s.viewers == nil {
-			s.viewers = make(map[ts.ClientID]string)
-		}
-		s.viewers[id] = name
+		session.viewers.Set(append(slices.Clip(viewers), liveViewer{id, name}))
 	} else {
 		if name == "" {
-			name = s.viewers[id]
+			name = viewers[i].name
 		}
-		delete(s.viewers, id)
+		session.viewers.Set(slices.Delete(slices.Clone(viewers), i, i+1))
 	}
-	fx.event(ternaryString(joined, "stream_user_joined", "stream_user_left"), name)
+	l.sounds.event(ternaryString(joined, "stream_user_joined", "stream_user_left"), name)
 }
 
 func (l *liveController) stop(playSound bool) {
@@ -107,15 +128,13 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 	}
 	l.stop(true)
 	ctx, cancel := context.WithCancel(ctx)
-	session := &liveSession{cancel: cancel, ready: ui.NewSignal(false), publishing: config != nil, title: info.Name, streamID: info.ID}
-	session.display.Session = l.manager.NewSession()
+	session := l.newSession(cancel, config)
 	session.display.Debug = debug
-	session.display.Volume.Store(100)
-	if config != nil {
-		session.config = ui.NewSignal(config)
-		session.changing = ui.NewSignal(false)
-	} else if member, ok := snap.View.Client(info.ClientID); ok {
-		session.title = member.Nickname + " · " + info.Name
+	if config == nil {
+		session.streamID, session.title = info.ID, info.Name
+		if member, ok := snap.View.Client(info.ClientID); ok {
+			session.title = member.Nickname + " · " + info.Name
+		}
 	}
 	l.current.Set(session)
 	l.lastEnded = ""
@@ -137,11 +156,7 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 					})
 				},
 				ViewerChanged: func(id ts.ClientID, joined bool) {
-					l.dispatch(func() {
-						if l.current.Peek() == session {
-							session.viewerChanged(l.sounds, l.snapshot().View, id, joined)
-						}
-					})
+					l.dispatch(func() { l.viewerChanged(session, id, joined) })
 				},
 			})
 		} else {

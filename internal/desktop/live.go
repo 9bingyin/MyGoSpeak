@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -284,7 +286,7 @@ func (w *Window) renderLiveStage() {
 				}).Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill))
 			ui.Show(visible, func() {
 				ui.DynamicOn(expanded.Get, func(large bool) {
-					session.renderLiveHeader(large, height, collapse)
+					w.renderLiveHeader(session, large, height, collapse)
 					w.renderLiveControls(session, large, mic, dragging, menuOpen)
 				})
 			})
@@ -294,7 +296,85 @@ func (w *Window) renderLiveStage() {
 
 var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: colorContentBg.Alpha(0.94), To: colorContentBg.Alpha(0), Start: 0.55, End: 1, Angle: 180})
 
-func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int], collapse func()) {
+const liveTitleGap = 8
+
+var liveTitleStyle = s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+
+func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui.Size]) {
+	c := ui.Current()
+	title := func() string { return session.config.Get().Source.Name }
+	ui.Text(title).TooltipTruncated().Style(liveTitleStyle)
+
+	viewers := session.viewers
+	const diameter, step, padding = 24, 17, 5
+	badgeStyle := s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.SingleLine(true))
+	badge := func(n int) string { return "+" + strconv.Itoa(n) }
+	badgeWidth := func(n int) float32 { return max(diameter, c.ShapeText(badge(n), badgeStyle, 0).Width+2*padding) }
+	titleWidth := ui.NewMemo(func() float32 { return c.ShapeText(title(), liveTitleStyle, 0).Width })
+	visible := ui.NewMemo(func() int {
+		n := len(viewers.Get())
+		width := available.Get().Width - liveTitleGap
+		if n == 0 || width < diameter {
+			return 0
+		}
+		// Keep an overlapping pair and the overflow count visible even for long titles.
+		minimum := float32(diameter + min(n-1, 1)*step)
+		if n > 2 {
+			minimum = 2*step + badgeWidth(n-2)
+		}
+		space := min(width, max(minimum, width-titleWidth.Get()))
+		if diameter+float32(n-1)*step <= space {
+			return n
+		}
+		count := max(0, int((space-diameter)/step))
+		for count > 0 && float32(count)*step+badgeWidth(n-count) > space {
+			count--
+		}
+		return count
+	})
+	name := func(v liveViewer) string {
+		if m, ok := w.serverView.Get().Client(v.id); ok && m.Nickname != "" {
+			return m.Nickname
+		}
+		if v.name != "" {
+			return v.name
+		}
+		return fmt.Sprintf("#%d", v.id)
+	}
+	ui.Show(func() bool {
+		n := len(viewers.Get())
+		return visible.Get() > 0 || n > 0 && badgeWidth(n)+liveTitleGap <= available.Get().Width
+	}, func() {
+		chip := s.Of(
+			s.MinWidth(diameter), s.Height(diameter), s.MarginLeft(step-diameter), s.Radius(diameter/2),
+			s.Background(colorElevatedBg), s.Align(s.Center), s.Justify(s.Center),
+		)
+		ui.Row().Style(s.Align(s.Center), s.NoShrink(true), s.PaddingLeft(diameter-step)).Children(func() {
+			ui.For(func() []liveViewer { return viewers.Get()[:visible.Get()] }, func(v liveViewer) ts.ClientID { return v.id }, func(v liveViewer) {
+				nickname := func() string { return name(v) }
+				ui.Box().Label(nickname).Tooltip(nickname).Style(chip).Children(func() {
+					w.renderAvatar(diameter-4, func() avatarSource {
+						member, _ := w.serverView.Get().Client(v.id)
+						return memberAvatar(member)
+					})
+				})
+			})
+			ui.Show(func() bool { return visible.Get() < len(viewers.Get()) }, func() {
+				ui.Box().Style(chip, s.Padding(0, padding)).Tooltip(func() string {
+					var names []string
+					for _, v := range viewers.Get()[visible.Get():] {
+						names = append(names, name(v))
+					}
+					return strings.Join(names, ", ")
+				}).Children(func() {
+					ui.Text(func() string { return badge(len(viewers.Get()) - visible.Get()) }).Style(badgeStyle)
+				})
+			})
+		})
+	})
+}
+
+func (w *Window) renderLiveHeader(session *liveSession, large bool, height *ui.Signal[int], collapse func()) {
 	header := ui.Row().Style(
 		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Padding(8, 12, 24),
 		s.Align(s.Center), s.Gap(8), liveHeaderShade, dockTextMotion(-4),
@@ -307,12 +387,12 @@ func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int],
 		if large {
 			viewerButton(locales.BackToChat(), iconChevronLeft, collapse)
 		}
-		ui.Text(func() string {
-			if session.publishing {
-				return session.config.Get().Source.Name
-			}
-			return session.title
-		}).TooltipTruncated().Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+		if session.publishing {
+			main := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Basis(0), s.Align(s.Center), s.Gap(liveTitleGap))
+			main.Children(func() { w.renderPublishTitle(session, main.Size()) })
+		} else {
+			ui.Text(session.title).TooltipTruncated().Style(liveTitleStyle)
+		}
 		ui.Row().Style(s.NoShrink(true), s.Radius(5), s.Overflow(s.Clip), s.FontWeight(s.Semibold), s.FontSize(12)).Children(func() {
 			ui.Show(func() bool { return height.Get() > 0 }, func() {
 				ui.Text(func() string {

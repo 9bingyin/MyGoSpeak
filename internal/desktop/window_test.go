@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2712,6 +2713,68 @@ func TestLiveDecoderPreferencesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLiveViewerStackOnlyForPublisher(t *testing.T) {
+	ids := []ts.ClientID{11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}
+	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)
+	session := w.live.newSession(func() {}, &live.Config{Settings: live.Settings{}.Normalized(), Source: live.Source{Name: "BLUE ANTHEM - 青嵐総合芸術院 - Sonora"}})
+	session.ready.Set(true)
+	w.live.current.Set(session)
+	for _, id := range ids {
+		w.live.viewerChanged(session, id, true)
+	}
+	w.live.viewerChanged(session, 11, true)
+	flush()
+	tt.Advance(350 * time.Millisecond)
+	first, ok := tt.Find("#11")
+	second, ok2 := tt.Find("#12")
+	if !ok || !ok2 || second.X <= first.X || second.X >= first.X+first.W {
+		t.Fatalf("expected overlapping viewer avatars: %v %v", first, second)
+	}
+	hidden := 0
+	for _, id := range ids {
+		if _, ok := tt.Find("#" + strconv.Itoa(int(id))); !ok {
+			hidden++
+		}
+	}
+	if hidden == 0 || !tt.HasExactText("+"+strconv.Itoa(hidden)) {
+		t.Fatalf("missing overflow badge for %d viewers", hidden)
+	}
+	cfg := *session.config.Peek()
+	cfg.Source.Name = "A"
+	session.config.Set(&cfg)
+	flush()
+	if _, ok := tt.Find("#20"); !ok {
+		t.Fatal("short title left space for more viewers")
+	}
+	for _, id := range ids[1:] {
+		w.live.viewerChanged(session, id, false)
+	}
+	flush()
+	if _, ok := tt.Find("#12"); ok {
+		t.Fatal("stale viewer")
+	}
+	if _, ok := tt.Find("#11"); !ok {
+		t.Fatal("missing remaining viewer")
+	}
+	w.live.stop(false)
+	watch := w.live.newSession(func() {}, nil)
+	watch.title = "Other stream"
+	w.live.current.Set(watch)
+	w.live.viewerChanged(session, 12, true)
+	w.live.viewerChanged(watch, 13, true)
+	flush()
+	tt.Advance(350 * time.Millisecond)
+	if !tt.HasExactText(watch.title) {
+		t.Fatal("missing watched stream title")
+	}
+	for _, label := range []string{"#11", "#12", "#13"} {
+		if _, ok := tt.Find(label); ok {
+			t.Fatalf("viewer %s shown while watching", label)
+		}
+	}
+}
+
 func TestLiveStageFollowsTheme(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}), nil)
 	w.live.current.Set(&liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, title: "Test", cancel: func() {}, ready: ui.NewSignal(true)})
@@ -2759,7 +2822,8 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	w.applySnapshot(snap)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	session := &liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, publishing: true, config: ui.NewSignal(&live.Config{Settings: live.Settings{}.Normalized()}), changing: ui.NewSignal(false), cancel: cancel, ready: ui.NewSignal(true)}
+	session := w.live.newSession(cancel, &live.Config{Settings: live.Settings{}.Normalized()})
+	session.ready.Set(true)
 	w.live.current.Set(session)
 	flush()
 	if err := tt.Click("展开画面"); err != nil {

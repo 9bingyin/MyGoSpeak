@@ -277,7 +277,7 @@ func (log DebugLog) offer(pc *webrtc.PeerConnection, video *peerVideo, audio *we
 	return pc.CreateOffer(nil)
 }
 
-func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP) error {
+func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinRequest, video *peerVideo, audio *webrtc.TrackLocalStaticRTP, refreshViewer func(*stream.ViewerPeer)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	pc, err := log.connection(video.codecs)
@@ -299,6 +299,8 @@ func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinReque
 		return err
 	}
 	log.printf("offer accepted by server")
+	refreshViewer(peer)
+	defer refreshViewer(peer)
 	defer log.closePeer(peer.Peer)
 	return m.signal(log, ctx, pc, peer.Peer, local)
 }
