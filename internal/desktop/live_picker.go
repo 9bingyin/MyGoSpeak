@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"maps"
+	"math"
 	"runtime"
 	"slices"
 
@@ -17,10 +19,12 @@ import (
 )
 
 type sourcePicker struct {
+	editing             *liveSession
 	tab                 *ui.Signal[int]
 	selected            *ui.Signal[*live.Source]
 	configure, starting *ui.Signal[bool]
 	settings            live.Settings
+	audio               *audioDraft
 	release             func()
 	previewDone         <-chan struct{}
 }
@@ -31,6 +35,14 @@ func newSourcePicker(camera bool, settings live.Settings) *sourcePicker {
 		tab = 2
 	}
 	return &sourcePicker{tab: ui.NewSignal(tab), selected: ui.NewSignal[*live.Source](nil), configure: ui.NewSignal(false), starting: ui.NewSignal(false), settings: settings}
+}
+
+func (p *sourcePicker) currentSource(src *live.Source) bool {
+	if p.editing == nil {
+		return false
+	}
+	current := &p.editing.config.Peek().Source
+	return src == current || src.SameDevice(*current)
 }
 
 func (p *sourcePicker) clear() {
@@ -51,6 +63,9 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 		ui.Text(func() string {
 			if p.configure.Get() {
+				if p.editing != nil {
+					return locales.ChangeStream()
+				}
 				return locales.StreamSettings()
 			}
 			return locales.SelectSource()
@@ -58,10 +73,15 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 		ui.Spacer()
 		ui.ButtonBase().Label(locales.CloseStreamSettings()).OnClick(func() { w.live.picker.Set(nil) }).Children(func() { ui.Icon(iconClose).Style(s.FontSize(18)) })
 	})
-	ui.Box().Style(s.AlignSelf(s.Center), s.Width(288), s.Height(162), s.Radius(10), s.Overflow(s.Clip), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+	ui.Box().Style(s.AlignSelf(s.Center), s.Width(288), s.Height(162), s.Radius(10), s.Overflow(s.Clip), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 		ui.DynamicOn(p.selected.Get, func(src *live.Source) {
 			if src == nil {
-				ui.Text(locales.PreviewHint()).Style(s.FontSize(13), s.TextColor(s.Hex("#b8baca")))
+				ui.Text(locales.PreviewHint()).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+				return
+			}
+			if p.currentSource(src) {
+				ui.Text(locales.Live()).Style(s.FontWeight(s.Semibold))
+				ui.Text(src.Name).Style(s.SingleLine(true), s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 				return
 			}
 			display := liveDisplay{Session: w.live.manager.NewSession()}
@@ -159,7 +179,10 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 						})
 					}()
 				}
-				card := ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool { return p.selected.Get() == src || src.Pick != nil && p.selected.Get() != nil }, s.BorderColor(s.Palette.Accent))).Children(func() {
+				card := ui.ButtonBase().Label(src.Name).Disabled(func() bool { return choosing.Get() || src.Minimized }).OnClick(choose).Style(s.Width(s.Fill), s.MinWidth(0), s.Height(148), s.Overflow(s.Clip), s.Radius(10), s.Background(colorRowSelectFill), s.Align(s.Center), s.Justify(s.Center), s.BorderWidth(2), s.BorderColor(colorHairline), s.Hover(s.Background(colorActiveChannelFill)), s.When(func() bool {
+					selected := p.selected.Get()
+					return selected != nil && (selected == src || src.Pick != nil || src.SameDevice(*selected))
+				}, s.BorderColor(s.Palette.Accent))).Children(func() {
 					ui.Show(func() bool { return preview.Get() != nil }, func() { ui.Image(preview.Peek()).Fit(ui.Contain).Style(s.Width(s.Fill), s.Height(s.Fill)) }, func() {
 						if src.Minimized {
 							ui.Text(locales.Minimized())
@@ -169,7 +192,7 @@ func (w *Window) renderSources(p *sourcePicker, kind stream.Source) {
 							ui.Icon(iconShareScreen).Style(s.FontSize(30))
 						}
 					})
-					ui.Text(src.Name).Style(s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(7), s.Padding(5, 8), s.Radius(6), s.SingleLine(true), s.Background(s.RGBA(0, 0, 0, 0.75)), s.TextColor(s.Hex("#ffffff")), s.FontSize(12))
+					ui.Text(src.Name).Style(s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(7), s.Padding(5, 8), s.Radius(6), s.SingleLine(true), s.Background(colorElevatedBg.Alpha(0.93)), s.TextColor(s.Palette.Text), s.FontSize(12))
 				})
 				if kind != stream.SourceCamera && !src.Minimized && src.Pick == nil {
 					w.loadThumbnail(ctx, thumbnails, card, src, preview)
@@ -256,7 +279,18 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 	audio := ui.NewSignal(max(0, slices.Index(live.AudioBitrates, settings.AudioKbps)))
 	limit := ui.NewSignal(float64(settings.Limit))
 	advanced := ui.NewSignal(false)
-	privacy := ui.NewSignal(0)
+	access := 0
+	var initial *live.AudioMix
+	back, apply := locales.Back(), locales.StartStream()
+	if p.editing != nil {
+		c := p.editing.config.Peek()
+		initial = &c.Audio
+		back, apply = locales.ChangeSource(), locales.Apply()
+		if c.Private {
+			access = 1
+		}
+	}
+	privacy := ui.NewSignal(access)
 	preset := ui.NewSignal(-1)
 	ui.Watch(func() int {
 		for i, v := range live.Presets {
@@ -266,7 +300,19 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 		}
 		return -1
 	}, func(index, _ int) { preset.Set(index) })
-	var getAudio func() (live.AudioMix, error)
+	if p.audio == nil {
+		p.audio = newAudioDraft(src.Kind, initial)
+	}
+	save := func() {
+		settings.Codec = live.PublishCodecs[codec.Peek()]
+		settings.Height = live.Heights[height.Peek()]
+		settings.FPS = live.FrameRates[fps.Peek()]
+		settings.Kbps = int(kbps.Peek())
+		settings.AudioKbps = live.AudioBitrates[audio.Peek()]
+		settings.Limit = int(limit.Peek())
+
+		p.settings = settings
+	}
 	ui.ScrollView().Style(s.Width(s.Fill), s.MinHeight(0), s.Grow(1)).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(0, 12, 8, 0), panelMotion).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
@@ -301,11 +347,15 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					})
 				}
 			})
-			getAudio = renderLiveAudio(src.Kind, func(ctx context.Context) ([]live.AudioApp, error) {
+			p.audio.render(func(ctx context.Context) ([]live.AudioApp, error) {
 				return w.live.manager.AudioApps(ctx, src)
 			})
 			liveRow(locales.Access(), func() {
-				liveChoice(privacy, locales.Access(), [2]string{locales.Public(), locales.Approval()}, [2]*ui.SVG{iconGlobe, iconLock})
+				if p.editing != nil {
+					ui.Text(ternaryString(privacy.Peek() == 1, locales.Approval(), locales.Public()))
+				} else {
+					liveChoice(privacy, locales.Access(), [2]string{locales.Public(), locales.Approval()}, [2]*ui.SVG{iconGlobe, iconLock})
+				}
 			})
 			ui.Divider()
 			details := ui.CollapsibleBase(advanced)
@@ -323,7 +373,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					s.Width(s.Fill), s.Gap(10), s.Padding(12), s.Background(colorRowHoverSoft), s.Radius(10),
 					ui.Animate(&ui.Transition{Animation: quickMotion}), s.Enter(s.Collapse(true)), s.Exit(s.Collapse(true)),
 				)
-				liveRow(locales.Codec(), func() { ui.Segmented(codec, "H.264", "HEVC", "AV1") })
+				liveRow(locales.Codec(), func() { ui.Segmented(codec, "H.264", "HEVC", "AV1").Disabled(p.editing != nil) })
 				liveRow(locales.Resolution(), func() { ui.Segmented(height, heightLabels...) })
 				liveRow(locales.FrameRate(), func() { ui.Segmented(fps, streamLabels(live.FrameRates)...) })
 				liveRow(locales.VideoKbps(), func() {
@@ -332,7 +382,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 				liveRow(locales.AudioKbps(), func() { ui.Segmented(audio, streamLabels(live.AudioBitrates)...) })
 				liveRow(locales.ViewerLimit(), func() {
 					ui.Show(func() bool { return limit.Get() == 0 }, func() { ui.Badge(locales.Unlimited()) })
-					ui.NumberInput(limit, 0, 65535, 1).Label(locales.ViewerLimit()).Tooltip(locales.ZeroUnlimited())
+					ui.NumberInput(limit, 0, 65535, 1).Label(locales.ViewerLimit()).Tooltip(locales.ZeroUnlimited()).Disabled(p.editing != nil)
 				})
 				liveRow(locales.ConnectionMode(), func() {
 					ui.Row().Tooltip(locales.DirectHint()).Style(
@@ -346,22 +396,31 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 		})
 	})
 	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(12)).Children(func() {
-		ui.Button(locales.Back()).Disabled(p.starting).OnClick(func() { p.configure.Set(false) })
+		ui.Button(back).Disabled(p.starting).OnClick(func() {
+			if p.editing != nil {
+				save()
+			} else {
+				p.audio = nil
+			}
+			p.configure.Set(false)
+		})
 		ui.Text(src.Name).Style(s.MinWidth(0), s.SingleLine(true), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		ui.Spacer()
-		ui.PrimaryButton(locales.StartStream()).Disabled(p.starting).OnClick(func() {
-			mix, err := getAudio()
+		ui.PrimaryButton(apply).Disabled(p.starting).OnClick(func() {
+			mix, err := p.audio.mix()
 			if err != nil {
 				w.notifyError(locales.CannotShareAudio(), err)
 				return
 			}
-			settings.Codec = live.PublishCodecs[codec.Peek()]
-			settings.Height = live.Heights[height.Peek()]
-			settings.FPS = live.FrameRates[fps.Peek()]
-			settings.Kbps = int(kbps.Peek())
-			settings.AudioKbps = live.AudioBitrates[audio.Peek()]
-			settings.Limit = int(limit.Peek())
+			save()
 			config := live.Config{Settings: settings, Source: src, Private: privacy.Peek() == 1, Audio: mix}
+			if p.editing != nil {
+				current := p.editing.config.Peek()
+				if p.currentSource(p.selected.Peek()) && settings == current.Settings && mix.Equal(current.Audio) {
+					w.live.picker.Set(nil)
+					return
+				}
+			}
 			p.starting.Set(true)
 			done := p.previewDone
 			go func() {
@@ -372,14 +431,15 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 					if w.live.picker.Peek() != p {
 						return
 					}
-					release := p.release
-					if release == nil {
-						release = func() {}
-					}
+					config.Release = p.release
 					p.release = nil
-					w.live.settings.Set(settings)
 					w.live.picker.Set(nil)
-					w.beginLive(&config, stream.Info{}, release)
+					if p.editing != nil {
+						w.live.changeStream(p.editing, config)
+						return
+					}
+					w.live.settings.Set(settings)
+					w.beginLive(&config, stream.Info{})
 				})
 			}()
 		})
@@ -397,15 +457,46 @@ func liveGain(label string, db *ui.Signal[float64]) {
 	ui.StepSlider(db, muteDB, 12, 1).Label(label).Style(s.Width(130))
 }
 
-func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.AudioApp, error)) func() (live.AudioMix, error) {
-	enabled := ui.NewSignal(true)
+type audioDraft struct {
+	enabled *ui.Signal[bool]
+	mode    *ui.Signal[int]
+	master  *ui.Signal[float64]
+	apps    map[string]audioSource
+	edited  bool
+}
+
+func liveGainDB(gain float64) float64 {
+	if gain <= 0 {
+		return muteDB
+	}
+	return math.Round(20 * math.Log10(gain))
+}
+
+func newAudioDraft(kind stream.Source, initial *live.AudioMix) *audioDraft {
+	enabled := ui.NewSignal(initial == nil || initial.Enabled())
+	allApps := kind == stream.SourceScreen
+	gain := 0.0
+	if initial != nil && initial.Enabled() {
+		allApps = initial.System || initial.Dynamic
+		gain = liveGainDB(initial.Volume)
+	}
 	initialMode := 0
-	if kind == stream.SourceScreen {
+	if allApps {
 		initialMode = 1
 	}
 	mode := ui.NewSignal(initialMode)
-	master := ui.NewSignal(0.0)
-	var apps []audioSource
+	master := ui.NewSignal(gain)
+	d := &audioDraft{enabled: enabled, mode: mode, master: master, apps: make(map[string]audioSource), edited: initial != nil && initial.Enabled()}
+	if d.edited {
+		for i, id := range initial.IDs {
+			d.apps[id] = audioSource{selected: ui.NewSignal(!initial.Dynamic), db: ui.NewSignal(liveGainDB(initial.Gains[i]))}
+		}
+	}
+	return d
+}
+
+func (d *audioDraft) render(fetch func(context.Context) ([]live.AudioApp, error)) {
+	enabled, mode, master := d.enabled, d.mode, d.master
 	liveRow(locales.ApplicationAudio(), func() {
 		ui.Show(enabled, func() {
 			liveChoice(mode, locales.AudioSource(), [2]string{locales.SelectedApps(), locales.AllApps()}, [2]*ui.SVG{iconMusic, iconVolume})
@@ -420,32 +511,26 @@ func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.Aud
 			liveRow(locales.MasterGain(), func() { liveGain(locales.StreamMaster(), master) })
 		})
 		var refresh func()
-		var previous map[string]audioSource
-		var revision uint64
-		edited := false
-		refresh = loadLiveOptions(locales.FindingApps(), errorText, fetch, func(list []live.AudioApp) {
-			revision++
-			current := revision
-			ui.OnCleanup(func() {
-				if revision == current {
-					apps = nil
-				}
-			})
+		showApps := func(list []live.AudioApp) {
 			rows := make([]audioSource, 0, len(list))
-			byID := make(map[string]audioSource, len(list))
+			if !d.edited {
+				for id, row := range d.apps {
+					row.selected = ui.NewSignal(false)
+					d.apps[id] = row
+				}
+			}
 			for _, app := range list {
-				row, found := previous[app.ID]
+				row, found := d.apps[app.ID]
 				row.app = app
 				if !found {
 					row.db = ui.NewSignal(0.0)
 				}
-				if !found || !edited {
-					row.selected = ui.NewSignal(app.Recommended && !edited)
+				if !found || !d.edited {
+					row.selected = ui.NewSignal(app.Recommended && !d.edited)
 				}
-				byID[app.ID] = row
+				d.apps[app.ID] = row
 				rows = append(rows, row)
 			}
-			apps, previous = rows, byID
 			ui.Show(func() bool { return mode.Get() == 0 }, func() {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 					ui.Show(func() bool {
@@ -470,7 +555,7 @@ func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.Aud
 								s.Hover(s.Background(colorRowSelectFill)),
 							).Children(func() {
 								ui.Show(func() bool { return mode.Get() == 0 }, func() {
-									ui.Checkbox(row.selected, row.app.Name).OnChange(func() { edited = true }).Style(s.FontSize(13), s.Width(0), s.Grow(1), s.Overflow(s.Clip))
+									ui.Checkbox(row.selected, row.app.Name).OnChange(func() { d.edited = true }).Style(s.FontSize(13), s.Width(0), s.Grow(1), s.Overflow(s.Clip))
 								}, func() {
 									ui.Text(row.app.Name).Style(s.SingleLine(true), s.MinWidth(0), s.Grow(1), s.FontSize(13))
 								})
@@ -480,27 +565,30 @@ func renderLiveAudio(kind stream.Source, fetch func(context.Context) ([]live.Aud
 					})
 				})
 			})
-		})
+		}
+		ui.Show(enabled, func() { refresh = loadLiveOptions(locales.FindingApps(), errorText, fetch, showApps) })
 	})
-	return func() (live.AudioMix, error) {
-		if !enabled.Peek() {
-			return live.AudioMix{}, nil
-		}
-		all := mode.Peek() == 1
-		mix := live.AudioMix{Volume: linearGain(master.Peek()), System: all && runtime.GOOS == "windows"}
-		if mix.System {
-			return mix, nil
-		}
-		mix.Dynamic = all
-		for _, row := range apps {
-			if all || row.selected.Peek() {
-				mix.IDs = append(mix.IDs, row.app.ID)
-				mix.Gains = append(mix.Gains, linearGain(row.db.Peek()))
-			}
-		}
-		if !mix.Enabled() {
-			return mix, errors.New(locales.SelectAudioApps())
-		}
+}
+
+func (d *audioDraft) mix() (live.AudioMix, error) {
+	if !d.enabled.Peek() {
+		return live.AudioMix{}, nil
+	}
+	all := d.mode.Peek() == 1
+	mix := live.AudioMix{Volume: linearGain(d.master.Peek()), System: all && runtime.GOOS == "windows"}
+	if mix.System {
 		return mix, nil
 	}
+	mix.Dynamic = all
+	for _, id := range slices.Sorted(maps.Keys(d.apps)) {
+		row := d.apps[id]
+		if all || row.selected.Peek() {
+			mix.IDs = append(mix.IDs, id)
+			mix.Gains = append(mix.Gains, linearGain(row.db.Peek()))
+		}
+	}
+	if !mix.Enabled() {
+		return mix, errors.New(locales.SelectAudioApps())
+	}
+	return mix, nil
 }

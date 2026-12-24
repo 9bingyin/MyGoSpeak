@@ -37,6 +37,7 @@ const (
 	msgDone
 	msgProbeReady
 	msgSharedTexture
+	msgPublishUpdated
 )
 
 const maxIPCMessageSize = 64 << 20
@@ -336,6 +337,7 @@ type previewOpenReq struct {
 }
 
 type publishStartReq struct {
+	Viewers          [2]int   `json:"viewers"`
 	Settings         Settings `json:"settings"`
 	Encoders         []string `json:"encoders"`
 	FallbackEncoders []string `json:"fallback_encoders"`
@@ -360,10 +362,16 @@ type publishStatus struct {
 	Encoders [2]string `json:"encoders"`
 }
 
+type publishUpdate struct {
+	Settings Settings
+	Audio    AudioMix
+}
+
 type publishCtrlReq struct {
-	Viewers       *[2]int `json:"viewers,omitempty"`
-	ForceKeyframe *int    `json:"force_keyframe,omitempty"` // 0=primary, 1=h264 fallback
-	PreviewPaused *bool   `json:"preview_paused,omitempty"`
+	Update        *publishUpdate `json:"update,omitempty"`
+	Viewers       *[2]int        `json:"viewers,omitempty"`
+	ForceKeyframe *int           `json:"force_keyframe,omitempty"` // 0=primary, 1=h264 fallback
+	PreviewPaused *bool          `json:"preview_paused,omitempty"`
 }
 
 type watchStartReq struct {

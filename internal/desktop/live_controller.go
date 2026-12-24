@@ -48,11 +48,12 @@ type liveSession struct {
 	display    liveDisplay
 	cancel     context.CancelFunc
 	publishing bool
-	camera     bool
+	config     *ui.Signal[*live.Config]
+	change     func(live.Config) error
+	changing   *ui.Signal[bool]
 	title      string
 	streamID   stream.ID
 	viewers    map[ts.ClientID]string
-	fps        int
 	ready      *ui.Signal[bool]
 }
 
@@ -81,7 +82,10 @@ func (s *liveSession) viewerChanged(fx *soundEffects, view tsclient.ServerView, 
 func (l *liveController) stop(playSound bool) {
 	if active := l.current.Peek(); active != nil {
 		if active.publishing && active.ready.Peek() && playSound {
-			l.sounds.notify(ternaryString(active.camera, "camera_off", "stream_ended"))
+			l.sounds.notify(ternaryString(active.config.Peek().Source.Kind == stream.SourceCamera, "camera_off", "stream_ended"))
+		}
+		if p := l.picker.Peek(); p != nil && p.editing == active {
+			l.picker.Set(nil)
 		}
 		active.cancel()
 		l.current.Set(nil)
@@ -91,11 +95,13 @@ func (l *liveController) stop(playSound bool) {
 	}
 }
 
-func (l *liveController) begin(ctx context.Context, player live.Playback, config *live.Config, info stream.Info, release func()) {
+func (l *liveController) begin(ctx context.Context, player live.Playback, config *live.Config, info stream.Info) {
 	snap := l.snapshot()
 	streams, debug, err := l.streams(snap.SessionGen, snap.ConnectionID)
 	if err != nil {
-		release()
+		if config != nil && config.Release != nil {
+			config.Release()
+		}
 		l.notifyError(locales.StreamUnavailable(), err)
 		return
 	}
@@ -106,9 +112,8 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 	session.display.Debug = debug
 	session.display.Volume.Store(100)
 	if config != nil {
-		session.title = config.Source.Name
-		session.fps = config.FPS
-		session.camera = config.Source.Kind == stream.SourceCamera
+		session.config = ui.NewSignal(config)
+		session.changing = ui.NewSignal(false)
 	} else if member, ok := snap.View.Client(info.ClientID); ok {
 		session.title = member.Nickname + " · " + info.Name
 	}
@@ -117,17 +122,17 @@ func (l *liveController) begin(ctx context.Context, player live.Playback, config
 	l.expanded.Set(config == nil)
 	settings := l.settings.Peek()
 	go func() {
-		defer release()
 		defer cancel()
 		var err error
 		if config != nil {
 			err = session.display.Publish(ctx, streams, *config, live.Events{
 				Approve: l.approveViewer,
-				Started: func() {
+				Started: func(change func(live.Config) error) {
 					l.dispatch(func() {
 						if l.current.Peek() == session {
+							session.change = change
 							session.ready.Set(true)
-							l.sounds.notify(ternaryString(session.camera, "camera_on", "stream_started"))
+							l.sounds.notify(ternaryString(config.Source.Kind == stream.SourceCamera, "camera_on", "stream_started"))
 						}
 					})
 				},
@@ -188,7 +193,32 @@ func (l *liveController) approveViewer(ctx context.Context, v stream.Viewer) boo
 	}
 }
 
-func (w *Window) beginLive(config *live.Config, info stream.Info, release func()) {
-	w.live.begin(w.mediaCtx, w.audio.service, config, info, release)
+func (w *Window) beginLive(config *live.Config, info stream.Info) {
+	w.live.begin(w.mediaCtx, w.audio.service, config, info)
 }
+
+func (l *liveController) changeStream(session *liveSession, config live.Config) {
+	session.changing.Set(true)
+	go func() {
+		err := session.change(config)
+		l.dispatch(func() {
+			if l.current.Peek() != session {
+				return
+			}
+			session.changing.Set(false)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					l.notifyError(locales.ChangeStreamFailed(), err)
+				}
+				return
+			}
+			session.config.Set(&config)
+			settings := l.settings.Peek()
+			settings.Height, settings.FPS = config.Height, config.FPS
+			settings.Kbps, settings.AudioKbps = config.Kbps, config.AudioKbps
+			l.settings.Set(settings)
+		})
+	}()
+}
+
 func (w *Window) stopLive() { w.live.stop(!w.closed.Load()) }

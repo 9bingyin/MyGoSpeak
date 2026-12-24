@@ -429,7 +429,8 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		previewPaused atomic.Bool
 		keyframes     [2]atomic.Bool
 	)
-	viewers.Store(new([2]int))
+	viewers.Store(&req.Viewers)
+	updates := make(chan *publishUpdate, 1)
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	stopAll := func() { stopOnce.Do(func() { close(stopCh) }) }
@@ -449,6 +450,13 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			if kind != msgPublishCtrl || json.Unmarshal(body, &ctrl) != nil {
 				continue
 			}
+			if ctrl.Update != nil {
+				select {
+				case updates <- ctrl.Update:
+				case <-stopCh:
+					return
+				}
+			}
 			if ctrl.Viewers != nil {
 				viewers.Store(ctrl.Viewers)
 			}
@@ -460,29 +468,15 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 		}
 	}()
-	pool := &yuvSlotPool{}
-	frames := make(chan *yuvSlot, 1)
-	var captureWG sync.WaitGroup
-	defer func() {
-		captureWG.Wait()
-		select {
-		case stale := <-frames:
-			stale.release()
-		default:
-		}
-	}()
-	defer stopAll()
-	captureWG.Go(func() {
-		if err := captureFrames(eng, req, pool, frames, stopCh, sendLog); err != nil {
-			out.sendError(err)
-			stopAll()
-		}
-	})
-	var firstSlot *yuvSlot
-	select {
-	case <-stopCh:
+	pub := workerPublisher{eng: eng, req: req, log: sendLog, out: out, stop: stopCh, stopAll: stopAll, viewers: &viewers}
+	defer pub.close()
+	firstSlot, err := pub.openInput(req.Settings)
+	if err != nil {
+		out.sendError(err)
 		return
-	case firstSlot = <-frames:
+	}
+	if firstSlot == nil {
+		return
 	}
 	backendInfo := firstSlot.backend
 	firstYUV := firstSlot.info
@@ -490,31 +484,11 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		backendInfo, firstSlot.colorInfo, firstSlot.sourceWidth, firstSlot.sourceHeight,
 		firstYUV.Width, firstYUV.Height, req.Settings.FPS, req.Settings.Kbps)
 
-	var liveAudio liveengine.LiveAudio
-	if req.Audio.Enabled() {
-		var excludePID, discoverPID uint32
-		if req.Audio.Dynamic {
-			discoverPID = req.ExcludePID
-		}
-		if req.Audio.System {
-			excludePID = req.ExcludePID
-		}
-		la, err := eng.OpenLiveAudio(liveengine.LiveAudioConfig{
-			SystemExcludePID: excludePID,
-			DiscoverPID:      discoverPID,
-			Apps:             req.Audio.IDs,
-			Gains:            req.Audio.Gains,
-			MasterGain:       req.Audio.Volume,
-			BitrateKbps:      req.Settings.AudioKbps,
-		})
-		if err != nil {
-			firstSlot.release()
-			out.sendError(err)
-			return
-		}
-		liveAudio = la
-		defer func() { _ = liveAudio.Close() }()
-		sendLog("live audio opened system=%t apps=%d bitrate=%dkbps", req.Audio.System, len(req.Audio.IDs), req.Settings.AudioKbps)
+	pub.audio, err = pub.openAudio(req.Audio, req.Settings.AudioKbps)
+	if err != nil {
+		firstSlot.release()
+		out.sendError(err)
+		return
 	}
 
 	if err := out.sendJSON(msgPublishReady, publishReadyResp{
@@ -552,70 +526,52 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	sendPreview(firstSlot)
 	firstSlot.release()
 
-	var audioWG sync.WaitGroup
-	if liveAudio != nil {
-		audioWG.Go(func() {
-			opusBuf := native.NewBuffer(audioRTPMTU)
-			for {
-				select {
-				case <-stopCh:
-					return
-				default:
-				}
-				pkt, err := liveAudio.NextPacket(100, opusBuf)
-				if err != nil {
-					out.sendError(err)
-					stopAll()
-					return
-				}
-				if pkt.Size <= 0 {
-					continue
-				}
-				if err := out.sendAudioPacket(pkt.Samples, opusBuf.Bytes()[:pkt.Size]); err != nil {
-					return
-				}
-				runtime.KeepAlive(opusBuf)
-			}
-		})
-	}
-	defer audioWG.Wait()
-	defer stopAll()
+	pub.startAudio()
 	// FFmpeg's Media Foundation backend pairs COM initialization and teardown.
 	if runtime.GOOS == "windows" {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 	}
-	encoders := [2]publishEncoder{
-		{engine: eng, settings: req.Settings, candidates: req.Encoders, log: sendLog},
-		{engine: eng, settings: req.Settings, candidates: req.FallbackEncoders, log: sendLog},
-	}
-	encoders[1].settings.Codec = H264
-	for i := range encoders {
-		defer encoders[i].close()
-	}
-	start := time.Now()
+	pub.encoders = pub.newEncoders(req.Settings)
+	defer func() { pub.encoders.close() }()
+	pub.start = time.Now()
 	var previous publishStatus
 	var lastStatus time.Time
 	for {
-		var slot *yuvSlot
 		select {
-		case <-stopCh:
-			return
-		case slot = <-frames:
+		case update := <-updates:
+			if err := pub.update(*update); err != nil {
+				out.sendError(err)
+				return
+			}
+			if pub.stopped() {
+				return
+			}
+			previous = publishStatus{}
+			lastStatus = time.Time{}
+		default:
 		}
-		ptsUs := time.Since(start).Microseconds()
+		slot, err := pub.input.next(stopCh)
+		if err != nil {
+			out.sendError(err)
+			return
+		}
+		if slot == nil {
+			return
+		}
+		ptsUs := time.Since(pub.start).Microseconds()
 		status := publishStatus{Viewers: *viewers.Load()}
 		// Release unused hardware sessions before opening another codec.
 		for i, n := range status.Viewers {
 			if n == 0 {
-				encoders[i].close()
+				pub.encoders[i].close()
 			}
 		}
 		for i, n := range status.Viewers {
 			if n == 0 {
 				continue
 			}
-			e := &encoders[i]
+			e := &pub.encoders[i]
 			packets, err := e.encode(slot, ptsUs, keyframes[i].Swap(false))
 			if err != nil {
 				slot.release()

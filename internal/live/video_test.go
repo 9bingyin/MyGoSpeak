@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -82,6 +85,258 @@ func TestUnnamedCameraUsesLocalLabel(t *testing.T) {
 	})
 	if sources[1].Name != name+" (2)" || sources[1].Target != "two" {
 		t.Fatalf("unnamed camera: %+v", sources[1])
+	}
+}
+
+type exclusiveCamera struct {
+	liveengine.Engine
+	opened []int
+	busy   bool
+}
+
+func (c *exclusiveCamera) OpenCapture(cfg liveengine.CaptureConfig) (liveengine.VideoCapture, error) {
+	if c.busy {
+		return nil, os.ErrExist
+	}
+	c.opened = append(c.opened, cfg.MaxHeight)
+	if cfg.MaxHeight == 1440 {
+		return nil, os.ErrInvalid
+	}
+	c.busy = true
+	return cameraHandle{c}, nil
+}
+
+type cameraHandle struct{ owner *exclusiveCamera }
+
+func (c cameraHandle) Close() error               { c.owner.busy = false; return nil }
+func (cameraHandle) BackendInfo() (string, error) { return "camera", nil }
+func (cameraHandle) NextFrame(int, *native.Buffer) (liveengine.CapturedFrameInfo, error) {
+	return liveengine.CapturedFrameInfo{Image: liveengine.YUVFrameInfo{HasFrame: true, Width: 2, Height: 2}}, nil
+}
+
+func TestExclusiveCameraUpdate(t *testing.T) {
+	cam := new(exclusiveCamera)
+	var output bytes.Buffer
+	var viewers atomic.Pointer[[2]int]
+	viewers.Store(new([2]int))
+	cfg := Config{Settings: Settings{}.Normalized(), Source: Source{CapKind: "camera", Target: "device"}}
+	pub := workerPublisher{eng: cam, req: publishStartReq{Settings: cfg.Settings, CapKind: cfg.Source.CapKind, Target: cfg.Source.Target}, out: newIPCWriter(&output), log: t.Logf, viewers: &viewers, stop: t.Context().Done(), stopAll: func() {}}
+	first, err := pub.openInput(cfg.Settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pub.close()
+	first.release()
+	in := newIPCReader(&output)
+	for _, height := range []int{1080, 1440, 720} {
+		next := cfg
+		next.Height = height
+		next.Kbps = 4000
+		if !cfg.canUpdate(next) {
+			t.Fatal("started another camera worker")
+		}
+		if err := pub.update(publishUpdate{Settings: next.Settings}); err != nil {
+			t.Fatal(err)
+		}
+		kind, msg, err := in.recv()
+		if err != nil || kind != msgPublishUpdated {
+			t.Fatalf("update reply: %d %s %v", kind, msg, err)
+		}
+		if height == 1440 {
+			if string(msg) != os.ErrInvalid.Error() || pub.req.Settings != cfg.Settings {
+				t.Fatalf("failed to restore camera: %q %+v", msg, pub.req.Settings)
+			}
+		} else {
+			if len(msg) != 0 || pub.req.Settings != next.Settings {
+				t.Fatalf("change failed: %q %+v", msg, pub.req.Settings)
+			}
+			cfg = next
+		}
+	}
+	if !slices.Equal(cam.opened, []int{1080, 1440, 1080, 720}) {
+		t.Fatalf("unexpected camera opens: %v", cam.opened)
+	}
+}
+
+type testLiveAudio struct {
+	liveengine.LiveAudio
+	closes int
+}
+
+func (a *testLiveAudio) Close() error { a.closes++; return nil }
+
+type testAudioEngine struct {
+	liveengine.Engine
+	audio testLiveAudio
+}
+
+func (e *testAudioEngine) OpenLiveAudio(liveengine.LiveAudioConfig) (liveengine.LiveAudio, error) {
+	return &e.audio, nil
+}
+
+func TestStopDuringPublisherUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var output bytes.Buffer
+		eng := new(testAudioEngine)
+		stop := make(chan struct{})
+		p := workerPublisher{eng: eng, input: &publishInput{}, out: newIPCWriter(&output), stop: stop}
+		p.req.Settings = Settings{}.Normalized()
+		next := publishUpdate{Settings: p.req.Settings, Audio: AudioMix{System: true}}
+		next.Settings.Kbps++
+		done := make(chan error, 1)
+		go func() { done <- p.update(next) }()
+		synctest.Wait()
+		close(stop)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if p.req.Settings == next.Settings || p.req.Audio.Enabled() || output.Len() != 0 || eng.audio.closes != 1 {
+			t.Fatalf("stopped update: settings=%+v, response=%x, audio closes=%d", p.req.Settings, output.Bytes(), eng.audio.closes)
+		}
+	})
+}
+
+func TestClosePublisherAudioTwice(t *testing.T) {
+	a := new(testLiveAudio)
+	p := workerPublisher{audio: a, stopAudio: make(chan struct{}), audioDone: make(chan struct{})}
+	close(p.audioDone)
+	p.closeAudio()
+	p.closeAudio()
+	if a.closes != 1 || p.audio != nil || p.stopAudio != nil || p.audioDone != nil {
+		t.Fatal("retained closed audio")
+	}
+}
+
+func forwardTestCapture(t *testing.T, control io.Writer) (chan<- captureChange, *ipcWriter, <-chan error) {
+	t.Helper()
+	preview, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, w := io.Pipe()
+	wp := &workerProc{in: newIPCWriter(control), out: newIPCReader(r), stdin: w, stdout: r, done: make(chan struct{})}
+	close(wp.done)
+	active := &publishCapture{wp: wp, preview: preview, messages: make(chan captureMessage), done: make(chan struct{})}
+	next := make(chan captureChange)
+	done := make(chan error, 1)
+	go func() { done <- new(Session).forwardCapture(t.Context(), active, new(videoTrack), nil, next) }()
+	return next, newIPCWriter(w), done
+}
+
+func TestUpdateControlFailureEndsStreamOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r, w := io.Pipe()
+		defer func() { _ = w.Close() }()
+		next, _, done := forwardTestCapture(t, w)
+		if _, _, err := newIPCReader(r).recv(); err != nil {
+			t.Fatal(err)
+		}
+		_ = r.Close()
+		change := captureChange{update: &publishUpdate{}, result: make(chan captureResult, 1)}
+		if err := change.apply(t.Context(), next, nil); err != context.Canceled {
+			t.Fatalf("update reported stream failure: %v", err)
+		}
+		if err := <-done; err != io.ErrClosedPipe {
+			t.Fatalf("lost stream failure: %v", err)
+		}
+	})
+}
+
+func TestUpdateWatchdogIgnoresInFlightMessages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		next, out, done := forwardTestCapture(t, io.Discard)
+		change := captureChange{update: &publishUpdate{}, result: make(chan captureResult, 1)}
+		next <- change
+		if err := out.sendJSON(msgPublishStatus, publishStatus{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := out.sendVideoPacket(0, true, 1, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case next <- change:
+			t.Fatal("accepted a second update before acknowledgement")
+		default:
+		}
+		time.Sleep(9 * time.Second)
+		select {
+		case err := <-done:
+			t.Fatalf("update ended too early: %v", err)
+		default:
+		}
+		if err := out.send(msgPublishUpdated); err != nil {
+			t.Fatal(err)
+		}
+		if err := (<-change.result).err; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != ErrNoCaptureStatus {
+			t.Fatalf("missing normal watchdog after update: %v", err)
+		}
+	})
+}
+
+func TestCaptureKeepsOnlyLatestGOP(t *testing.T) {
+	var output bytes.Buffer
+	out := newIPCWriter(&output)
+	for pts, key := range []bool{false, true, false, true, false} {
+		if err := out.sendVideoPacket(0, key, int64(pts), []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := out.sendVideoPacket(1, true, 5, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	p := publishCapture{wp: &workerProc{out: newIPCReader(&output)}}
+	if err := p.waitKeyframes([2]int{1, 1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.first[0]) != 2 || len(p.first[1]) != 1 {
+		t.Fatalf("buffered frames: %d, %d", len(p.first[0]), len(p.first[1]))
+	}
+	_, key, pts, _, err := decodeVideoPayload(p.first[0][0].payload)
+	if err != nil || !key || pts != 3 {
+		t.Fatalf("first frame: key=%t pts=%d err=%v", key, pts, err)
+	}
+}
+
+func TestCaptureRewarmRequiresFreshKeyframe(t *testing.T) {
+	var output bytes.Buffer
+	out := newIPCWriter(&output)
+	for _, i := range []byte{0, 1, 1} {
+		if err := out.sendVideoPacket(i, true, 0, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.sendError(ErrNoVideoEncoder)
+	p := publishCapture{wp: &workerProc{out: newIPCReader(&output)}}
+	for _, viewers := range [][2]int{{1, 0}, {0, 1}} {
+		if err := p.waitKeyframes(viewers, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.waitKeyframes([2]int{1, 1}, nil); !errors.Is(err, ErrNoVideoEncoder) {
+		t.Fatalf("reused keyframe from retired encoder: %v", err)
+	}
+}
+
+func TestCaptureChangeWaitsForBothEncoders(t *testing.T) {
+	var output bytes.Buffer
+	out := newIPCWriter(&output)
+	if err := out.sendJSON(msgPublishReady, publishReadyResp{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.sendVideoPacket(0, true, 0, []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.sendJSON(msgPublishStatus, publishStatus{Viewers: [2]int{1, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	out.sendError(ErrNoVideoEncoder)
+	p := publishCapture{wp: &workerProc{in: newIPCWriter(io.Discard), out: newIPCReader(&output)}}
+	if err := p.waitKeyframes([2]int{1, 1}, nil); !errors.Is(err, ErrNoVideoEncoder) {
+		t.Fatalf("switched before fallback encoder was ready: %v", err)
 	}
 }
 

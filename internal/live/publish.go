@@ -3,9 +3,9 @@ package live
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -16,7 +16,7 @@ import (
 )
 
 type Events struct {
-	Started       func()
+	Started       func(change func(Config) error)
 	Approve       func(context.Context, stream.Viewer) bool
 	ViewerChanged func(id ts.ClientID, joined bool)
 }
@@ -43,6 +43,9 @@ func (c Config) publishOptions() stream.PublishOptions {
 
 func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, events Events) (result error) {
 	defer func() {
+		if c.Release != nil {
+			c.Release()
+		}
 		d.pending.Store(nil)
 		d.publishStatus.Store(nil)
 		d.Debug.failure("publish", result)
@@ -72,18 +75,6 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		fallbackEncoders = prefer(opts[0].Encoders, c.Backends[0].Encoder)
 	}
 
-	var extraFD *os.File
-	target := c.Source.Target
-	if c.Source.openFD != nil {
-		fd, t, err := c.Source.openFD(ctx)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = fd.Close() }()
-		extraFD = fd
-		target = t
-	}
-
 	videoTrack, err := newVideoTrack(c.Settings, fallbackEncoders)
 	if err != nil {
 		return err
@@ -94,113 +85,17 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		return err
 	}
 
-	preview, writer, err := os.Pipe()
+	active, err := d.prepareCapture(ctx, c, encoders, fallbackEncoders, [2]int{})
 	if err != nil {
 		return err
 	}
-	defer func() { _ = preview.Close() }()
-	previewShm, shmErr := createShmRing()
-	if shmErr != nil {
-		d.Debug.printf("preview shm unavailable, falling back to pipe: %v", shmErr)
-	} else {
-		d.attachShm(previewShm)
-		defer func() {
-			d.detachShm(previewShm)
-			previewShm.unlink()
-		}()
-	}
-	wp, err := d.manager.startWorker(extraFD, "publish-"+c.Codec, writer, d.Debug)
-	_ = writer.Close()
-	if err != nil {
-		return err
-	}
-	var previewDone chan struct{}
-	defer func() {
-		wp.close()
-		if previewDone != nil {
-			<-previewDone
-		}
-	}()
-
-	stopWorker := context.AfterFunc(ctx, wp.close)
-	defer stopWorker()
-
-	req := publishStartReq{
-		Settings:         c.Settings,
-		Encoders:         encoders,
-		FallbackEncoders: fallbackEncoders,
-		CapKind:          c.Source.CapKind,
-		Target:           target,
-		HasExtraFD:       extraFD != nil,
-		PreviewFD:        wp.previewFD,
-		PreviewShm:       previewShm.Name(),
-		Audio:            c.Audio,
-		ExcludePID:       uint32(os.Getpid()),
-	}
-	d.Debug.printf("capture source=%v kind=%s codec=%s height=%d fps=%d kbps=%d",
-		c.Source.Kind, req.CapKind, c.Codec, c.Height, c.FPS, c.Kbps)
-
-	if err := wp.in.sendJSON(msgPublishStart, req); err != nil {
-		return err
-	}
-
-	startup := time.AfterFunc(15*time.Second, func() { stop(ErrWorkerTimeout) })
-	defer startup.Stop()
-	var ready publishReadyResp
-	for {
-		kind, payload, err := wp.out.recv()
-		if err != nil {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			return wp.exitError(err)
-		}
-		switch kind {
-		case msgLog:
-			d.Debug.printf("%s", string(payload))
-		case msgError:
-			return workerError(string(payload))
-		case msgPublishReady:
-			if err := json.Unmarshal(payload, &ready); err != nil {
-				return err
-			}
-			goto published
-		}
-	}
-
-published:
-	if !startup.Stop() {
-		<-ctx.Done()
-		return context.Cause(ctx)
-	}
-	previewDone = make(chan struct{})
-	go func() {
-		defer close(previewDone)
-		in := newIPCReader(preview)
-		for {
-			kind, payload, err := in.recvFor(d)
-			if err != nil {
-				return
-			}
-			d.Debug.failure("preview frame", d.receiveFrame(wp, previewShm, kind, payload))
-		}
-	}()
-	d.Debug.printf("ready backend=%s color=%s %dx%d",
-		ready.BackendInfo, ready.ColorInfo, ready.Width, ready.Height)
-
-	videoTrack.control = func(ctrl publishCtrlReq) {
-		if ctrl.ForceKeyframe != nil {
-			d.Debug.printf("force keyframe track=%d", *ctrl.ForceKeyframe)
-		}
-		if err := wp.in.sendJSON(msgPublishCtrl, ctrl); err != nil {
-			stop(err)
-		}
-	}
+	c.Release = nil
 
 	publish := c.publishOptions()
 	d.Debug.printf("publish source=%v audio=%t access=%v", c.Source.Kind, publish.Audio, *publish.Accessibility)
 	pub, err := s.Publish(ctx, publish)
 	if err != nil {
+		active.close()
 		return err
 	}
 	d.Debug.printf("published stream=%s", pub.ID())
@@ -258,60 +153,225 @@ published:
 		offEnded()
 	}()
 
-	pauseDone := make(chan struct{})
-	defer close(pauseDone)
-	go func() {
-		lastPaused := d.Paused.Load()
-		_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &lastPaused})
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-pauseDone:
-				return
-			case <-tick.C:
-				if p := d.Paused.Load(); p != lastPaused {
-					lastPaused = p
-					_ = wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &lastPaused})
+	next := make(chan captureChange)
+	if events.Started != nil {
+		current := c
+		var changeMu sync.Mutex
+		events.Started(func(config Config) error {
+			changeMu.Lock()
+			defer changeMu.Unlock()
+			if ctx.Err() != nil {
+				if config.Release != nil {
+					config.Release()
 				}
+				return context.Cause(ctx)
+			}
+			config.Settings = config.Normalized()
+			change := captureChange{result: make(chan captureResult, 1)}
+			if current.canUpdate(config) {
+				change.update = &publishUpdate{Settings: config.Settings, Audio: config.Audio}
+			} else {
+				videoTrack.ctrlMu.Lock()
+				viewers := videoTrack.viewers
+				videoTrack.ctrlMu.Unlock()
+				capture, err := d.prepareCapture(ctx, config, encoders, fallbackEncoders, viewers)
+				if err != nil {
+					if config.Release != nil {
+						config.Release()
+					}
+					return err
+				}
+				change.capture = capture
+			}
+			if err := change.apply(ctx, next, d.Debug); err != nil {
+				if change.capture != nil {
+					change.capture.close()
+				}
+				return err
+			}
+			current = config
+			return nil
+		})
+	}
+
+	return d.forwardCapture(ctx, active, videoTrack, audioTrack, next)
+}
+
+func (c Config) canUpdate(next Config) bool {
+	same := c.Source.SameDevice(next.Source) || c.Source.openFD != nil && next.Source.openFD != nil && next.Release == nil
+	return same && (isCamera(c.Source.CapKind) || c.Height == next.Height && c.FPS == next.FPS)
+}
+
+type captureChange struct {
+	capture *publishCapture
+	update  *publishUpdate
+	result  chan captureResult
+}
+
+type captureResult struct {
+	retry [2]int
+	err   error
+}
+
+func (c captureChange) apply(ctx context.Context, next chan<- captureChange, log DebugLog) error {
+	for {
+		select {
+		case next <- c:
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		}
+		result := <-c.result
+		if result.retry == [2]int{} {
+			return result.err
+		}
+		if err := c.capture.warm(ctx, result.retry, log, func() error {
+			return c.capture.wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{Viewers: &result.retry})
+		}); err != nil {
+			return err
+		}
+	}
+}
+
+func (d *Session) forwardCapture(ctx context.Context, active *publishCapture, videoTrack *videoTrack, audioTrack *webrtc.TrackLocalStaticRTP, next <-chan captureChange) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var retiring sync.WaitGroup
+	defer retiring.Wait()
+	defer func() {
+		d.detachShm(active.ring)
+		active.close()
+	}()
+	active.start(d)
+	paused := d.Paused.Load()
+	bind := func(p *publishCapture) captureResult {
+		videoTrack.ctrlMu.Lock()
+		defer videoTrack.ctrlMu.Unlock()
+		if p != active {
+			p.discardIdleTracks(videoTrack.viewers)
+			if !tracksReady(videoTrack.viewers, p.first) {
+				return captureResult{retry: videoTrack.viewers}
 			}
 		}
-	}()
-
-	if events.Started != nil {
-		events.Started()
+		ctrl := publishCtrlReq{Viewers: &videoTrack.viewers, PreviewPaused: &paused}
+		if err := p.wp.in.sendJSON(msgPublishCtrl, ctrl); err != nil {
+			return captureResult{err: err}
+		}
+		videoTrack.lastKey = [2]time.Time{}
+		videoTrack.control = func(ctrl publishCtrlReq) {
+			if ctrl.ForceKeyframe != nil {
+				d.Debug.printf("force keyframe track=%d", *ctrl.ForceKeyframe)
+			}
+			if err := p.wp.in.sendJSON(msgPublishCtrl, ctrl); err != nil {
+				stop(err)
+			}
+		}
+		return captureResult{}
 	}
+	if result := bind(active); result.err != nil {
+		return result.err
+	}
+	defer func() {
+		videoTrack.ctrlMu.Lock()
+		videoTrack.control = nil
+		videoTrack.ctrlMu.Unlock()
+	}()
 
 	opusPkt := newOpusPacketizer()
 	writeAudio := d.Debug.rtpPacketWriter(audioTrack)
 	const stallTimeout = 8 * time.Second
-	watchdog := time.AfterFunc(stallTimeout, func() { stop(ErrNoCaptureStatus) })
+	watchdog := time.NewTimer(stallTimeout)
 	defer watchdog.Stop()
-
-	for {
-		kind, payload, err := wp.out.recv()
-		if err != nil {
-			if ctx.Err() != nil {
-				return context.Cause(ctx)
-			}
-			return wp.exitError(err)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	changes := next
+	var updating chan captureResult
+	defer func() {
+		if updating != nil {
+			updating <- captureResult{err: context.Canceled}
 		}
+	}()
+	var lastPTS, offset int64
+	for {
+		var msg captureMessage
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-watchdog.C:
+			return ErrNoCaptureStatus
+		case <-tick.C:
+			if value := d.Paused.Load(); value != paused {
+				paused = value
+				if err := active.wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &paused}); err != nil {
+					return err
+				}
+			}
+			continue
+		case change := <-changes:
+			if change.update != nil {
+				updating = change.result
+				changes = nil
+				if err := active.wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{Update: change.update}); err != nil {
+					return err
+				}
+				// In-flight frames from the old settings must not shorten this deadline.
+				watchdog.Reset(captureStartupTimeout)
+				continue
+			}
+			p := change.capture
+			if result := bind(p); result.err != nil || result.retry != [2]int{} {
+				change.result <- result
+				continue
+			}
+			if p.reusePermission {
+				p.release, active.release = active.release, nil
+			}
+			active.stopPreview()
+			retiring.Go(active.close)
+			active = p
+			active.start(d)
+			// Each worker starts PTS at zero. Keep both negotiated RTP clocks moving forward.
+			offset = lastPTS + 1_000_000/int64(p.fps)
+			change.result <- captureResult{}
+			watchdog.Reset(stallTimeout)
+			continue
+		case msg = <-active.messages:
+		}
+		if msg.err != nil {
+			return msg.err
+		}
+		kind, payload := msg.kind, msg.payload
 		switch kind {
+		case msgPublishUpdated:
+			if updating == nil {
+				continue
+			}
+			var err error
+			if len(payload) > 0 {
+				err = workerError(string(payload))
+			}
+			updating <- captureResult{err: err}
+			updating = nil
+			changes = next
+			watchdog.Reset(stallTimeout)
 		case msgPublishStatus:
 			var status publishStatus
 			if err := json.Unmarshal(payload, &status); err != nil {
 				return err
 			}
 			d.publishStatus.Store(&status)
-			watchdog.Reset(stallTimeout)
+			if updating == nil {
+				watchdog.Reset(stallTimeout)
+			}
 		case msgEncodedVideo:
 			trackIdx, _, ptsUs, data, err := decodeVideoPayload(payload)
 			if err != nil {
 				return err
 			}
-			watchdog.Reset(stallTimeout)
+			if updating == nil {
+				watchdog.Reset(stallTimeout)
+			}
+			ptsUs += offset
+			lastPTS = max(lastPTS, ptsUs)
 			videoTrack.writeEncoded(trackIdx, data, ptsUs, d.Debug)
 		case msgEncodedAudio:
 			samples, opusData, err := decodeAudioPayload(payload)
@@ -321,8 +381,6 @@ published:
 			writeAudio(opusPkt.packetize(opusData, samples))
 		case msgLog:
 			d.Debug.printf("%s", string(payload))
-		case msgError:
-			return workerError(string(payload))
 		}
 	}
 }

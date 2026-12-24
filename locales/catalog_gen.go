@@ -598,6 +598,18 @@ func (msgs Messages) Applications() string {
 	return Catalog.Format(msgs.locale, "applications", nil)
 }
 
+// Apply says "应用"
+// in the language the app shows.
+func Apply() string {
+	return Catalog.Say("apply", nil)
+}
+
+// Apply says "应用"
+// in the language of msgs.
+func (msgs Messages) Apply() string {
+	return Catalog.Format(msgs.locale, "apply", nil)
+}
+
 // ApplyAudioFailed says "应用音频设置失败"
 // in the language the app shows.
 func ApplyAudioFailed() string {
@@ -1412,6 +1424,42 @@ func CaptureErrors() string {
 // in the language of msgs.
 func (msgs Messages) CaptureErrors() string {
 	return Catalog.Format(msgs.locale, "captureErrors", nil)
+}
+
+// ChangeSource says "更改来源"
+// in the language the app shows.
+func ChangeSource() string {
+	return Catalog.Say("changeSource", nil)
+}
+
+// ChangeSource says "更改来源"
+// in the language of msgs.
+func (msgs Messages) ChangeSource() string {
+	return Catalog.Format(msgs.locale, "changeSource", nil)
+}
+
+// ChangeStream says "更改直播"
+// in the language the app shows.
+func ChangeStream() string {
+	return Catalog.Say("changeStream", nil)
+}
+
+// ChangeStream says "更改直播"
+// in the language of msgs.
+func (msgs Messages) ChangeStream() string {
+	return Catalog.Format(msgs.locale, "changeStream", nil)
+}
+
+// ChangeStreamFailed says "更改直播失败"
+// in the language the app shows.
+func ChangeStreamFailed() string {
+	return Catalog.Say("changeStreamFailed", nil)
+}
+
+// ChangeStreamFailed says "更改直播失败"
+// in the language of msgs.
+func (msgs Messages) ChangeStreamFailed() string {
+	return Catalog.Format(msgs.locale, "changeStreamFailed", nil)
 }
 
 // ChangeVolume says "更改音量"

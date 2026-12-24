@@ -41,7 +41,7 @@ func (w *Window) renderStreamButtons() {
 		button := func(camera bool, label string, idle, sharing *ui.SVG, rise, tilt float32) {
 			active := func() bool {
 				session := w.live.current.Get()
-				return session != nil && session.publishing && session.camera == camera
+				return session != nil && session.publishing && (session.config.Get().Source.Kind == stream.SourceCamera) == camera
 			}
 			disabled := func() bool {
 				snap := w.snapshot.Get()
@@ -83,10 +83,38 @@ func (w *Window) renderStreamButtons() {
 					dockIconMotion(btn, rise, tilt),
 				)
 			})
+			ui.Show(active, func() { w.renderStreamMenu(w.live.current.Peek(), nil) })
 		}
 		button(true, locales.StartCamera(), iconCameraOff, iconCamera, 1, 12)
 		button(false, locales.ShareScreen(), iconShareScreen, iconScreenStop, 2, -3)
 	})
+}
+
+func (w *Window) renderStreamMenu(session *liveSession, open *ui.Signal[bool]) {
+	ui.ButtonBase().Label(locales.StreamSettings()).Tooltip(locales.StreamSettings()).Style(
+		s.Width(24), s.Height(30), s.Align(s.Center), s.Justify(s.Center), s.Radius(6),
+		s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
+	).Children(func() { ui.Icon(iconChevronDown).Style(s.Rotate(180), s.FontSize(15), s.TextColor(colorOnlineGreen)) }).PopoverMenuButton(func(m *ui.Menu) {
+		m.Item(locales.StopStream()).Danger().OnClick(func() {
+			if w.live.current.Peek() == session {
+				w.stopLive()
+			}
+		})
+		m.Item(locales.ChangeStream()).Disabled(!session.ready.Peek() || session.changing.Peek()).OnClick(func() {
+			if w.live.current.Peek() != session || session.changing.Peek() {
+				return
+			}
+			c := session.config.Peek()
+			p := newSourcePicker(c.Source.Kind == stream.SourceCamera, c.Settings)
+			if c.Source.Kind == stream.SourceScreen {
+				p.tab.Set(1)
+			}
+			p.editing = session
+			p.selected.Set(&c.Source)
+			p.configure.Set(true)
+			w.live.picker.Set(p)
+		})
+	}, ui.PopoverMenuButtonOptions{Open: open})
 }
 
 func (w *Window) watchStream(id stream.ID) {
@@ -106,7 +134,7 @@ func (w *Window) watchStream(id stream.ID) {
 			}
 		}
 		if info.ClientID != snap.SelfID {
-			w.beginLive(nil, info, func() {})
+			w.beginLive(nil, info)
 		}
 		return
 	}
@@ -213,6 +241,7 @@ func (w *Window) renderLiveStage() {
 		// The dock and the stage share devices, not popover anchors.
 		mic.device.popoverOpen = ui.NewSignal(false)
 		dragging := ui.NewSignal(false)
+		menuOpen := ui.NewSignal(false)
 		visible := ui.NewSignal(true)
 		activity := ui.NewSignal(0)
 		wake := func() { activity.Set(activity.Peek() + 1) }
@@ -220,7 +249,7 @@ func (w *Window) renderLiveStage() {
 			activity.Get()
 			expanded.Get()
 			fullscreen.Get()
-			return mic.device.popoverOpen.Get() || dragging.Get()
+			return mic.device.popoverOpen.Get() || menuOpen.Get() || dragging.Get()
 		}, func(busy, _ bool) {
 			visible.Set(true)
 			if !busy {
@@ -228,20 +257,19 @@ func (w *Window) renderLiveStage() {
 			}
 		}, nil)
 
-		stage := ui.Themed(func() *ui.Theme { return darkThemes[w.darkTheme.Get()].theme(w.themeAccent.Get()) })
-		stage.Label(locales.LiveStage()).OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
+		ui.Box().Label(locales.LiveStage()).OnPointerMove(func(_, _ float32) { wake() }).OnKey(func(ui.KeyEvent) bool {
 			wake()
 			return false
 		}).Style(
 			s.Position(s.Absolute), s.Right(16), s.Bottom(80), s.Width(320), s.Height(180),
-			s.Overflow(s.Clip), s.Radius(12), s.Background(s.Hex("#101116")), s.Align(s.Center), s.Justify(s.Center),
+			s.Overflow(s.Clip), s.Radius(12), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center),
 			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
 		).Children(func() {
 			height := showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
 			ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
-				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(s.RGBA(0, 0, 0, 0.6)), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
-					ui.Text(locales.StillStreaming()).Style(s.FontWeight(s.Semibold), s.TextColor(s.Hex("#ffffff")))
-					ui.Text(locales.PreviewPaused()).Style(s.FontSize(12), s.TextColor(s.Hex("#eeeeee")))
+				ui.Column().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(colorContentBg), s.Align(s.Center), s.Justify(s.Center), s.Gap(5)).Children(func() {
+					ui.Text(locales.StillStreaming()).Style(s.FontWeight(s.Semibold))
+					ui.Text(locales.PreviewPaused()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 				})
 			})
 			ui.ButtonBase().Label(func() string { return ternaryString(expanded.Get(), locales.ShowControls(), locales.ExpandStream()) }).
@@ -257,14 +285,14 @@ func (w *Window) renderLiveStage() {
 			ui.Show(visible, func() {
 				ui.DynamicOn(expanded.Get, func(large bool) {
 					session.renderLiveHeader(large, height, collapse)
-					w.renderLiveControls(session, large, mic, dragging)
+					w.renderLiveControls(session, large, mic, dragging, menuOpen)
 				})
 			})
 		})
 	})
 }
 
-var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: s.RGBA(0, 0, 0, 0.8), To: s.Transparent, Angle: 180})
+var liveHeaderShade = ui.GradientFill(ui.LinearGradient{From: colorContentBg.Alpha(0.94), To: colorContentBg.Alpha(0), Start: 0.55, End: 1, Angle: 180})
 
 func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int], collapse func()) {
 	header := ui.Row().Style(
@@ -279,34 +307,39 @@ func (session *liveSession) renderLiveHeader(large bool, height *ui.Signal[int],
 		if large {
 			viewerButton(locales.BackToChat(), iconChevronLeft, collapse)
 		}
-		ui.Text(session.title).TooltipTruncated().Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
+		ui.Text(func() string {
+			if session.publishing {
+				return session.config.Get().Source.Name
+			}
+			return session.title
+		}).TooltipTruncated().Style(s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1))
 		ui.Row().Style(s.NoShrink(true), s.Radius(5), s.Overflow(s.Clip), s.FontWeight(s.Semibold), s.FontSize(12)).Children(func() {
 			ui.Show(func() bool { return height.Get() > 0 }, func() {
 				ui.Text(func() string {
-					if session.fps > 0 {
-						return fmt.Sprintf("%dp %d FPS", height.Get(), session.fps)
+					if session.publishing {
+						return fmt.Sprintf("%dp %d FPS", height.Get(), session.config.Get().FPS)
 					}
 					return fmt.Sprintf("%dp", height.Get())
-				}).Style(s.Background(s.RGBA(65, 66, 74, 0.92)), s.Padding(2, 6))
+				}).Style(s.Background(colorElevatedBg.Alpha(0.94)), s.Padding(2, 6))
 			})
 			ui.Text(func() string {
 				if session.publishing && !session.ready.Get() {
 					return locales.Preparing()
 				}
 				return locales.Live()
-			}).Style(s.Background(s.Hex("#da373c")), s.TextColor(s.Hex("#ffffff")), s.Padding(2, 6))
+			}).Style(s.Background(colorMutedIcon), s.TextColor(colorContentBg), s.Padding(2, 6))
 		})
 	})
 }
 
 var liveControlGroup = s.Of(
-	s.Background(s.RGBA(12, 13, 16, 0.93)), s.Radius(12), s.Padding(5), s.Align(s.Center),
-	s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.13)),
+	s.Background(colorElevatedBg.Alpha(0.93)), s.Radius(12), s.Padding(5), s.Align(s.Center),
+	s.BorderWidth(1), s.BorderColor(colorHairline),
 )
 
-func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAudioControlConfig, dragging *ui.Signal[bool]) {
+func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAudioControlConfig, dragging, menuOpen *ui.Signal[bool]) {
 	controls := func() ui.Material {
-		return w.glassMaterial(glass.Glass{Style: glass.Clear, Tint: s.RGBA(12, 13, 16, 0.86)})
+		return w.glassMaterial(glass.Glass{Style: glass.Clear, Tint: colorElevatedBg.Alpha(0.86)})
 	}
 	ui.Row().Style(
 		s.Position(s.Absolute), s.Bottom(8), s.When(w.live.expanded, s.Bottom(18)),
@@ -317,15 +350,17 @@ func (w *Window) renderLiveControls(session *liveSession, large bool, mic dockAu
 		}
 		ui.Row().MaterialFunc(controls).Style(liveControlGroup, s.Gap(4)).Children(func() {
 			if session.publishing {
-				icon := iconScreenStop
-				if session.camera {
-					icon = iconCameraOff
-				}
 				viewerAction(locales.StopStream(), w.stopLive).Style(
 					s.Width(38), s.Radius(8), s.Background(colorOnlineGreen.Alpha(0.13)), s.Hover(s.Background(colorOnlineGreen.Alpha(0.25))),
 				).Children(func() {
-					ui.Icon(icon).Style(s.FontSize(20), s.TextColor(colorOnlineGreen))
+					ui.Icon(func() *ui.SVG {
+						if session.config.Get().Source.Kind == stream.SourceCamera {
+							return iconCameraOff
+						}
+						return iconScreenStop
+					}).Style(s.FontSize(20), s.TextColor(colorOnlineGreen))
 				})
+				w.renderStreamMenu(session, menuOpen)
 			} else {
 				vol := ui.NewSignal(float64(session.display.Volume.Load()))
 				ui.Icon(iconVolume).Style(s.FontSize(16), s.MarginLeft(6))

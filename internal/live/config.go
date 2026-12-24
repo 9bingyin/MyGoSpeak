@@ -110,6 +110,11 @@ type Source struct {
 	openFD    func(context.Context) (*os.File, string, error)
 }
 
+func (s Source) SameDevice(other Source) bool {
+	return s.CapKind != "" && s.CapKind == other.CapKind && s.Target == other.Target &&
+		s.PID == other.PID && s.openFD == nil && other.openFD == nil
+}
+
 func cameraSources(devices []liveengine.CameraDevice) []Source {
 	// Reserve system names before assigning suffixes to duplicate devices.
 	counts := make(map[string]int, len(devices))
@@ -158,9 +163,27 @@ func (m AudioMix) Enabled() bool {
 	return m.System || m.Dynamic || len(m.IDs) > 0
 }
 
+func (m AudioMix) Equal(other AudioMix) bool {
+	if m.System != other.System || m.Dynamic != other.Dynamic || m.Volume != other.Volume ||
+		len(m.IDs) != len(m.Gains) || len(other.IDs) != len(other.Gains) || len(m.IDs) != len(other.IDs) {
+		return false
+	}
+	gains := make(map[string]float64, len(m.IDs))
+	for i, id := range m.IDs {
+		gains[id] = m.Gains[i]
+	}
+	for i, id := range other.IDs {
+		if gain, ok := gains[id]; !ok || gain != other.Gains[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type Config struct {
 	Settings
 	Source  Source
+	Release func() // nil when reusing the current capture permission
 	Audio   AudioMix
 	Private bool
 }

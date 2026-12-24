@@ -2712,6 +2712,34 @@ func TestLiveDecoderPreferencesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLiveStageFollowsTheme(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}), nil)
+	w.live.current.Set(&liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, title: "Test", cancel: func() {}, ready: ui.NewSignal(true)})
+	w.live.expanded.Set(true)
+	flush()
+	tt.SetDark(true)
+	for _, mode := range []int{2, 1, 2, 0} {
+		w.themeMode.Set(mode)
+		flush()
+		tt.Advance(400 * time.Millisecond)
+		stage, ok := tt.Find("直播画面")
+		if !ok {
+			t.Fatal("missing stage")
+		}
+		img := tt.Image()
+		bg := img.RGBAAt(int(stage.X+stage.W/4), int(stage.Y+stage.H/2))
+		full, ok := tt.Find("全屏")
+		if !ok {
+			t.Fatal("missing fullscreen control")
+		}
+		controls := img.RGBAAt(int(full.X+3), int(full.Y+3))
+		dark := mode != 2
+		if (bg.R < 128) != dark || (controls.R < 128) != dark {
+			t.Errorf("mode=%d: background=%v controls=%v", mode, bg, controls)
+		}
+	}
+}
+
 func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7}
 	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)
@@ -2731,7 +2759,7 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	w.applySnapshot(snap)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	session := &liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, publishing: true, cancel: cancel, ready: ui.NewSignal(true)}
+	session := &liveSession{display: liveDisplay{Session: w.live.manager.NewSession()}, publishing: true, config: ui.NewSignal(&live.Config{Settings: live.Settings{}.Normalized()}), changing: ui.NewSignal(false), cancel: cancel, ready: ui.NewSignal(true)}
 	w.live.current.Set(session)
 	flush()
 	if err := tt.Click("展开画面"); err != nil {
@@ -2752,6 +2780,17 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	if err := tt.Click("全屏"); err != nil {
 		t.Fatal(err)
 	}
+	if err := tt.Click("直播设置"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tt.Find("更改直播"); !ok {
+		t.Fatal("missing stream menu")
+	}
+	tt.Advance(4 * time.Second)
+	if _, ok := tt.Find("更改直播"); !ok {
+		t.Fatal("idle timeout closed the stream menu")
+	}
+	tt.Key(0, ui.KeyEscape)
 	for _, open := range []bool{true, false} {
 		if err := tt.Click("选择麦克风"); err != nil {
 			t.Fatal(err)
@@ -2765,11 +2804,11 @@ func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 		Planes: [3][]byte{make([]byte, 256), make([]byte, 128)},
 	})
 	tt.Advance(100 * time.Millisecond)
-	if !tt.HasExactText("16p") {
+	if !tt.HasExactText("16p 30 FPS") {
 		t.Fatal("missing preview frame")
 	}
 	tt.SetWindowActive(false)
-	if tt.HasExactText("16p") || session.display.FrameBytes() != 0 {
+	if tt.HasExactText("16p 30 FPS") || session.display.FrameBytes() != 0 {
 		t.Fatal("paused preview kept the previous frame")
 	}
 	if _, ok := tt.Find("已暂停本地预览"); !ok || !session.display.Paused.Load() || ctx.Err() != nil {
