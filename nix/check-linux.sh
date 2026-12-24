@@ -27,7 +27,7 @@ for file in mygospeak libAudioengine.so libLiveengine.so ffmpeg/*.so.*; do
   for lib in $needed; do
     case "$lib" in
       libc.so.6|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|"${loader##*/}") ;;
-      libasound.so.2|libpipewire-0.3.so.0|libX11.so.6|libdrm.so.2|libva.so.2|libva-drm.so.2) ;;
+      libasound.so.2|libpipewire-0.3.so.0|libX11.so.6|libXrandr.so.2|libdrm.so.2|libva.so.2|libva-drm.so.2) ;;
       *) [[ $lib != */* && -f ffmpeg/$lib ]] || fail "unbundled dependency: $lib" ;;
     esac
   done

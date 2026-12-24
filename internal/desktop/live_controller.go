@@ -47,19 +47,20 @@ func newLiveController(w *Window) liveController {
 }
 
 type liveSession struct {
-	display    liveDisplay
-	cancel     context.CancelFunc
-	publishing bool
-	config     *ui.Signal[*live.Config]
-	change     func(live.Config) error
-	changing   *ui.Signal[bool]
-	viewers    *ui.Signal[[]liveViewer]
-	title      string
-	streamID   stream.ID
-	hostID     ts.ClientID
-	statsOpen  *ui.Signal[bool]
-	statsPeer  *ui.Signal[ts.ClientID]
-	ready      *ui.Signal[bool]
+	display                 liveDisplay
+	cancel                  context.CancelFunc
+	publishing              bool
+	config                  *ui.Signal[*live.Config]
+	change                  func(live.Config) error
+	changing                *ui.Signal[bool]
+	viewers                 *ui.Signal[[]liveViewer]
+	title                   string
+	streamID                stream.ID
+	hostID                  ts.ClientID
+	statsOpen               *ui.Signal[bool]
+	statsPeer               *ui.Signal[ts.ClientID]
+	ready                   *ui.Signal[bool]
+	audioLost, reconnecting *ui.Signal[bool]
 }
 
 type watchRequest struct {
@@ -75,6 +76,19 @@ type liveViewer struct {
 func (l *liveController) newSession(cancel context.CancelFunc, config *live.Config) *liveSession {
 	session := &liveSession{display: liveDisplay{Session: l.manager.NewSession()}, cancel: cancel, ready: ui.NewSignal(false), publishing: config != nil}
 	session.display.Volume.Store(100)
+	session.audioLost = ui.NewSignal(false)
+	session.reconnecting = ui.NewSignal(false)
+	update := func(state *ui.Signal[bool]) func(bool) {
+		return func(value bool) {
+			l.dispatch(func() {
+				if l.current.Peek() == session {
+					state.Set(value)
+				}
+			})
+		}
+	}
+	session.display.OnAudioLost = update(session.audioLost)
+	session.display.OnReconnecting = update(session.reconnecting)
 	session.statsOpen = ui.NewSignal(false)
 	session.statsPeer = ui.NewSignal(ts.ClientID(0))
 	if config != nil {

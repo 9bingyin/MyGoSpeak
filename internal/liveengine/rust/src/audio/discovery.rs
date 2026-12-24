@@ -11,6 +11,7 @@ pub(super) struct Discovery {
 impl Discovery {
     pub(super) fn open_new(&self, mut known: HashSet<String>) -> Result<Vec<Source>, LiveError> {
         let mut sources = Vec::new();
+        let mut failures = Vec::new();
         for target in targets(self.pid)? {
             let id = target.logical_id();
             if !known.insert(id.to_owned()) || target.active_audio() == Some(false) {
@@ -19,8 +20,11 @@ impl Discovery {
             let gain = self.gains.get(id).copied().unwrap_or(1.0);
             match start_app_source(target, gain) {
                 Ok(src) => sources.push(src),
-                Err(e) => eprintln!("open application audio: {e}"),
+                Err(err) => failures.push(err),
             }
+        }
+        if let Some(reason) = super::source_failure(failures, sources.is_empty())? {
+            eprintln!("open application audio: {reason}");
         }
         Ok(sources)
     }

@@ -20,8 +20,11 @@ func pausedWindowFrame(eng liveengine.Engine, pool *yuvSlotPool, req captureRequ
 	}
 	msgs := locales.In(req.Locale)
 	message := msgs.StreamPausedGeneric()
-	if reason == "minimized" {
+	switch reason {
+	case "minimized":
 		message = msgs.StreamPausedHint()
+	case "camera":
+		message = msgs.StreamCameraRecovering()
 	}
 	img := ui.RenderDraw(width, height, 1, func(p *ui.Painter, r ui.Rect) {
 		p.Fill(r, s.RGB(0, 0, 0), 0)

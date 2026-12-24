@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -73,13 +74,63 @@ var enumerateWindow = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uin
 	return 1
 })
 
+var getMonitorInfo = user32.NewProc("GetMonitorInfoW")
+var enumDisplayDevices = user32.NewProc("EnumDisplayDevicesW")
+
+// A recycled HMONITOR must not silently select another display. Match the
+// active monitor interface paths in capture/windows/monitor.rs.
+func monitorTarget(monitor uintptr) string {
+	var info struct {
+		size         uint32
+		screen, work windows.Rect
+		flags        uint32
+		device       [32]uint16
+	}
+	info.size = uint32(unsafe.Sizeof(info))
+	if ok, _, _ := getMonitorInfo.Call(monitor, uintptr(unsafe.Pointer(&info))); ok == 0 {
+		return ""
+	}
+	target := strconv.FormatUint(uint64(monitor), 10)
+	const getDeviceInterfaceName = 1
+	const displayDeviceActive = 1
+	for i := uintptr(0); ; i++ {
+		var device struct {
+			size        uint32
+			name        [32]uint16
+			description [128]uint16
+			flags       uint32
+			id, key     [128]uint16
+		}
+		device.size = uint32(unsafe.Sizeof(device))
+		ok, _, _ := enumDisplayDevices.Call(uintptr(unsafe.Pointer(&info.device[0])), i, uintptr(unsafe.Pointer(&device)), getDeviceInterfaceName)
+		if ok == 0 {
+			break
+		}
+		if device.flags&displayDeviceActive != 0 {
+			id := windows.UTF16ToString(device.id[:])
+			if id == "" {
+				return ""
+			}
+			target += "|" + id
+		}
+	}
+	if !strings.Contains(target, "|") {
+		return ""
+	}
+	return target
+}
+
 var enumerateMonitor = windows.NewCallback(func(monitor, _, _, _ uintptr) uintptr {
+	target := monitorTarget(monitor)
+	if target == "" {
+		return 1
+	}
 	name := locales.ScreenNumber(len(windowsFound) + 1)
 	windowsFound = append(windowsFound, Source{
 		Kind:    stream.SourceScreen,
 		Name:    name,
 		CapKind: "screen",
-		Target:  fmt.Sprintf("%d", monitor),
+		Target:  target,
 	})
 	return 1
 })
@@ -93,7 +144,12 @@ func platformSources(kind stream.Source) ([]Source, error) {
 			return nil, err
 		}
 	} else {
-		_, _, _ = user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0)
+		if ok, _, err := user32.NewProc("EnumDisplayMonitors").Call(0, 0, enumerateMonitor, 0); ok == 0 {
+			return nil, err
+		}
+		if len(windowsFound) == 0 {
+			return nil, windows.ERROR_INVALID_MONITOR_HANDLE
+		}
 	}
 	return windowsFound, nil
 }

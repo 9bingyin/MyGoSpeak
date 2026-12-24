@@ -65,6 +65,8 @@ stdenvNoCC.mkDerivation {
       lib.makeSearchPathOutput "dev" "lib/pkgconfig" [
         pkgs.alsa-lib
         pkgs.libx11
+        pkgs.libxrandr
+        pkgs.libxrender
         pkgs.pipewire
       ]
       + ":${pkgs.xorgproto}/share/pkgconfig";

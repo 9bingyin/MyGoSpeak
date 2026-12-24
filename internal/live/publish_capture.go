@@ -29,6 +29,8 @@ type publishCapture struct {
 	status          *publishStatus
 	release         func()
 	reusePermission bool
+	closed          <-chan struct{}
+	audioLost       bool
 }
 
 func (p *publishCapture) stopPreview() {
@@ -85,7 +87,7 @@ func (d *Session) prepareCapture(ctx context.Context, c Config, encoders, fallba
 	if shmErr != nil {
 		d.Debug.printf("preview shm unavailable, falling back to pipe: %v", shmErr)
 	}
-	p := &publishCapture{fps: c.FPS, wp: wp, preview: preview, ring: previewShm, done: make(chan struct{}), messages: make(chan captureMessage)}
+	p := &publishCapture{closed: c.Source.closed, fps: c.FPS, wp: wp, preview: preview, ring: previewShm, done: make(chan struct{}), messages: make(chan captureMessage)}
 	req := publishStartReq{
 		Viewers:          viewers,
 		Settings:         c.Settings,
@@ -114,9 +116,24 @@ func (d *Session) prepareCapture(ctx context.Context, c Config, encoders, fallba
 	return p, nil
 }
 
+func watchPermission(ctx context.Context, closed <-chan struct{}, cancel context.CancelCauseFunc) {
+	if closed != nil {
+		go func() {
+			select {
+			case <-closed:
+				cancel(ErrPortalClosed)
+			case <-ctx.Done():
+			}
+		}()
+	}
+}
+
 func (p *publishCapture) warm(ctx context.Context, viewers [2]int, log DebugLog, send func() error) (err error) {
-	ctx, cancel := context.WithTimeoutCause(ctx, captureStartupTimeout, ErrWorkerTimeout)
-	defer cancel()
+	ctx, timeout := context.WithTimeoutCause(ctx, captureStartupTimeout, ErrWorkerTimeout)
+	defer timeout()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchPermission(ctx, p.closed, cancel)
 	stop := context.AfterFunc(ctx, p.wp.close)
 	defer func() {
 		if !stop() {
@@ -157,6 +174,11 @@ func (p *publishCapture) waitKeyframes(viewers [2]int, log DebugLog) error {
 			return msg.err
 		}
 		switch msg.kind {
+		case msgTrackError:
+			_, err := decodeTrackError(msg.payload)
+			return err
+		case msgAudioStatus:
+			p.audioLost = len(msg.payload) > 0
 		case msgLog:
 			log.printf("%s", string(msg.payload))
 		case msgPublishReady:
@@ -199,6 +221,9 @@ func (p *publishCapture) waitKeyframes(viewers [2]int, log DebugLog) error {
 func (p *publishCapture) start(d *Session) {
 	d.pending.Store(nil)
 	d.publishStatus.Store(p.status)
+	if d.OnAudioLost != nil {
+		d.OnAudioLost(p.audioLost)
+	}
 	d.attachShm(p.ring)
 	p.previewDone = make(chan struct{})
 	go func() {

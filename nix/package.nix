@@ -28,6 +28,7 @@ let
     libsecret
     libva
     libx11
+    libxrandr
     pango
     pipewire
     vulkan-loader

@@ -3,41 +3,41 @@ package live
 import (
 	"bytes"
 	"context"
-	"runtime"
 	"sync/atomic"
 	"time"
-
-	"github.com/egoist/mygo/native"
 
 	"mygospeak/internal/errutil"
 	"mygospeak/internal/liveengine"
 )
 
 type workerPublisher struct {
-	eng       liveengine.Engine
-	req       publishStartReq
-	log       func(string, ...any)
-	out       *ipcWriter
-	stop      <-chan struct{}
-	stopAll   func()
-	viewers   *atomic.Pointer[[2]int]
-	start     time.Time
-	pool      yuvSlotPool
-	input     *publishInput
-	encoders  publishEncoders
-	audio     liveengine.LiveAudio
-	stopAudio chan struct{}
-	audioDone chan struct{}
+	eng         liveengine.Engine
+	req         publishStartReq
+	log         func(string, ...any)
+	out         *ipcWriter
+	stop        <-chan struct{}
+	stopAll     func()
+	viewers     *atomic.Pointer[[2]int]
+	start       time.Time
+	pool        yuvSlotPool
+	input       *publishInput
+	encoders    publishEncoders
+	audio       liveengine.LiveAudio
+	stopAudio   chan struct{}
+	audioDone   chan struct{}
+	audioFailed atomic.Bool
+	resume      chan struct{}
 }
 
 type publishInput struct {
+	resume     <-chan struct{}
 	frames     chan *yuvSlot
 	stop, done chan struct{}
 	err        error
 }
 
 func (p *workerPublisher) openInput(settings Settings) (*yuvSlot, error) {
-	input := &publishInput{frames: make(chan *yuvSlot, 1), stop: make(chan struct{}), done: make(chan struct{})}
+	input := &publishInput{resume: p.resume, frames: make(chan *yuvSlot, 1), stop: make(chan struct{}), done: make(chan struct{})}
 	p.input = input
 	req := captureRequest{
 		CapKind: p.req.CapKind, Target: p.req.Target, SourcePID: p.req.SourcePID, HasExtraFD: p.req.HasExtraFD,
@@ -84,67 +84,6 @@ func (p *workerPublisher) close() {
 	p.stopAll()
 	p.closeAudio()
 	p.input.close()
-}
-
-func (p *workerPublisher) openAudio(mix AudioMix, kbps int) (liveengine.LiveAudio, error) {
-	if !mix.Enabled() {
-		return nil, nil
-	}
-	cfg := liveengine.LiveAudioConfig{Apps: mix.IDs, Gains: mix.Gains, MasterGain: mix.Volume, BitrateKbps: kbps}
-	if mix.Dynamic {
-		cfg.DiscoverPID = p.req.ExcludePID
-	}
-	if mix.System {
-		cfg.SystemExcludePID = p.req.ExcludePID
-	}
-	return p.eng.OpenLiveAudio(cfg)
-}
-
-func (p *workerPublisher) startAudio() {
-	if p.audio == nil {
-		return
-	}
-	p.stopAudio, p.audioDone = make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(p.audioDone)
-		buf := native.NewBuffer(audioRTPMTU)
-		defer runtime.KeepAlive(buf)
-		for {
-			select {
-			case <-p.stop:
-				return
-			case <-p.stopAudio:
-				return
-			default:
-			}
-			pkt, err := p.audio.NextPacket(100, buf)
-			if err != nil {
-				p.out.sendError(err)
-				p.stopAll()
-				return
-			}
-			if pkt.Size > 0 {
-				if err := p.out.sendAudioPacket(pkt.Samples, buf.Bytes()[:pkt.Size]); err != nil {
-					p.stopAll()
-					return
-				}
-			}
-		}
-	}()
-}
-
-func (p *workerPublisher) closeAudio() {
-	if p.audio == nil {
-		return
-	}
-	if p.stopAudio != nil {
-		close(p.stopAudio)
-		<-p.audioDone
-	}
-	if err := p.audio.Close(); err != nil {
-		p.log("close live audio: %v", err)
-	}
-	p.audio, p.stopAudio, p.audioDone = nil, nil, nil
 }
 
 type publishEncoders [2]publishEncoder
@@ -213,11 +152,11 @@ func (p *workerPublisher) update(u publishUpdate) (result error) {
 		return nil
 	}
 	old := p.req.Settings
-	audioChanged := !p.req.Audio.Equal(u.Audio) || old.AudioKbps != u.Settings.AudioKbps
+	audioChanged := p.audioFailed.Load() || !p.req.Audio.Equal(u.Audio) || old.AudioKbps != u.Settings.AudioKbps
 	var audio liveengine.LiveAudio
-	if audioChanged {
+	if audioChanged && u.Audio.Enabled() {
 		var err error
-		audio, err = p.openAudio(u.Audio, u.Settings.AudioKbps)
+		audio, err = p.eng.OpenLiveAudio(p.audioConfig(u.Audio, u.Settings.AudioKbps))
 		if err != nil {
 			return p.out.send(msgPublishUpdated, []byte(err.Error()))
 		}
@@ -285,11 +224,13 @@ func (p *workerPublisher) update(u publishUpdate) (result error) {
 			return nil
 		}
 		p.audio, audio = audio, nil
-		p.startAudio()
 	}
 	if p.stopped() {
 		return nil
 	}
 	p.req.Settings, p.req.Audio = u.Settings, u.Audio
+	if audioChanged {
+		p.startAudio()
+	}
 	return p.out.send(msgPublishUpdated)
 }

@@ -42,7 +42,7 @@ struct BgraFrame {
 }
 
 enum RawFrame {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Paused(&'static str),
     Bgra(BgraFrame),
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -139,7 +139,7 @@ impl VideoCapture for Capture {
             },
         };
         match raw_frame {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             RawFrame::Paused(reason) => Ok(CapturedFrameInfo {
                 pause_reason: reason.into(),
                 ..Default::default()

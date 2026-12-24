@@ -30,7 +30,7 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 	}
 	signals := make(chan *dbus.Signal, 8)
 	conn.Signal(signals)
-	defer conn.RemoveSignal(signals)
+	var sessionPath dbus.ObjectPath
 	request := func(method string, args ...any) (map[string]dbus.Variant, error) {
 		var path dbus.ObjectPath
 		if err := obj.CallWithContext(ctx, iface+method, 0, args...).Store(&path); err != nil {
@@ -43,6 +43,9 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 			case msg := <-signals:
 				if msg == nil {
 					return nil, ErrPickerClosed
+				}
+				if msg.Path == sessionPath && msg.Name == "org.freedesktop.portal.Session.Closed" {
+					return nil, ErrPortalClosed
 				}
 				if msg.Path != path {
 					continue
@@ -70,6 +73,10 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 	path := dbus.ObjectPath(session["session_handle"].String())
 	if handle, ok := session["session_handle"].Value().(string); ok {
 		path = dbus.ObjectPath(handle)
+	}
+	sessionPath = path
+	if err = conn.AddMatchSignalContext(ctx, dbus.WithMatchSender(desktop), dbus.WithMatchObjectPath(path), dbus.WithMatchInterface("org.freedesktop.portal.Session"), dbus.WithMatchMember("Closed")); err != nil {
+		return src, nil, err
 	}
 	kind := uint32(1)
 	if src.Kind == stream.SourceWindow {
@@ -119,5 +126,15 @@ func pickPortal(ctx context.Context, src Source) (selected Source, release func(
 		src.Name = locales.WindowShare()
 	}
 	src.Pick = nil
+	closed := make(chan struct{})
+	src.closed = closed
+	go func() {
+		defer close(closed)
+		for msg := range signals {
+			if msg.Path == path && msg.Name == "org.freedesktop.portal.Session.Closed" {
+				return
+			}
+		}
+	}()
 	return src, func() { _ = conn.Close() }, nil
 }

@@ -4,19 +4,24 @@ import "sync/atomic"
 
 // Session holds the latest preview or decoded frame and controls one broadcast.
 type Session struct {
-	manager       *Manager
-	rtc           rtcConnections
-	inbound       atomic.Pointer[inboundVideo]
-	publishStatus atomic.Pointer[publishStatus]
-	Debug         DebugLog
-	Paused        atomic.Bool
-	Volume        atomic.Int32
-	shm           atomic.Pointer[shmRing]
-	listener      atomic.Pointer[frameListener]
-	pending       atomic.Pointer[displayFrame]
-	spare         atomic.Pointer[displayFrame]
-	shown         *displayFrame // UI thread only
+	manager        *Manager
+	rtc            rtcConnections
+	inbound        atomic.Pointer[inboundVideo]
+	publishStatus  atomic.Pointer[publishStatus]
+	Debug          DebugLog
+	OnAudioLost    func(bool)
+	OnReconnecting func(bool)
+	resumed        atomic.Bool
+	Paused         atomic.Bool
+	Volume         atomic.Int32
+	shm            atomic.Pointer[shmRing]
+	listener       atomic.Pointer[frameListener]
+	pending        atomic.Pointer[displayFrame]
+	spare          atomic.Pointer[displayFrame]
+	shown          *displayFrame // UI thread only
 }
+
+func (d *Session) SystemResumed() { d.resumed.Store(true) }
 
 type frameListener struct {
 	queued atomic.Bool

@@ -31,6 +31,7 @@ unsafe extern "C" {
         camera: *mut c_void,
         timeout: c_int,
         dims: *mut c_int,
+        paused: *mut c_int,
         err: CameraError,
     ) -> *mut c_void;
     fn le_camera_close(camera: *mut c_void);
@@ -155,12 +156,19 @@ impl RawCapture for Capture {
             .map_err(|_| LiveError::LockPoisoned("camera"))?;
         let camera = guard.as_ref().ok_or(LiveError::Closed("camera"))?;
         let mut dims = [0; 4];
+        let mut paused = 0;
         // SAFETY: the guard keeps the session alive; returns a retained NV12 image.
         let image = camera_call(|err| unsafe {
-            le_camera_next(camera.0, timeout_ms as c_int, dims.as_mut_ptr(), err)
+            le_camera_next(
+                camera.0,
+                timeout_ms as c_int,
+                dims.as_mut_ptr(),
+                &raw mut paused,
+                err,
+            )
         })?;
         if image.is_null() {
-            return Ok(None);
+            return Ok((paused != 0).then_some(RawFrame::Paused("camera")));
         }
         let [source_width, source_height, width, height] = dims.map(i64::from);
         Ok(Some(RawFrame::Gpu {

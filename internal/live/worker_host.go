@@ -243,6 +243,11 @@ func renderPreview(eng liveengine.Engine, req captureRequest, out *ipcWriter, st
 		}
 		switch {
 		case frame.PauseReason != "":
+			if frame.PauseReason == "camera" && pauseReason == "camera" {
+				if err := out.send(msgPreviewIdle); err != nil {
+					return err
+				}
+			}
 			if req.One {
 				return ErrNoPreview
 			}
@@ -428,19 +433,51 @@ func (in *publishInput) captureFrames(eng liveengine.Engine, req captureRequest,
 	defer ticker.Stop()
 	lastCapture := time.Now()
 	lastReport := lastCapture
+	cameraRestarted := false
 	count := 0
 	var current *yuvSlot
 	defer func() { current.release() }()
 	expectedBytes := max(1, req.MaxHeight*16/9*req.MaxHeight*3/2)
 	for {
+		select {
+		case <-in.resume:
+			// WGC/DXGI can retain a stale device after sleep. Revalidate the
+			// original target and never reuse a pre-suspend frame on reopen.
+			if (req.CapKind == "window" || req.CapKind == "screen") && reader.cap != nil {
+				log("capture source=%s restarting after system resume", req.CapKind)
+				if err := reader.close(); err != nil {
+					return err
+				}
+				current.release()
+				current = nil
+				lastCapture = time.Now()
+			}
+		default:
+		}
 		slot := pool.get(expectedBytes)
 		f, err := reader.next(1, &slot.buf)
 		if err != nil {
 			slot.release()
 			return err
 		}
+		now := time.Now()
+		if f.PauseReason == "camera" {
+			lastCapture = now
+		}
 		if current != nil && f.PauseReason == "" && !f.Image.HasFrame {
 			f.PauseReason = current.pauseReason
+			if isCamera(req.CapKind) && now.Sub(lastCapture) > frameTimeout {
+				if cameraRestarted {
+					slot.release()
+					return ErrCameraTimeout
+				}
+				if err := reader.close(); err != nil {
+					slot.release()
+					return err
+				}
+				lastCapture, cameraRestarted = time.Now(), true
+				f.PauseReason = "camera"
+			}
 		}
 		if f.PauseReason != "" {
 			slot.release()
@@ -460,22 +497,31 @@ func (in *publishInput) captureFrames(eng liveengine.Engine, req captureRequest,
 				continue
 			}
 		}
-		now := time.Now()
+		if f.Image.HasFrame && current != nil && current.pauseReason != "" {
+			log("capture source=%s resumed", req.CapKind)
+			lastReport, count = now, 0
+		}
+		elapsed := now.Sub(lastReport)
+		report := elapsed >= 5*time.Second
+		if report || f.Image.HasFrame && (current == nil || current.pauseReason != "" || current.gpuDeviceID != f.GPUDeviceID) {
+			if info, err := reader.cap.BackendInfo(); err != nil {
+				log("capture backend info: %v", err)
+			} else {
+				backend = info
+			}
+		}
 		if f.Image.HasFrame {
+			// Some stalled drivers produce just one frame on every open.
+			if current != nil && current.pauseReason == "" {
+				cameraRestarted = false
+			}
 			slot.engine = eng
 			slot.info = f.Image
 			slot.gpuFrameID = f.GPUFrameID
 			slot.gpuDeviceID = f.GPUDeviceID
 			slot.sourceWidth = f.SourceWidth
 			slot.sourceHeight = f.SourceHeight
-			if current != nil && current.pauseReason != "" {
-				log("capture source=%s resumed", req.CapKind)
-				lastReport, count = now, 0
-			}
 			width, height = f.Image.Width, f.Image.Height
-			if current == nil || current.pauseReason != "" || current.gpuDeviceID != f.GPUDeviceID {
-				backend, _ = reader.cap.BackendInfo()
-			}
 			slot.backend, slot.colorInfo = backend, f.ColorInfo
 			if f.GPUFrameID == 0 {
 				expectedBytes = f.Image.YLen + f.Image.ULen + f.Image.VLen
@@ -488,20 +534,15 @@ func (in *publishInput) captureFrames(eng liveengine.Engine, req captureRequest,
 			count++
 		} else {
 			slot.release()
-			if now.Sub(lastCapture) > frameTimeout {
-				if current == nil {
-					return ErrNoCapture
-				}
-				if isCamera(req.CapKind) {
-					return ErrCameraTimeout
-				}
+			if current == nil && now.Sub(lastCapture) > frameTimeout {
+				return ErrNoCapture
 			}
 		}
 		// A still desktop still needs a frame when a viewer requests an IDR.
 		if current != nil {
 			pushLatestSlot(in.frames, current)
 		}
-		if elapsed := now.Sub(lastReport); elapsed >= 5*time.Second {
+		if report {
 			log("capture backend=%s fresh=%.1ffps target=%d", backend, float64(count)/elapsed.Seconds(), req.FPS)
 			lastReport, count = now, 0
 		}
@@ -542,8 +583,10 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 		viewers       atomic.Pointer[[2]int]
 		previewPaused atomic.Bool
 		keyframes     [2]atomic.Bool
+		failed        [2]atomic.Bool
 	)
 	viewers.Store(&req.Viewers)
+	resume := make(chan struct{}, 1)
 	updates := make(chan *publishUpdate, 1)
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
@@ -573,6 +616,20 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 			if ctrl.Viewers != nil {
 				viewers.Store(ctrl.Viewers)
+				for i, n := range ctrl.Viewers {
+					if n == 0 {
+						failed[i].Store(false)
+					}
+				}
+			}
+			if ctrl.Resume {
+				select {
+				case resume <- struct{}{}:
+				default:
+				}
+				for i := range keyframes {
+					keyframes[i].Store(true)
+				}
 			}
 			if ctrl.PreviewPaused != nil {
 				previewPaused.Store(*ctrl.PreviewPaused)
@@ -582,7 +639,7 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 		}
 	}()
-	pub := workerPublisher{eng: eng, req: req, log: sendLog, out: out, stop: stopCh, stopAll: stopAll, viewers: &viewers}
+	pub := workerPublisher{eng: eng, resume: resume, req: req, log: sendLog, out: out, stop: stopCh, stopAll: stopAll, viewers: &viewers}
 	defer pub.close()
 	firstSlot, err := pub.openInput(req.Settings)
 	if err != nil {
@@ -597,13 +654,6 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 	sendLog("capture backend=%s color=%s src=%dx%d out=%dx%d fps=%d kbps=%d",
 		backendInfo, firstSlot.colorInfo, firstSlot.sourceWidth, firstSlot.sourceHeight,
 		firstYUV.Width, firstYUV.Height, req.Settings.FPS, req.Settings.Kbps)
-
-	pub.audio, err = pub.openAudio(req.Audio, req.Settings.AudioKbps)
-	if err != nil {
-		firstSlot.release()
-		out.sendError(err)
-		return
-	}
 
 	if err := out.sendJSON(msgPublishReady, publishReadyResp{
 		BackendInfo: backendInfo,
@@ -682,15 +732,27 @@ func runWorkerPublish(payload []byte, in *ipcReader, out *ipcWriter) {
 			}
 		}
 		for i, n := range status.Viewers {
-			if n == 0 {
+			if n == 0 || failed[i].Load() {
 				continue
 			}
 			e := &pub.encoders[i]
 			packets, err := e.encode(slot, ptsUs, keyframes[i].Swap(false))
 			if err != nil {
-				slot.release()
-				out.sendError(err)
-				return
+				e.close()
+				if status.Viewers[1-i] == 0 || failed[1-i].Load() {
+					slot.release()
+					out.sendError(err)
+					return
+				}
+				// The parent removes only this track's viewers and acknowledges
+				// with a zero count before a new group can try the codec again.
+				failed[i].Store(true)
+				pub.encoders[i] = pub.newEncoders(pub.req.Settings)[i]
+				if err := out.send(msgTrackError, []byte{byte(i)}, []byte(err.Error())); err != nil {
+					slot.release()
+					return
+				}
+				continue
 			}
 			status.Encoders[i] = e.name
 			for _, pkt := range packets {
@@ -743,7 +805,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 	decIdx := 0
 	var dec liveengine.VideoDecoder
 	var lastOutput time.Time
-	failStreak := 0
+	requestedKey := false
 
 	openNext := func(cause error) error {
 		if dec != nil {
@@ -766,7 +828,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 			sendLog("decoder=%s codec=%s opened", name, req.Codec)
 			dec = d
 			lastOutput = time.Time{}
-			failStreak = 0
+			requestedKey = false
 			return nil
 		}
 		if cause != nil {
@@ -832,6 +894,7 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 					slot.ensureSize(info.RequiredBytes)
 				} else {
 					lastOutput = time.Now()
+					requestedKey = false
 					expectedOutBytes = info.YLen + info.ULen + info.VLen
 					if kind == msgWatchPacket && (info.SharedHandle == 0 || frameSender.retainTexture(&info)) {
 						slot.info = info
@@ -848,13 +911,22 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				info, err = dec.Drain(slot.buf)
 			}
 			slot.release()
-			if err != nil {
-				failStreak++
-				sendLog("decoder=%s decode: %v", req.Decoders[decIdx-1], err)
-			} else {
-				failStreak = 0
+			if err == nil && time.Since(lastOutput) < 2*time.Second {
+				break
 			}
-			if failStreak < 5 && time.Since(lastOutput) < 2*time.Second {
+			// A lost reference can break every delta frame until the next IDR.
+			// Only retire a backend after giving it a fresh keyframe.
+			if !requestedKey {
+				if err != nil {
+					sendLog("decoder=%s decode: %v", req.Decoders[decIdx-1], err)
+				}
+				if out.send(msgWatchNeedPLI, nil) != nil {
+					return
+				}
+				requestedKey = true
+				break
+			}
+			if !pkt.keyframe {
 				break
 			}
 			sendLog("decoder=%s stalled, switching fallback", req.Decoders[decIdx-1])
@@ -865,7 +937,6 @@ func runWorkerWatch(payload []byte, in *ipcReader, out *ipcWriter) {
 				out.sendError(err)
 				return
 			}
-			_ = out.send(msgWatchNeedPLI, nil)
 		}
 	}
 }

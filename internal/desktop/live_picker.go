@@ -429,7 +429,7 @@ func (w *Window) renderBroadcastSettings(p *sourcePicker) {
 			config := live.Config{Settings: settings, Source: src, Private: privacy.Peek() == 1, Audio: mix}
 			if p.editing != nil {
 				current := p.editing.config.Peek()
-				if p.currentSource(p.selected.Peek()) && settings == current.Settings && mix.Equal(current.Audio) {
+				if p.currentSource(p.selected.Peek()) && settings == current.Settings && mix.Equal(current.Audio) && !p.editing.audioLost.Peek() {
 					w.live.picker.Set(nil)
 					return
 				}

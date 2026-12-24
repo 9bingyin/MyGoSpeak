@@ -43,10 +43,32 @@ struct Mixer {
     next_refresh: Instant,
     refresh: Option<JoinHandle<Result<Vec<Source>, LiveError>>>,
     sources: Vec<Source>,
+    partial_failure: Option<String>,
     encoder: Encoder,
     master_gain: f32,
     next_tick: Instant,
     closed: bool,
+}
+
+fn source_failure(mut failures: Vec<LiveError>, empty: bool) -> Result<Option<String>, LiveError> {
+    if failures.is_empty() {
+        return Ok(None);
+    }
+    let error = if failures.len() == 1 {
+        failures.remove(0)
+    } else {
+        LiveError::Backend(
+            failures
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    };
+    if empty {
+        return Err(error);
+    }
+    Ok(Some(error.to_string()))
 }
 
 impl Mixer {
@@ -56,38 +78,31 @@ impl Mixer {
             let Some(result) = source.capture.try_finish() else {
                 return true;
             };
-            if let Err(err) = result {
-                failures.push(err);
+            match result {
+                Err(err) => failures.push(err),
+                Ok(()) if self.discovery.is_none() => {
+                    failures.push(LiveError::Closed("live audio source"));
+                }
+                Ok(()) => {}
             }
             false
         });
-        if !failures.is_empty() && self.discovery.is_none() && self.sources.is_empty() {
-            if failures.len() == 1 {
-                return Err(failures.remove(0));
-            }
-            return Err(LiveError::Backend(
-                failures
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("; "),
-            ));
-        }
-        for err in failures {
-            eprintln!("audio capture: {err}");
-        }
+        let failure = source_failure(failures, self.sources.is_empty())?;
         let Some(discovery) = &self.discovery else {
-            if self.sources.is_empty() {
-                return Err(LiveError::Closed("live audio source"));
-            }
+            self.partial_failure = failure;
             return Ok(());
         };
+        if let Some(reason) = failure {
+            eprintln!("audio capture: {reason}");
+        }
         if let Some(task) = self.refresh.take_if(|task| task.is_finished()) {
             match task
                 .join()
-                .map_err(|_| LiveError::WorkerPanicked("audio discovery"))?
+                .map_err(|_| LiveError::WorkerPanicked("audio discovery"))
+                .and_then(|result| result)
             {
                 Ok(new) => self.sources.extend(new),
+                Err(err) if self.sources.is_empty() => return Err(err),
                 Err(err) => eprintln!("refresh application audio: {err}"),
             }
         }
@@ -146,6 +161,7 @@ impl Session {
         let encoder = Encoder::live(bps)?;
         let mut discovery = None;
         let mut sources = Vec::new();
+        let mut failures = Vec::new();
         if cfg.system_exclude_pid != 0 {
             sources.push(start_system_loopback(cfg.system_exclude_pid)?);
         } else if cfg.discover_pid != 0 {
@@ -167,18 +183,20 @@ impl Session {
             let mut available = app_audio_capture::targets(0)?;
             for (id, gain) in cfg.apps.iter().zip(cfg.gains) {
                 #[cfg(target_os = "windows")]
-                let target = app_audio_capture::windows_app_target(id)?;
+                let target = app_audio_capture::windows_app_target(id);
                 #[cfg(not(target_os = "windows"))]
-                let target = {
-                    let i = available
-                        .iter()
-                        .position(|t| t.logical_id() == id)
-                        .ok_or_else(|| {
-                            app_audio_capture::CaptureError::AppNotFound(id.to_owned())
-                        })?;
-                    available.swap_remove(i)
-                };
-                sources.push(start_app_source(target, gain as f32)?);
+                let target = available
+                    .iter()
+                    .position(|t| t.logical_id() == id)
+                    .map(|i| available.swap_remove(i))
+                    .ok_or_else(|| app_audio_capture::CaptureError::AppNotFound(id.to_owned()));
+                match target
+                    .map_err(LiveError::from)
+                    .and_then(|target| start_app_source(target, gain as f32))
+                {
+                    Ok(source) => sources.push(source),
+                    Err(err) => failures.push(err),
+                }
             }
         }
 
@@ -187,6 +205,7 @@ impl Session {
                 discovery,
                 refresh: None,
                 next_refresh: Instant::now() + Duration::from_secs(2),
+                partial_failure: source_failure(failures, sources.is_empty())?,
                 sources,
                 encoder,
                 master_gain: (cfg.master_gain as f32).clamp(0.0, 4.0),
@@ -233,7 +252,9 @@ impl Session {
                 }
                 let now = Instant::now();
                 if now >= g.next_tick {
-                    g.refresh_sources(now)?;
+                    if g.partial_failure.is_none() {
+                        g.refresh_sources(now)?;
+                    }
                     let master_gain = g.master_gain;
                     let pcm = mix_frame(
                         g.sources.iter_mut().map(|src| (&mut src.frames, src.gain)),
@@ -247,12 +268,14 @@ impl Session {
                     return Ok(OpusPacketInfo {
                         size: n as i64,
                         samples: FRAME_SAMPLES as i64,
+                        source_error: g.partial_failure.take().unwrap_or_default(),
                     });
                 }
                 if now >= deadline {
                     return Ok(OpusPacketInfo {
                         size: 0,
                         samples: 0,
+                        source_error: String::new(),
                     });
                 }
                 g.next_tick
@@ -277,6 +300,21 @@ mod tests {
         let (mut prod, cons) = HeapRb::new(frames.len()).split();
         assert_eq!(prod.push_slice(frames), frames.len());
         cons
+    }
+
+    #[test]
+    fn only_total_source_failure_ends_capture() -> Result<(), LiveError> {
+        let failures = || vec![LiveError::Closed("a"), LiveError::Closed("b")];
+        assert_eq!(
+            source_failure(failures(), false)?.as_deref(),
+            Some("a closed; b closed")
+        );
+        assert!(matches!(
+            source_failure(failures(), true),
+            Err(LiveError::Backend(_))
+        ));
+        assert!(matches!(source_failure(vec![], true), Ok(None)));
+        Ok(())
     }
 
     #[test]

@@ -45,16 +45,22 @@ func (s *stillSource) NextFrame(int, *native.Buffer) (liveengine.CapturedFrameIn
 	return liveengine.CapturedFrameInfo{Image: liveengine.YUVFrameInfo{HasFrame: true, Width: 640, Height: 360, PTSUs: int64(s.opens)}}, nil
 }
 
-func TestStillCameraTimesOut(t *testing.T) {
+func TestStalledCameraReopensOnce(t *testing.T) {
+	eng, err := liveengine.NewEngine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
 	synctest.Test(t, func(t *testing.T) {
-		src := new(stillSource)
+		src := &stillSource{Engine: eng}
 		in := &publishInput{frames: make(chan *yuvSlot, 1)}
-		req := captureRequest{CapKind: "camera", FPS: 30}
+		req := captureRequest{CapKind: "camera", Target: "selected", FPS: 30}
 		err := in.captureFrames(src, req, new(yuvSlotPool), nil, t.Logf)
-		if err != ErrCameraTimeout || src.closes != 1 {
-			t.Fatalf("camera timeout: %v, closes=%d", err, src.closes)
+		last := <-in.frames
+		defer last.release()
+		if err != ErrCameraTimeout || src.opens != 2 || src.closes != 2 || last.info.PTSUs != 2 {
+			t.Fatalf("camera recovery: %v opens=%d closes=%d last=%d", err, src.opens, src.closes, last.info.PTSUs)
 		}
-		(<-in.frames).release()
 	})
 }
 

@@ -107,6 +107,7 @@ type Source struct {
 	Target    string // platform handle / rect / device path / PipeWire node ID
 	Minimized bool
 	Pick      func(context.Context, Source) (Source, func(), error)
+	closed    <-chan struct{} // Portal permission lifetime, including across worker replacements.
 	openFD    func(context.Context) (*os.File, string, error)
 }
 

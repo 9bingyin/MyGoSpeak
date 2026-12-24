@@ -2,20 +2,23 @@ use std::time::Instant;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_NOTACCEPTING,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes,
-    MFCreateDeviceSource, MFCreateMediaType, MFCreateSourceReaderFromMediaSource,
-    MFEnumDeviceSources, MFGetStrideForBitmapInfoHeader, MFMediaType_Video, MFSTARTUP_LITE,
-    MFShutdown, MFStartup, MFVideoFormat_RGB32,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED, MF_VERSION, MFCreateAttributes, MFCreateDeviceSource,
+    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
+    MFGetStrideForBitmapInfoHeader, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 
 use super::{BgraFrame, LiveError};
 
 pub(super) struct MfCameraCapture {
-    reader: IMFSourceReader,
+    reader: Option<IMFSourceReader>,
+    restart_target: Option<String>,
     width: usize,
     height: usize,
     pub(super) start: Instant,
@@ -132,8 +135,28 @@ impl MfCameraCapture {
             mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
             reader.SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, None, &mt)?;
 
+            let (width, height, stride) = Self::format(&reader)?;
+            Ok(Self {
+                reader: Some(reader),
+                restart_target: Some(target.to_owned()),
+                width,
+                height,
+                start: Instant::now(),
+                info: format!("win-mf-camera {width}x{height}"),
+                stride,
+                _mf: mf,
+            })
+        }
+    }
+
+    fn format(reader: &IMFSourceReader) -> Result<(usize, usize, i32), LiveError> {
+        // SAFETY: the reader is live on its opening thread.
+        unsafe {
             let actual =
                 reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32)?;
+            if actual.GetGUID(&MF_MT_SUBTYPE)? != MFVideoFormat_RGB32 {
+                return Err(LiveError::Invalid("camera no longer outputs RGB32"));
+            }
             let packed = actual.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let width = (packed >> 32) as usize;
             let height = (packed & 0xffff_ffff) as usize;
@@ -146,15 +169,7 @@ impl MfCameraCapture {
                 Ok(s) => s as i32,
                 Err(_) => MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.data1, width as u32)?,
             };
-            Ok(Self {
-                reader,
-                width,
-                height,
-                start: Instant::now(),
-                info: format!("win-mf-camera {width}x{height}"),
-                stride,
-                _mf: mf,
-            })
+            Ok((width, height, stride))
         }
     }
 
@@ -165,23 +180,55 @@ impl MfCameraCapture {
         // thread. Row offsets and lengths are checked against the locked buffer
         // before reading, and the slices are consumed before Unlock.
         unsafe {
-            self.reader.ReadSample(
+            let reader = self.reader.as_ref().ok_or(LiveError::Closed("camera"))?;
+            if let Err(err) = reader.ReadSample(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32,
                 0,
                 None,
                 Some(&raw mut flags),
                 None,
                 Some(&raw mut sample),
-            )?;
+            ) {
+                // Never retry device invalidation, access denial or unknown driver errors.
+                if !matches!(
+                    err.code(),
+                    MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED
+                        | MF_E_NOTACCEPTING
+                        | MF_E_TRANSFORM_STREAM_CHANGE
+                ) {
+                    return Err(err.into());
+                }
+                let Some(target) = self.restart_target.take() else {
+                    return Err(err.into());
+                };
+                drop(self.reader.take());
+                if !cameras()?.iter().any(|device| device.id == target) {
+                    return Err(err.into());
+                }
+                eprintln!("MF camera restarting: {err}");
+                let mut next = Self::open(&target)?;
+                next.start = self.start;
+                next.restart_target = None;
+                *self = next;
+                return Ok(None);
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err(LiveError::Backend(format!(
+                    "camera reader failed (flags={flags:#x})"
+                )));
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                return Err(LiveError::Closed("camera stream"));
+            }
             if flags
-                & (MF_SOURCE_READERF_ENDOFSTREAM.0
-                    | MF_SOURCE_READERF_ERROR.0
-                    | MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0) as u32
+                & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0
+                    | MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0) as u32
                 != 0
             {
-                return Err(LiveError::Backend(format!(
-                    "camera disconnected or changed format (flags={flags:#x})"
-                )));
+                (self.width, self.height, self.stride) = Self::format(reader)?;
+                self.info = format!("win-mf-camera {}x{}", self.width, self.height);
+                // The accompanying sample can still belong to the previous layout.
+                return Ok(None);
             }
             let Some(sample) = sample else {
                 return Ok(None);

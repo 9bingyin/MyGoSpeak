@@ -29,7 +29,35 @@ use super::gpu_nv12::{GpuNv12Processor, SourceCopy};
 use super::hdr_lut::{F16SrgbLut, ensure_staging_texture, query_monitor_hdr, read_staging_to_bgra};
 use super::{BgraFrame, LiveError, RawFrame};
 
+#[derive(Clone)]
+pub(super) enum Target {
+    Window(usize),
+    Monitor(super::Monitor),
+}
+
+impl Target {
+    fn handle(&self) -> Result<usize, LiveError> {
+        match self {
+            Self::Window(hwnd) => Ok(*hwnd),
+            Self::Monitor(monitor) => {
+                monitor.check()?;
+                Ok(monitor.handle)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Diagnostics {
+    callbacks: u64,
+    empty: u64,
+    zero_size: u64,
+    exhausted: u64,
+    delivered: u64,
+}
+
 struct WgcSharedState {
+    stats: Diagnostics,
     latest: Option<(usize, usize, Vec<u8>, bool)>,
     spare: Vec<u8>,
     latest_gpu: Option<(u32, u32, SourceCopy)>,
@@ -45,15 +73,17 @@ pub(super) struct WgcCapture {
     session: GraphicsCaptureSession,
     state: Arc<(Mutex<WgcSharedState>, Condvar)>,
     gpu_proc: Option<GpuNv12Processor>,
-    window: bool,
-    handle: usize,
+    target: Target,
+    device: ID3D11Device,
+    pool_blocked: Option<Instant>,
+    recovering: bool,
     max_height: i64,
     color: (bool, f32),
     color_checked: Instant,
     pub(super) fps: u32,
     pub(super) start: Instant,
 
-    pub(super) info: String,
+    info: String,
 }
 
 impl Drop for WgcCapture {
@@ -74,12 +104,13 @@ impl WgcCapture {
         query_monitor_hdr(monitor)
     }
     pub(super) fn open(
-        is_window: bool,
-        handle_raw: usize,
+        target: &Target,
         fps: u32,
         max_height: i64,
         allow_gpu: bool,
     ) -> Result<Self, LiveError> {
+        let is_window = matches!(target, Target::Window(_));
+        let handle_raw = target.handle()?;
         let (is_hdr, sdr_white_nits) = Self::color_info(is_window, handle_raw);
 
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -141,6 +172,7 @@ impl WgcCapture {
 
         let state = Arc::new((
             Mutex::new(WgcSharedState {
+                stats: Diagnostics::default(),
                 latest: None,
                 spare: Vec::new(),
                 latest_gpu: None,
@@ -165,7 +197,7 @@ impl WgcCapture {
         let cb_state = Arc::clone(&state);
         let cb_lut = LazyLock::new(move || F16SrgbLut::new(is_hdr, sdr_white_nits));
         let cb_wgc = Mutex::new(SendWgcCtx {
-            dev: device,
+            dev: device.clone(),
             ctx,
             winrt_dev,
             staging: None,
@@ -175,6 +207,9 @@ impl WgcCapture {
         pool.FrameArrived(
             &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(
                 move |sender, _| {
+                    if let Ok(mut g) = cb_state.0.lock() {
+                        g.stats.callbacks += 1;
+                    }
                     let Some(pool_ref) = sender.as_ref() else {
                         return Ok(());
                     };
@@ -188,7 +223,12 @@ impl WgcCapture {
                     let frame = match pool_ref.TryGetNextFrame() {
                         Ok(frame) => frame,
                         // A successful call can return a null frame when the pool is empty.
-                        Err(err) if err.code().is_ok() => return Ok(()),
+                        Err(err) if err.code().is_ok() => {
+                            if let Ok(mut g) = cb_state.0.lock() {
+                                g.stats.empty += 1;
+                            }
+                            return Ok(());
+                        }
                         Err(err) => return fail(err),
                     };
                     let content_size = match frame.ContentSize() {
@@ -199,6 +239,9 @@ impl WgcCapture {
                         }
                     };
                     if content_size.Width <= 0 || content_size.Height <= 0 {
+                        if let Ok(mut g) = cb_state.0.lock() {
+                            g.stats.zero_size += 1;
+                        }
                         let _ = frame.Close();
                         return Ok(());
                     }
@@ -322,6 +365,7 @@ impl WgcCapture {
             }),
         )?;
 
+        target.handle()?;
         session.StartCapture()?;
 
         let info = format!(
@@ -337,8 +381,10 @@ impl WgcCapture {
             session,
             state,
             gpu_proc,
-            window: is_window,
-            handle: handle_raw,
+            target: target.clone(),
+            device,
+            pool_blocked: None,
+            recovering: false,
             max_height,
             color: (is_hdr, sdr_white_nits),
             color_checked: Instant::now(),
@@ -346,6 +392,21 @@ impl WgcCapture {
             start: Instant::now(),
             info,
         })
+    }
+
+    pub(super) fn backend_info(&self) -> Result<String, LiveError> {
+        let s = {
+            let mut g = self
+                .state
+                .0
+                .lock()
+                .map_err(|_| LiveError::LockPoisoned("WGC"))?;
+            std::mem::take(&mut g.stats)
+        };
+        Ok(format!(
+            "{} callbacks={} empty={} zero_size={} nv12_pool_exhausted={} delivered={}",
+            self.info, s.callbacks, s.empty, s.zero_size, s.exhausted, s.delivered
+        ))
     }
 
     pub(super) fn recycle_bgra(&self, buf: Vec<u8>) {
@@ -356,13 +417,9 @@ impl WgcCapture {
 
     fn reopen(&mut self, allow_gpu: bool) -> Result<(), LiveError> {
         let start = self.start;
-        *self = Self::open(
-            self.window,
-            self.handle,
-            self.fps,
-            self.max_height,
-            allow_gpu,
-        )?;
+        let recovering = self.recovering;
+        *self = Self::open(&self.target, self.fps, self.max_height, allow_gpu)?;
+        self.recovering = recovering;
         self.start = start;
         Ok(())
     }
@@ -377,11 +434,36 @@ impl WgcCapture {
         }
         if self.color_checked.elapsed() >= Duration::from_secs(1) {
             self.color_checked = Instant::now();
-            if Self::color_info(self.window, self.handle) != self.color {
+            let handle = self.target.handle()?;
+            // SAFETY: the capture holds this device for the session lifetime.
+            if let Err(err) = unsafe { self.device.GetDeviceRemovedReason() } {
+                if self.recovering {
+                    return Err(err.into());
+                }
+                eprintln!("WGC device lost, reopening: {err}");
+                self.reopen(self.gpu_proc.is_some())?;
+                self.recovering = true;
+            } else if Self::color_info(matches!(self.target, Target::Window(_)), handle)
+                != self.color
+            {
                 self.reopen(self.gpu_proc.is_some())?;
             }
         }
-        match self.take_frame(timeout_ms) {
+        let result = self.take_frame(timeout_ms);
+        if result.as_ref().is_ok_and(Option::is_some) {
+            self.recovering = false;
+        }
+        match result {
+            Err(err @ (LiveError::Closed(_) | LiveError::Backend(_)))
+                if matches!(self.target, Target::Monitor(_))
+                    && !self.recovering
+                    && (self.gpu_proc.is_none() || matches!(err, LiveError::Closed(_))) =>
+            {
+                eprintln!("WGC monitor session lost, reopening: {err}");
+                self.reopen(self.gpu_proc.is_some())?;
+                self.recovering = true;
+                Ok(None)
+            }
             Err(LiveError::Closed(reason)) => Err(LiveError::Closed(reason)),
             Err(err) if self.gpu_proc.is_some() => {
                 // FrameArrived captured the selected path. Reopen it on this apartment
@@ -403,7 +485,10 @@ impl WgcCapture {
             })
             .map_err(|_| LiveError::LockPoisoned("WGC"))?;
         if g.closed {
-            return Err(LiveError::Closed("shared window"));
+            return Err(LiveError::Closed(match self.target {
+                Target::Window(_) => "shared window",
+                Target::Monitor(_) => "shared monitor",
+            }));
         }
         if let Some(ref e) = g.err {
             return Err(LiveError::Backend(e.clone()));
@@ -430,6 +515,22 @@ impl WgcCapture {
                 });
             if let Ok(mut g) = self.state.0.lock() {
                 g.spare_gpu = Some(slot);
+                match &res {
+                    Ok(None) => {
+                        g.stats.exhausted += 1;
+                        // No callback on a still window is normal. Only count
+                        // actual failed attempts to obtain an NV12 surface.
+                        let blocked = self.pool_blocked.get_or_insert_with(Instant::now);
+                        if blocked.elapsed() >= Duration::from_secs(5) {
+                            return Err(LiveError::Invalid("WGC NV12 pool stalled"));
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        self.pool_blocked = None;
+                        g.stats.delivered += 1;
+                    }
+                    Err(_) => {}
+                }
             }
             return Ok(res?.map(|frame| RawFrame::Gpu {
                 frame,
@@ -443,6 +544,7 @@ impl WgcCapture {
             }));
         }
         Ok(g.latest.take().map(|(w, h, data, is_16f)| {
+            g.stats.delivered += 1;
             RawFrame::Bgra(BgraFrame {
                 width: w as i64,
                 height: h as i64,

@@ -22,6 +22,7 @@ type videoTrack struct {
 
 	ctrlMu       sync.Mutex
 	viewers      [2]int
+	bound        map[*peerVideo]struct{}
 	control      func(publishCtrlReq)
 	lastKey      [2]time.Time
 	lastWriteErr time.Time
@@ -91,6 +92,7 @@ func (t *videoTrack) writeEncoded(trackIdx byte, data []byte, ptsUs int64, log D
 // bound to the primary codec or the H.264 fallback track.
 type peerVideo struct {
 	*videoTrack
+	disconnect     func()
 	fallback       atomic.Bool
 	ssrc           atomic.Uint32
 	report         atomic.Pointer[videoReport]
@@ -108,7 +110,14 @@ func (v *peerVideo) Bind(peer webrtc.TrackLocalContext) (webrtc.RTPCodecParamete
 	if err == nil {
 		v.fallback.Store(fallback)
 		v.ssrc.Store(uint32(peer.SSRC()))
-		t.changeViewers(v.trackIndex(), 1)
+		t.ctrlMu.Lock()
+		if t.bound == nil {
+			t.bound = make(map[*peerVideo]struct{})
+		}
+		t.bound[v] = struct{}{}
+		t.viewers[v.trackIndex()]++
+		t.notifyViewers()
+		t.ctrlMu.Unlock()
 	}
 	return codec, err
 }
@@ -122,16 +131,36 @@ func (v *peerVideo) Unbind(peer webrtc.TrackLocalContext) error {
 	if err := track.Unbind(peer); err != nil {
 		return err
 	}
-	v.changeViewers(idx, -1)
+	v.ctrlMu.Lock()
+	defer v.ctrlMu.Unlock()
+	if _, ok := v.bound[v]; ok {
+		delete(v.bound, v)
+		v.viewers[idx]--
+		v.notifyViewers()
+	}
 	return nil
 }
 
-func (t *videoTrack) changeViewers(idx, delta int) {
+// Remove all bindings of a failed codec together. Late Unbind callbacks
+// must not decrement a replacement viewer's count.
+func (t *videoTrack) failTrack(idx int) {
 	t.ctrlMu.Lock()
 	defer t.ctrlMu.Unlock()
-	t.viewers[idx] += delta
-	if t.viewers[idx] == 0 {
-		t.lastKey[idx] = time.Time{}
+	for peer := range t.bound {
+		if peer.trackIndex() == idx {
+			delete(t.bound, peer)
+			peer.disconnect()
+		}
+	}
+	t.viewers[idx] = 0
+	t.notifyViewers()
+}
+
+func (t *videoTrack) notifyViewers() {
+	for idx, n := range t.viewers {
+		if n == 0 {
+			t.lastKey[idx] = time.Time{}
+		}
 	}
 	if t.control != nil {
 		counts := t.viewers

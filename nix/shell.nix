@@ -35,6 +35,7 @@
             ffmpeg.dev
             libva
             libx11
+            libxrandr
             pipewire.dev
           ]
           ++ lib.optional isDarwin apple-sdk_15;

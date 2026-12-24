@@ -1,5 +1,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <math.h>
 #include <string.h>
 
@@ -43,13 +44,20 @@ void le_cameras(void *ctx, void (*add)(void *, const char *, const char *), LECa
     NSCondition *_ready;
     CVPixelBufferRef _latest;
     NSString *_error;
+    AVCaptureDevice *_device;
+    NSString *_restartReason;
+    BOOL _restarted;
+    BOOL _interrupted;
+    BOOL _checkResume;
     VTPixelTransferSessionRef _transfer;
     CVPixelBufferPoolRef _pool;
     int _maxHeight;
+    int _sourceWidth, _sourceHeight;
+    OSType _sourceFormat;
 }
 - (NSString *)start:(AVCaptureDevice *)device fps:(int)fps height:(int)height;
 - (void)stop;
-- (CVPixelBufferRef)next:(int)timeout dimensions:(int *)dims error:(LECameraError)err;
+- (CVPixelBufferRef)next:(int)timeout dimensions:(int *)dims paused:(int *)paused error:(LECameraError)err;
 @end
 
 static void resetTransfer(VTPixelTransferSessionRef *session) {
@@ -75,12 +83,47 @@ static void resetTransfer(VTPixelTransferSessionRef *session) {
 - (void)failed:(NSNotification *)notice {
     NSError *error = notice.userInfo[AVCaptureSessionErrorKey];
     [_ready lock];
-    _error = error.description ?: notice.name;
+    if ([notice.name isEqualToString:AVCaptureDeviceWasDisconnectedNotification]) {
+        _error = @"camera disconnected";
+    } else if (!_error) {
+        // AVErrorMediaServicesWereReset (-11819) is not declared on every macOS SDK.
+        if (!_restarted && [error.domain isEqualToString:AVFoundationErrorDomain] &&
+            (error.code == AVErrorMediaChanged || error.code == -11819)) {
+            _restartReason = error.description;
+        } else {
+            _error = error.description ?: notice.name;
+        }
+    }
+    CVPixelBufferRelease(_latest);
+    _latest = NULL;
+    [_ready signal];
+    [_ready unlock];
+}
+
+- (void)interrupted:(NSNotification *)notice {
+    (void)notice;
+    [_ready lock];
+    _interrupted = YES;
+    CVPixelBufferRelease(_latest);
+    _latest = NULL;
+    [_ready signal];
+    [_ready unlock];
+}
+
+- (void)resumed:(NSNotification *)notice {
+    (void)notice;
+    [_ready lock];
+    _interrupted = NO;
+    _checkResume = YES;
     [_ready signal];
     [_ready unlock];
 }
 
 - (NSString *)start:(AVCaptureDevice *)device fps:(int)fps height:(int)height {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted)
+        return @"camera access denied";
+    _device = device;
     NSError *error = nil;
     AVCaptureDeviceInput *input = [AVCaptureDeviceInput deviceInputWithDevice:device error:&error];
     if (!input) return error.description ?: @"cannot create camera input";
@@ -141,13 +184,22 @@ static void resetTransfer(VTPixelTransferSessionRef *session) {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         [center addObserver:self selector:@selector(failed:) name:AVCaptureSessionRuntimeErrorNotification object:_session];
         [center addObserver:self selector:@selector(failed:) name:AVCaptureDeviceWasDisconnectedNotification object:device];
+        // Some macOS runtimes only report session errors, not interruptions.
+        CFStringRef const *began = dlsym(
+            RTLD_DEFAULT, "AVCaptureSessionWasInterruptedNotification");
+        CFStringRef const *ended = dlsym(
+            RTLD_DEFAULT, "AVCaptureSessionInterruptionEndedNotification");
+        if (began && ended) {
+            [center addObserver:self selector:@selector(interrupted:) name:(__bridge NSString *)*began object:_session];
+            [center addObserver:self selector:@selector(resumed:) name:(__bridge NSString *)*ended object:_session];
+        }
         [_session startRunning];
     } @finally {
         [device unlockForConfiguration];
     }
     if (!_session.running) {
         [_ready lock];
-        NSString *reason = _error ?: @"camera session did not start";
+        NSString *reason = _error ?: _restartReason ?: @"camera session did not start";
         [_ready unlock];
         return reason;
     }
@@ -162,7 +214,7 @@ static void resetTransfer(VTPixelTransferSessionRef *session) {
     if (!image) return;
     [_ready lock];
     CVPixelBufferRelease(_latest);
-    _latest = CVPixelBufferRetain(image);
+    _latest = (_error || _interrupted || _restartReason) ? NULL : CVPixelBufferRetain(image);
     [_ready signal];
     [_ready unlock];
 }
@@ -197,15 +249,53 @@ static void resetTransfer(VTPixelTransferSessionRef *session) {
     return status ?: VTPixelTransferSessionTransferImage(_transfer, src, *dst);
 }
 
-- (CVPixelBufferRef)next:(int)timeout dimensions:(int *)dims error:(LECameraError)err {
+- (CVPixelBufferRef)next:(int)timeout dimensions:(int *)dims paused:(int *)paused error:(LECameraError)err {
     [_ready lock];
-    if (!_latest && !_error && timeout > 0) {
+    if (!_latest && !_error && ((!_restartReason && !_checkResume) || _interrupted) && timeout > 0) {
         [_ready waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:timeout / 1000.0]];
     }
     NSString *reason = _error;
+    *paused = _interrupted;
+    NSString *restart = _interrupted ? nil : _restartReason;
+    BOOL checkResume = _checkResume && !_interrupted;
+    _checkResume = NO;
+    if (restart) {
+        _restartReason = nil;
+        _restarted = YES;
+    }
     CVPixelBufferRef image = _latest;
     _latest = NULL;
     [_ready unlock];
+    if (checkResume && !reason && !restart && !image && !_session.running) {
+        [_ready lock];
+        if (_restarted) {
+            reason = _error ?: @"camera did not resume";
+        } else if (!_interrupted) {
+            reason = _error;
+            restart = @"camera did not resume";
+            _restarted = YES;
+        }
+        [_ready unlock];
+    }
+    if (!reason && (!image || restart)) {
+        if (!_device.connected) reason = @"camera disconnected";
+        else if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo] != AVAuthorizationStatusAuthorized)
+            reason = @"camera access denied";
+    }
+    if (!reason && restart) {
+        // Only the capture thread may restart; startRunning can post notifications synchronously.
+        resetTransfer(&_transfer);
+        @try {
+            [_session startRunning];
+            if (!_session.running) {
+                [_ready lock];
+                reason = _error ?: restart;
+                [_ready unlock];
+            }
+        } @catch (NSException *exception) {
+            reason = exception.description;
+        }
+    }
     if (reason) {
         failure(err, reason);
         CVPixelBufferRelease(image);
@@ -220,12 +310,19 @@ static void resetTransfer(VTPixelTransferSessionRef *session) {
         CVPixelBufferRelease(image);
         return NULL;
     }
+    OSType format = CVPixelBufferGetPixelFormatType(image);
+    if (width != _sourceWidth || height != _sourceHeight || format != _sourceFormat) {
+        resetTransfer(&_transfer);
+        _sourceWidth = width;
+        _sourceHeight = height;
+        _sourceFormat = format;
+    }
     int h = (_maxHeight > 0 ? MIN(_maxHeight, height) : height) & ~1;
     int w = MAX(2, (int)llround((double)width * h / height / 2) * 2);
     dims[2] = w;
     dims[3] = h;
     if (width == w && height == h &&
-        CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
         CFTypeRef matrix = CVBufferGetAttachment(image, kCVImageBufferYCbCrMatrixKey, NULL);
         if (matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)) return image;
     }
@@ -271,9 +368,9 @@ void le_camera_close(void *ptr) {
     }
 }
 
-CVPixelBufferRef le_camera_next(void *ptr, int timeout, int *dims, LECameraError err) {
+CVPixelBufferRef le_camera_next(void *ptr, int timeout, int *dims, int *paused, LECameraError err) {
     @autoreleasepool {
-        return [(__bridge LECamera *)ptr next:timeout dimensions:dims error:err];
+        return [(__bridge LECamera *)ptr next:timeout dimensions:dims paused:paused error:err];
     }
 }
 

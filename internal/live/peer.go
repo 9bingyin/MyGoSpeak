@@ -2,14 +2,12 @@ package live
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	ts "github.com/honeybbq/teamspeak-go"
@@ -42,14 +40,14 @@ func (log DebugLog) failure(stage string, err error) {
 	if log == nil || err == nil || errors.Is(err, context.Canceled) {
 		return
 	}
-	log.printf("%s %T: %v", stage, err, err)
+	log.printf("%s: %T", stage, err)
 }
 
-func (log DebugLog) peer(id stream.ID, client ts.ClientID) DebugLog {
+func (log DebugLog) peer(client ts.ClientID) DebugLog {
 	if log == nil {
 		return nil
 	}
-	prefix := fmt.Sprintf("stream=%s client=%d ", id, client)
+	prefix := fmt.Sprintf("client=%d ", client)
 	return func(message string) { log(prefix + message) }
 }
 
@@ -86,10 +84,9 @@ func (log DebugLog) connection(codecs []string) (*webrtc.PeerConnection, error) 
 			return nil, err
 		}
 	}
+	// Pion diagnostics may include full candidates, credentials and addresses.
 	var settings webrtc.SettingEngine
-	if log != nil {
-		settings.LoggerFactory = &logging.DefaultLoggerFactory{DefaultLogLevel: logging.LogLevelWarn, Writer: log}
-	}
+	settings.LoggerFactory = &logging.DefaultLoggerFactory{DefaultLogLevel: logging.LogLevelDisabled, Writer: io.Discard}
 	// Gather in parallel across different routes and UDP ports on split networks.
 	stunURLs := []string{
 		"stun:stun.hitv.com:3478",
@@ -97,11 +94,10 @@ func (log DebugLog) connection(codecs []string) (*webrtc.PeerConnection, error) 
 		"stun:stun.nextcloud.com:443",
 	}
 	cfg := webrtc.Configuration{ICEServers: []webrtc.ICEServer{{URLs: stunURLs}}}
-	log.printf("WebRTC codecs=%v ICE servers=%+v", codecs, cfg.ICEServers)
+	log.printf("WebRTC codecs=%v", codecs)
 	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(&engine), webrtc.WithSettingEngine(settings)).NewPeerConnection(cfg)
 	if err == nil && log != nil {
 		pc.OnICEConnectionStateChange(func(state webrtc.ICEConnectionState) { log.printf("ICE state=%s", state) })
-		pc.SCTP().Transport().ICETransport().OnSelectedCandidatePairChange(func(pair *webrtc.ICECandidatePair) { log.printf("ICE selected %s", pair) })
 	}
 	return pc, err
 }
@@ -122,14 +118,6 @@ func (log DebugLog) gather(ctx context.Context, pc *webrtc.PeerConnection) <-cha
 		}
 	})
 	return out
-}
-
-func (log DebugLog) candidate(direction string, c stream.IceCandidate) {
-	if log == nil {
-		return
-	}
-	raw, _ := json.Marshal(webrtc.ICECandidateInit{Candidate: c.Candidate, SDPMid: c.SDPMid, SDPMLineIndex: c.SDPMLineIndex})
-	log.printf("%s ICE %s", direction, raw)
 }
 
 func (m *Manager) signal(log DebugLog, ctx context.Context, pc *webrtc.PeerConnection, peer *stream.Peer, local <-chan stream.IceCandidate) error {
@@ -156,14 +144,13 @@ func (m *Manager) signal(log DebugLog, ctx context.Context, pc *webrtc.PeerConne
 	pc.OnConnectionStateChange(observe)
 	observe(pc.ConnectionState())
 	peer.OnClosed(func(ev stream.PeerClosedEvent) {
-		log.printf("peer closed: %+v", ev)
+		log.printf("peer closed: cause=%s reason=%d", ev.Cause, ev.Reason)
 		cancel(context.Canceled)
 	})
-	peer.OnSignal(func(raw stream.RawSignal) { log.printf("recv signal %s", raw.JSON) })
 	var mu sync.Mutex
 	var pending []webrtc.ICECandidateInit
 	peer.OnAnswer(func(sdp string) {
-		log.printf("recv SDP answer\n%s", sdp)
+		log.printf("recv SDP answer")
 		mu.Lock()
 		defer mu.Unlock()
 		if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
@@ -179,7 +166,6 @@ func (m *Manager) signal(log DebugLog, ctx context.Context, pc *webrtc.PeerConne
 		pending = nil
 	})
 	peer.OnCandidate(func(c stream.IceCandidate) {
-		log.candidate("recv", c)
 		mu.Lock()
 		defer mu.Unlock()
 		v := webrtc.ICECandidateInit{Candidate: c.Candidate, SDPMid: c.SDPMid, SDPMLineIndex: c.SDPMLineIndex}
@@ -208,7 +194,6 @@ func (m *Manager) signal(log DebugLog, ctx context.Context, pc *webrtc.PeerConne
 				return ErrP2pTimeout
 			}
 		case c := <-local:
-			log.candidate("send", c)
 			if err := peer.SendCandidate(ctx, c, stream.SignalOptions{}); err != nil {
 				if cause := context.Cause(ctx); cause != nil {
 					return cause
@@ -271,7 +256,7 @@ func (log DebugLog) readFeedback(sender *webrtc.RTPSender) {
 					}
 					detail += fmt.Sprintf(" remoteJitter=%.2fms", float64(feedback.Reports[0].Jitter)/90)
 				}
-				log.printf("%s RTCP receiver report%s: %+v", track.Kind(), detail, feedback.Reports)
+				log.printf("%s RTCP receiver report%s loss=%d/256", track.Kind(), detail, feedback.Reports[0].FractionLost)
 				lastReport = now
 			case *rtcp.TransportLayerNack:
 				if video != nil {
@@ -318,7 +303,7 @@ func (m *Manager) serve(log DebugLog, ctx context.Context, req *stream.JoinReque
 	if err = pc.SetLocalDescription(offer); err != nil {
 		return err
 	}
-	log.printf("send SDP offer\n%s", offer.SDP)
+	log.printf("send SDP offer")
 	peer, err := req.Accept(ctx, offer.SDP, stream.AcceptOptions{})
 	if err != nil {
 		return err
@@ -337,7 +322,7 @@ type Playback interface {
 }
 
 func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info, settings Settings, audio Playback) (result error) {
-	log := d.Debug.peer(info.ID, info.ClientID)
+	log := d.Debug.peer(info.ClientID)
 	defer func() {
 		d.pending.Store(nil)
 		log.failure("watch", result)
@@ -369,6 +354,7 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 		return err
 	}
 	defer func() { _ = pc.Close() }()
+	var health watchHealth
 	pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		log.printf("recv RTP codec=%s payload=%d ssrc=%d", track.Codec().MimeType, track.PayloadType(), track.SSRC())
 		if track.Kind() == webrtc.RTPCodecTypeAudio {
@@ -378,19 +364,24 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 			id := 1<<32 | uint64(track.SSRC())
 			defer audio.EndStream(id)
 			start := time.Now()
+			lost := false
 			for {
 				pkt, _, err := track.ReadRTP()
 				if err != nil {
 					return
 				}
-				if err = audio.PlayStream(id, pkt.SequenceNumber, time.Since(start).Microseconds(), float64(d.Volume.Load())/100, pkt.Payload); err != nil {
-					cancel(err)
-					return
+				err = audio.PlayStream(id, pkt.SequenceNumber, time.Since(start).Microseconds(), float64(d.Volume.Load())/100, pkt.Payload)
+				if lost != (err != nil) {
+					lost = err != nil
+					log.failure("play stream audio", err)
+					if d.OnAudioLost != nil {
+						d.OnAudioLost(lost)
+					}
 				}
 			}
 		}
 		codec := strings.ToUpper(strings.TrimPrefix(track.Codec().MimeType, "video/"))
-		if err := d.receive(ctx, pc, track, codec, decoders[codec]); err != nil {
+		if err := d.receive(ctx, &health, track, codec, decoders[codec]); err != nil {
 			cancel(err)
 			_ = pc.Close()
 		}
@@ -406,12 +397,11 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 	defer d.rtc.remove(rtc)
 	local := log.gather(ctx, pc)
 	answer := func(offer string) error {
-		log.printf("recv SDP offer\n%s", offer)
+		log.printf("recv SDP offer")
 		sdp, err := answerOffer(pc, offer)
 		if err != nil {
 			return err
 		}
-		log.printf("send SDP answer\n%s", sdp)
 		err = view.Answer(ctx, sdp, stream.SignalOptions{})
 		if err == nil {
 			log.printf("SDP answer sent")
@@ -426,6 +416,12 @@ func (d *Session) Watch(ctx context.Context, s *stream.Streams, info stream.Info
 			cancel(err)
 		}
 	})
+	var monitor sync.WaitGroup
+	monitor.Go(func() { d.monitorWatch(ctx, pc, &health, cancel) })
+	defer func() {
+		cancel(nil)
+		monitor.Wait()
+	}()
 	return d.manager.signal(log, ctx, pc, view.Peer, local)
 }
 
@@ -467,7 +463,7 @@ func answerOffer(pc *webrtc.PeerConnection, offer string) (string, error) {
 	return string(wire), err
 }
 
-func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track *webrtc.TrackRemote, codec string, decoders []string) error {
+func (d *Session) receive(ctx context.Context, health *watchHealth, track *webrtc.TrackRemote, codec string, decoders []string) error {
 	defer d.pending.Store(nil)
 	video := &inboundVideo{ssrc: track.SSRC(), codec: codec}
 	d.inbound.Store(video)
@@ -506,27 +502,6 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 		return err
 	}
 
-	var (
-		pliMu        sync.Mutex
-		lastPLI      time.Time
-		lastFrameNs  atomic.Int64
-		writeStarted atomic.Int64
-	)
-	lastFrameNs.Store(time.Now().UnixNano())
-
-	sendPLI := func(force bool) {
-		now := time.Now()
-		pliMu.Lock()
-		if !force && now.Sub(lastPLI) < 400*time.Millisecond {
-			pliMu.Unlock()
-			return
-		}
-		lastPLI = now
-		pliMu.Unlock()
-		d.Debug.printf("request keyframe ssrc=%d", track.SSRC())
-		d.Debug.failure("send PLI", pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())}}))
-	}
-
 	_ = track.SetReadDeadline(time.Time{})
 	workerErr := make(chan error, 1)
 	go func() {
@@ -546,39 +521,20 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 			}
 			switch kind {
 			case msgYUVShmNotify, msgYUVFrame, msgSharedTexture:
-				lastFrameNs.Store(time.Now().UnixNano())
 				if err := d.receiveFrame(wp, frameShm, kind, payload); err != nil {
 					workerErr <- err
 					return
 				}
+				health.decoded(time.Now())
 			case msgWatchNeedPLI:
-				sendPLI(true)
+				health.mu.Lock()
+				health.needPLI = true
+				health.mu.Unlock()
 			case msgLog:
 				d.Debug.printf("%s", string(payload))
 			case msgError:
 				workerErr <- workerError(string(payload))
 				return
-			}
-		}
-	}()
-
-	sendPLI(true)
-	go func() {
-		tick := time.NewTicker(300 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-tick.C:
-				if start := writeStarted.Load(); start != 0 && time.Since(time.Unix(0, start)) > 8*time.Second {
-					d.Debug.printf("decoder input blocked for 8s")
-					wp.close()
-					return
-				}
-				if !d.Paused.Load() && time.Since(time.Unix(0, lastFrameNs.Load())) >= 600*time.Millisecond {
-					sendPLI(false)
-				}
 			}
 		}
 	}()
@@ -591,15 +547,28 @@ func (d *Session) receive(ctx context.Context, pc *webrtc.PeerConnection, track 
 			readErr = err
 			break
 		}
-		frames, needPLI := reassembler.push(pkt, time.Now())
-		if needPLI {
-			sendPLI(false)
+		if len(pkt.Payload) == 0 {
+			continue
 		}
+		now := time.Now()
+		if health.resync.Load() && health.resync.Swap(false) {
+			// Keep parameter sets but discard fragments from the old ICE path.
+			clear(reassembler.buf)
+			reassembler.dropFrame()
+			reassembler.started = false
+			reassembler.frameStarted = time.Time{}
+		}
+		frames, needPLI := reassembler.push(pkt, now)
+		health.packet(now, len(frames) > 0, needPLI)
 		for _, f := range frames {
 			video.frames.Add(1)
-			writeStarted.Store(time.Now().UnixNano())
+			health.mu.Lock()
+			health.writeStarted = time.Now()
+			health.mu.Unlock()
 			err := wp.in.sendWatchPacket(f, d.Paused.Load())
-			writeStarted.Store(0)
+			health.mu.Lock()
+			health.writeStarted = time.Time{}
+			health.mu.Unlock()
 			if err != nil {
 				readErr = err
 				break

@@ -3085,6 +3085,30 @@ func TestLiveStageKeepsBlackCanvasAndThemedControls(t *testing.T) {
 	}
 }
 
+func TestLiveInterruptionFollowsSession(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7, StreamP2P: true}), nil)
+	watch := w.live.newSession(func() {}, nil)
+	w.live.current.Set(watch)
+	watch.display.OnReconnecting(true)
+	flush()
+	if _, ok := tt.Find(locales.Reconnecting()); !ok {
+		t.Fatal("missing reconnect hint")
+	}
+	host := w.live.newSession(func() {}, &live.Config{})
+	w.live.current.Set(host)
+	host.display.OnAudioLost(true)
+	watch.display.OnReconnecting(false)
+	flush()
+	if _, ok := tt.Find(locales.StreamAudioLost()); !ok {
+		t.Fatal("missing audio hint")
+	}
+	host.display.OnAudioLost(false)
+	flush()
+	if _, ok := tt.Find(locales.StreamAudioLost()); ok {
+		t.Fatal("audio hint remains after recovery")
+	}
+}
+
 func TestLivePreviewFollowsWindowAndChannel(t *testing.T) {
 	snap := teamspeak.ServerSnapshot{Status: ts.StatusConnected, SessionGen: 1, ConnectionID: 1, SelfChannelID: 7}
 	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)

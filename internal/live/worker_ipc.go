@@ -38,6 +38,9 @@ const (
 	msgProbeReady
 	msgSharedTexture
 	msgPublishUpdated
+	msgAudioStatus
+	msgTrackError
+	msgPreviewIdle
 )
 
 const maxIPCMessageSize = 64 << 20
@@ -354,6 +357,13 @@ type publishStartReq struct {
 	ExcludePID       uint32   `json:"exclude_pid"`
 }
 
+func decodeTrackError(payload []byte) (int, error) {
+	if len(payload) < 2 || payload[0] > 1 {
+		return -1, errors.New("invalid encoder failure message")
+	}
+	return int(payload[0]), workerError(string(payload[1:]))
+}
+
 type publishReadyResp struct {
 	BackendInfo string `json:"backend_info"`
 	ColorInfo   string `json:"color_info"`
@@ -374,6 +384,7 @@ type publishUpdate struct {
 }
 
 type publishCtrlReq struct {
+	Resume        bool           `json:"resume,omitempty"`
 	Update        *publishUpdate `json:"update,omitempty"`
 	Viewers       *[2]int        `json:"viewers,omitempty"`
 	ForceKeyframe *int           `json:"force_keyframe,omitempty"` // 0=primary, 1=h264 fallback

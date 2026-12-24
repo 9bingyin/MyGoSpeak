@@ -83,7 +83,9 @@ fn main() {
 
     if target_os == "linux" {
         let mut cap_build = shim("src/capture/linux/shim.c", &target_os);
-        for lib in ["libpipewire-0.3", "x11"] {
+        let libs = ["libpipewire-0.3", "x11", "xrandr"];
+        // Xrandr.h includes Xrender.h, but xrandr.pc lists xrender privately.
+        for lib in libs.into_iter().chain(["xrender"]) {
             let info = pkg_config::Config::new()
                 .cargo_metadata(false)
                 .probe(lib)
@@ -93,7 +95,7 @@ fn main() {
             }
         }
         cap_build.compile("liveengine_linux_capture");
-        for lib in ["libpipewire-0.3", "x11"] {
+        for lib in libs {
             pkg_config::Config::new()
                 .probe(lib)
                 .unwrap_or_else(|e| panic!("failed to find {lib} via pkg-config: {e}"));

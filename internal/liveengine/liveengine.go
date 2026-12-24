@@ -137,8 +137,9 @@ type LiveAudioConfig struct {
 
 // OpusPacketInfo describes one stereo Opus packet written into a caller-owned native.Buffer.
 type OpusPacketInfo struct {
-	Size    int
-	Samples int
+	Size        int
+	Samples     int
+	SourceError string // One selected application stopped; other sources remain active.
 }
 
 // VideoEncoder encodes BGRA, I420, NV12, or GPU-resident frames into Annex-B H.264/HEVC or AV1 OBU packets.

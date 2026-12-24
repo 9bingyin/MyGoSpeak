@@ -98,9 +98,9 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 		active.close()
 		return err
 	}
-	d.Debug.printf("published stream=%s", pub.ID())
+	d.Debug.printf("published")
 	offEnded := pub.OnEnded(func(ev stream.EndedEvent) {
-		d.Debug.printf("stream=%s ended: %+v", pub.ID(), ev)
+		d.Debug.printf("stream ended: cause=%s reason=%d", ev.Cause, ev.Reason)
 		stop(context.Canceled)
 	})
 	var viewerMu sync.Mutex
@@ -121,7 +121,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 	slots := make(chan struct{}, max(1, c.Limit))
 	offRequest := pub.OnRequest(func(r *stream.JoinRequest) {
 		go func() {
-			log := d.Debug.peer(r.StreamID(), r.Viewer().ClientID)
+			log := d.Debug.peer(r.Viewer().ClientID)
 			log.printf("watch requested")
 			request, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -140,7 +140,7 @@ func (d *Session) Publish(ctx context.Context, s *stream.Streams, c Config, even
 				deny(locales.NotApproved())
 				return
 			}
-			if err := d.manager.serve(log, request, r, &peerVideo{videoTrack: videoTrack}, audioTrack, refreshViewer); err != nil {
+			if err := d.manager.serve(log, request, r, &peerVideo{videoTrack: videoTrack, disconnect: cancel}, audioTrack, refreshViewer); err != nil {
 				log.failure("serve", err)
 				if request.Err() == nil && r.State() == stream.RequestPending {
 					deny(locales.CannotConnect())
@@ -303,9 +303,10 @@ func (d *Session) forwardCapture(ctx context.Context, active *publishCapture, vi
 		case <-watchdog.C:
 			return ErrNoCaptureStatus
 		case <-tick.C:
-			if value := d.Paused.Load(); value != paused {
+			resume := d.resumed.Swap(false)
+			if value := d.Paused.Load(); value != paused || resume {
 				paused = value
-				if err := active.wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &paused}); err != nil {
+				if err := active.wp.in.sendJSON(msgPublishCtrl, publishCtrlReq{PreviewPaused: &paused, Resume: resume}); err != nil {
 					return err
 				}
 			}
@@ -338,7 +339,14 @@ func (d *Session) forwardCapture(ctx context.Context, active *publishCapture, vi
 			change.result <- captureResult{}
 			watchdog.Reset(stallTimeout)
 			continue
+		case <-active.closed:
+			return ErrPortalClosed
 		case msg = <-active.messages:
+			select {
+			case <-active.closed:
+				return ErrPortalClosed
+			default:
+			}
 		}
 		if msg.err != nil {
 			return msg.err
@@ -377,6 +385,20 @@ func (d *Session) forwardCapture(ctx context.Context, active *publishCapture, vi
 			ptsUs += offset
 			lastPTS = max(lastPTS, ptsUs)
 			videoTrack.writeEncoded(trackIdx, data, ptsUs, d.Debug)
+		case msgTrackError:
+			idx, cause := decodeTrackError(payload)
+			if idx < 0 {
+				return cause
+			}
+			d.Debug.printf("encoder track=%d unavailable: %v", idx, cause)
+			videoTrack.failTrack(idx)
+		case msgAudioStatus:
+			if len(payload) > 0 {
+				d.Debug.printf("live audio interrupted: %s", payload)
+			}
+			if d.OnAudioLost != nil {
+				d.OnAudioLost(len(payload) > 0)
+			}
 		case msgEncodedAudio:
 			samples, opusData, err := decodeAudioPayload(payload)
 			if err != nil {

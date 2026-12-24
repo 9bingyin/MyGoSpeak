@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/honeybbq/teamspeak-go/stream"
 	"github.com/jezek/xgb"
@@ -14,17 +15,38 @@ import (
 	"mygospeak/locales"
 )
 
+func cameraTarget(dev string, aliases []string) (string, error) {
+	info, err := os.Stat(dev)
+	if err != nil {
+		return "", err
+	}
+	for _, alias := range aliases {
+		if other, err := os.Stat(alias); err == nil && os.SameFile(info, other) {
+			dev = alias
+			break
+		}
+	}
+	// Even a by-id link can be reassigned when cameras lack unique serials.
+	st := info.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d:%d:%d:%s", st.Dev, st.Ino, st.Rdev, dev), nil
+}
+
 func platformSources(kind stream.Source) ([]Source, error) {
 	var out []Source
 	if kind == stream.SourceCamera {
 		devices, _ := filepath.Glob("/dev/video[0-9]*")
+		aliases, _ := filepath.Glob("/dev/v4l/by-id/*")
 		for _, dev := range devices {
+			target, err := cameraTarget(dev, aliases)
+			if err != nil {
+				continue
+			}
 			name, _ := os.ReadFile("/sys/class/video4linux/" + filepath.Base(dev) + "/name")
 			out = append(out, Source{
 				Kind:    kind,
 				Name:    strings.TrimSpace(string(name)) + " · " + filepath.Base(dev),
 				CapKind: "v4l2",
-				Target:  dev,
+				Target:  target,
 			})
 		}
 		return out, nil
@@ -46,7 +68,7 @@ func platformSources(kind stream.Source) ([]Source, error) {
 						Kind:    kind,
 						Name:    locales.ScreenNumber(i + 1),
 						CapKind: "x11_screen",
-						Target:  fmt.Sprintf("%d,%d,%d,%d", int(m.X), int(m.Y), int(m.Width), int(m.Height)),
+						Target:  fmt.Sprintf("%d", m.Name),
 					})
 				}
 			}

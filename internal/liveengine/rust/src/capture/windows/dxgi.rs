@@ -1,5 +1,6 @@
+use super::Monitor;
 use std::ffi::c_void;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -13,8 +14,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::UI::HiDpi::{
@@ -27,7 +29,8 @@ use super::hdr_lut::{F16SrgbLut, ensure_staging_texture, query_monitor_hdr, read
 use super::{BgraFrame, LiveError, RawFrame};
 
 pub(super) struct DxgiScreenCapture {
-    pub(super) monitor_raw: usize,
+    pub(super) monitor: Monitor,
+    checked: Instant,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     dupl: IDXGIOutputDuplication,
@@ -41,18 +44,20 @@ pub(super) struct DxgiScreenCapture {
     pub(super) max_height: i64,
     pub(super) start: Instant,
     pub(super) lost: bool,
+    pub(super) recovering: bool,
 
     pub(super) info: String,
 }
 
 impl DxgiScreenCapture {
     pub(super) fn open(
-        monitor_raw: usize,
+        target: &Monitor,
         fps: u32,
         max_height: i64,
         allow_gpu: bool,
     ) -> Result<Self, LiveError> {
-        let monitor = HMONITOR(monitor_raw as *mut c_void);
+        target.check()?;
+        let monitor = HMONITOR(target.handle as *mut c_void);
 
         // SAFETY: standard DXGI/D3D11 creation and DuplicateOutput1.
         unsafe {
@@ -65,7 +70,7 @@ impl DxgiScreenCapture {
                 while let Ok(output) = adapter.EnumOutputs(oi) {
                     oi += 1;
                     if let Ok(desc) = output.GetDesc() {
-                        if monitor_raw == 0 || desc.Monitor == monitor {
+                        if desc.Monitor == monitor && desc.AttachedToDesktop.as_bool() {
                             // Desktop Duplication returns an unrotated surface. WGC applies the display rotation.
                             if !matches!(
                                 desc.Rotation,
@@ -120,6 +125,7 @@ impl DxgiScreenCapture {
                 let _ = SetThreadDpiAwarenessContext(prev_dpi);
             }
             let dupl = dupl?;
+            target.check()?;
 
             let info = format!(
                 "win-dxgi-dupl1{} hdr={} sdr_white={:.0}nits",
@@ -128,7 +134,8 @@ impl DxgiScreenCapture {
                 sdr_white_nits
             );
             Ok(Self {
-                monitor_raw: monitor.0 as usize,
+                monitor: target.clone(),
+                checked: Instant::now(),
                 device,
                 ctx,
                 dupl,
@@ -142,6 +149,7 @@ impl DxgiScreenCapture {
                 max_height,
                 start: Instant::now(),
                 lost: false,
+                recovering: false,
 
                 info,
             })
@@ -166,6 +174,16 @@ impl DxgiScreenCapture {
             self.gpu_proc = None;
             self.lost = true;
             return Ok(None);
+        }
+        if self.checked.elapsed() >= Duration::from_secs(1) {
+            self.monitor.check()?;
+            self.checked = Instant::now();
+            if query_monitor_hdr(HMONITOR(self.monitor.handle as *mut c_void))
+                != (self.is_hdr, self.sdr_white_nits)
+            {
+                self.lost = true;
+                return Ok(None);
+            }
         }
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
@@ -273,7 +291,12 @@ impl DxgiScreenCapture {
                 })();
                 // SAFETY: paired with AcquireNextFrame Ok(()).
                 if let Err(err) = unsafe { self.dupl.ReleaseFrame() } {
-                    if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    if matches!(
+                        err.code(),
+                        DXGI_ERROR_ACCESS_LOST
+                            | DXGI_ERROR_DEVICE_REMOVED
+                            | DXGI_ERROR_DEVICE_RESET
+                    ) {
                         self.lost = true;
                         return Ok(None);
                     }
@@ -282,7 +305,12 @@ impl DxgiScreenCapture {
                 read_res
             }
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
-            Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+            Err(e)
+                if matches!(
+                    e.code(),
+                    DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+                ) =>
+            {
                 self.lost = true;
                 Ok(None)
             }

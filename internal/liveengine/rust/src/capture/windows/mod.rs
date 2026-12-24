@@ -2,6 +2,7 @@ mod camera;
 mod dxgi;
 mod gpu_nv12;
 mod hdr_lut;
+mod monitor;
 mod wgc;
 
 use super::{BgraFrame, RawCapture, RawFrame};
@@ -9,30 +10,19 @@ use crate::{error::LiveError, mygo::CaptureConfig};
 use camera::MfCameraCapture;
 pub(crate) use camera::cameras;
 use dxgi::DxgiScreenCapture;
+use monitor::Monitor;
 use std::sync::Mutex;
 use std::{
     thread::{self, ThreadId},
     time::Duration,
 };
-use wgc::WgcCapture;
-use windows::Win32::Foundation::POINT;
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use wgc::{Target, WgcCapture};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
 enum WinBackend {
     Dxgi(DxgiScreenCapture),
     Wgc(WgcCapture),
     Camera(MfCameraCapture),
-}
-
-impl WinBackend {
-    fn info(&self) -> &str {
-        match self {
-            Self::Dxgi(d) => &d.info,
-            Self::Wgc(w) => &w.info,
-            Self::Camera(c) => &c.info,
-        }
-    }
 }
 
 struct Apartment(ThreadId);
@@ -82,16 +72,11 @@ pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, Li
     let max_height = cfg.max_height;
     let backend = match cfg.kind.as_str() {
         "screen" => {
-            let mut monitor: usize = cfg.target.parse().unwrap_or(0);
-            if monitor == 0 {
-                // SAFETY: the point is passed by value; the flag requests the primary monitor.
-                monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) }.0
-                    as usize;
-            }
-            match WgcCapture::open(false, monitor, fps, max_height, true) {
+            let monitor = Monitor::parse(&cfg.target)?;
+            match WgcCapture::open(&Target::Monitor(monitor.clone()), fps, max_height, true) {
                 Ok(wgc) => WinBackend::Wgc(wgc),
                 Err(wgc) => WinBackend::Dxgi(
-                    DxgiScreenCapture::open(monitor, fps, max_height, true).map_err(|dxgi| {
+                    DxgiScreenCapture::open(&monitor, fps, max_height, true).map_err(|dxgi| {
                         LiveError::WindowsFallback {
                             dxgi: Box::new(dxgi),
                             wgc: Box::new(wgc),
@@ -105,7 +90,12 @@ pub(super) fn open_capture(cfg: CaptureConfig) -> Result<Box<dyn RawCapture>, Li
                 .target
                 .parse()
                 .map_err(|_| LiveError::Invalid("invalid HWND"))?;
-            WinBackend::Wgc(WgcCapture::open(true, hwnd, fps, max_height, true)?)
+            WinBackend::Wgc(WgcCapture::open(
+                &Target::Window(hwnd),
+                fps,
+                max_height,
+                true,
+            )?)
         }
         "camera" => WinBackend::Camera(MfCameraCapture::open(&cfg.target)?),
         other => return Err(LiveError::CaptureKind(other.to_owned())),
@@ -142,11 +132,19 @@ impl RawCapture for WindowsCapture {
             WinBackend::Wgc(w) => w.next_frame(timeout_ms.max(1) as u32),
             WinBackend::Camera(c) => c.next_frame().map(|opt| opt.map(RawFrame::Bgra)),
         }?;
-        if let WinBackend::Dxgi(d) = &active.backend {
+        if let WinBackend::Dxgi(d) = &mut active.backend {
+            if frame.is_some() {
+                d.recovering = false;
+            }
             if d.lost {
+                if d.recovering {
+                    return Err(LiveError::Invalid(
+                        "DXGI duplication lost again before first frame",
+                    ));
+                }
                 let allow_gpu = d.uses_gpu();
                 let (monitor, fps, max_height, start) =
-                    (d.monitor_raw, d.fps, d.max_height, d.start);
+                    (d.monitor.clone(), d.fps, d.max_height, d.start);
                 let Active { backend, apartment } =
                     g.active.take().ok_or(LiveError::Closed("capture"))?;
                 drop(backend);
@@ -163,7 +161,11 @@ impl RawCapture for WindowsCapture {
             .lock()
             .map_err(|_| LiveError::LockPoisoned("capture"))?;
         let active = g.active.as_ref().ok_or(LiveError::Closed("capture"))?;
-        Ok(active.backend.info().to_owned())
+        match &active.backend {
+            WinBackend::Dxgi(d) => Ok(d.info.clone()),
+            WinBackend::Wgc(w) => w.backend_info(),
+            WinBackend::Camera(c) => Ok(c.info.clone()),
+        }
     }
 
     fn recycle(&self, data: Vec<u8>) {
@@ -182,7 +184,7 @@ impl RawCapture for WindowsCapture {
 }
 
 fn recover_screen(
-    monitor: usize,
+    monitor: Monitor,
     fps: u32,
     max_height: i64,
     start: std::time::Instant,
@@ -190,21 +192,20 @@ fn recover_screen(
 ) -> Result<WinBackend, LiveError> {
     let reopen = |delay| {
         thread::sleep(Duration::from_millis(delay));
-        DxgiScreenCapture::open(monitor, fps, max_height, allow_gpu)
+        DxgiScreenCapture::open(&monitor, fps, max_height, allow_gpu)
     };
     match reopen(50).or_else(|_| reopen(150)).or_else(|_| reopen(400)) {
         Ok(mut dxgi) => {
             dxgi.start = start;
+            dxgi.recovering = true;
             Ok(WinBackend::Dxgi(dxgi))
         }
         Err(dxgi) => {
-            let mut wgc =
-                WgcCapture::open(false, monitor, fps, max_height, allow_gpu).map_err(|wgc| {
-                    LiveError::WindowsFallback {
-                        dxgi: Box::new(dxgi),
-                        wgc: Box::new(wgc),
-                    }
-                })?;
+            let mut wgc = WgcCapture::open(&Target::Monitor(monitor), fps, max_height, allow_gpu)
+                .map_err(|wgc| LiveError::WindowsFallback {
+                dxgi: Box::new(dxgi),
+                wgc: Box::new(wgc),
+            })?;
             wgc.start = start;
             Ok(WinBackend::Wgc(wgc))
         }

@@ -10222,6 +10222,54 @@ func (msgs Messages) StreamNoViewers() string {
 	return Catalog.Format(msgs.locale, "streamNoViewers", nil)
 }
 
+// StreamAudioLost says "直播音频源已中断"
+// in the language the app shows.
+func StreamAudioLost() string {
+	return Catalog.Say("streamAudioLost", nil)
+}
+
+// StreamAudioLost says "直播音频源已中断"
+// in the language of msgs.
+func (msgs Messages) StreamAudioLost() string {
+	return Catalog.Format(msgs.locale, "streamAudioLost", nil)
+}
+
+// StreamVideoTimeout says "等待直播视频数据超时"
+// in the language the app shows.
+func StreamVideoTimeout() string {
+	return Catalog.Say("streamVideoTimeout", nil)
+}
+
+// StreamVideoTimeout says "等待直播视频数据超时"
+// in the language of msgs.
+func (msgs Messages) StreamVideoTimeout() string {
+	return Catalog.Format(msgs.locale, "streamVideoTimeout", nil)
+}
+
+// StreamCameraRecovering says "正在尝试恢复摄像头…"
+// in the language the app shows.
+func StreamCameraRecovering() string {
+	return Catalog.Say("streamCameraRecovering", nil)
+}
+
+// StreamCameraRecovering says "正在尝试恢复摄像头…"
+// in the language of msgs.
+func (msgs Messages) StreamCameraRecovering() string {
+	return Catalog.Format(msgs.locale, "streamCameraRecovering", nil)
+}
+
+// StreamPermissionEnded says "系统已结束屏幕共享"
+// in the language the app shows.
+func StreamPermissionEnded() string {
+	return Catalog.Say("streamPermissionEnded", nil)
+}
+
+// StreamPermissionEnded says "系统已结束屏幕共享"
+// in the language of msgs.
+func (msgs Messages) StreamPermissionEnded() string {
+	return Catalog.Format(msgs.locale, "streamPermissionEnded", nil)
+}
+
 // StreamPaused says "画面已暂停"
 // in the language the app shows.
 func StreamPaused() string {

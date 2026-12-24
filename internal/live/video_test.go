@@ -224,6 +224,44 @@ func forwardTestCapture(t *testing.T, session *Session, control io.Writer) (chan
 	return next, newIPCWriter(w), done
 }
 
+func TestPublisherAudioLossDoesNotStopCapture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lost bool
+		session := &Session{OnAudioLost: func(value bool) { lost = value }}
+		_, out, done := forwardTestCapture(t, session, io.Discard)
+		for _, msg := range []string{"source closed", ""} {
+			if err := out.send(msgAudioStatus, []byte(msg)); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if lost != (msg != "") {
+				t.Fatalf("audio status=%t after %q", lost, msg)
+			}
+		}
+		out.sendError(ErrNoCapture)
+		if err := <-done; err != ErrNoCapture {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestFailedEncoderDisconnectsOnlyItsViewers(t *testing.T) {
+	var counts [2]int
+	track := &videoTrack{viewers: [2]int{1, 2}, control: func(req publishCtrlReq) { counts = *req.Viewers }}
+	primary := &peerVideo{videoTrack: track, disconnect: func() { t.Fatal("primary viewer disconnected") }}
+	track.bound = map[*peerVideo]struct{}{primary: {}}
+	disconnected := 0
+	for range 2 {
+		fallback := &peerVideo{videoTrack: track, disconnect: func() { disconnected++ }}
+		fallback.fallback.Store(true)
+		track.bound[fallback] = struct{}{}
+	}
+	track.failTrack(1)
+	if disconnected != 2 || counts != [2]int{1, 0} || len(track.bound) != 1 {
+		t.Fatalf("disconnected=%d counts=%v remaining=%d", disconnected, counts, len(track.bound))
+	}
+}
+
 func TestPublishedSizeWithoutPreview(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		session := new(Session)

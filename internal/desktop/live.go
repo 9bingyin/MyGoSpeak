@@ -241,6 +241,9 @@ func (w *Window) renderLiveStage() {
 		if session == nil {
 			return
 		}
+		if session.publishing && runtime.GOOS == "windows" {
+			ui.OnCleanup(mygo.Power.OnResume(session.display.SystemResumed))
+		}
 		expanded := w.live.expanded
 		fullscreen := w.live.fullscreen
 		collapse := func() { session.statsOpen.Set(false); fullscreen.Set(false); expanded.Set(false) }
@@ -301,6 +304,13 @@ func (w *Window) renderLiveStage() {
 				s.Background(s.Transparent), s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(5),
 			).Children(func() {
 				height = showLivePicture(&session.display, session.publishing, locales.ConnectingStream())
+				ui.Show(func() bool { return session.reconnecting.Get() || session.audioLost.Get() }, func() {
+					ui.Text(func() string {
+						return ternaryString(session.reconnecting.Get(), locales.Reconnecting(), locales.StreamAudioLost())
+					}).Style(
+						s.Position(s.Absolute), s.Top(44), s.Padding(4, 10), s.Radius(6),
+						s.Background(s.RGBA(0, 0, 0, 0.8)), s.TextColor(s.RGB(255, 255, 255)), s.FontSize(12))
+				})
 				ui.Show(func() bool { return !active.Get() && session.publishing && session.ready.Get() }, func() {
 					ui.Text(locales.StillStreaming()).Style(s.FontWeight(s.Semibold))
 					ui.Text(locales.PreviewPaused()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))

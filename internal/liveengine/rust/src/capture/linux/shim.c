@@ -13,12 +13,14 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
+#include <X11/extensions/Xrandr.h>
 
 #include <pipewire/pipewire.h>
 #include <spa/utils/result.h>
@@ -83,7 +85,7 @@ struct LeLinuxCapture {
     /* X11 state */
     Display *dpy;
     Window xid;
-    int x_off, y_off, req_w, req_h;
+    Atom monitor;
 
     /* V4L2 state */
     int v4l_fd;
@@ -126,14 +128,20 @@ static void pw_on_param_changed(void *userdata, uint32_t id, const struct spa_po
 
     uint8_t buf[1024];
     struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
-    const struct spa_pod *params[1];
+    const struct spa_pod *params[2];
     params[0] = spa_pod_builder_add_object(
         &b,
         SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
         SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd)),
         SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8)
     );
-    pw_stream_update_params(c->pw_stream, params, 1);
+    params[1] = spa_pod_builder_add_object(
+        &b,
+        SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header))
+    );
+    pw_stream_update_params(c->pw_stream, params, 2);
 }
 
 static void pw_on_process(void *userdata) {
@@ -147,8 +155,11 @@ static void pw_on_process(void *userdata) {
     }
 
     struct spa_buffer *buf = b->buffer;
+    const struct spa_meta_header *header = buf ? spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*header)) : NULL;
     if (c->pw_has_format && buf && buf->n_datas > 0 && buf->datas[0].data != NULL &&
-        buf->datas[0].chunk && buf->datas[0].chunk->size > 0) {
+        buf->datas[0].chunk && buf->datas[0].chunk->size > 0 &&
+        !(buf->datas[0].chunk->flags & (SPA_CHUNK_FLAG_CORRUPTED | SPA_CHUNK_FLAG_EMPTY)) &&
+        !(header && (header->flags & (SPA_META_HEADER_FLAG_CORRUPTED | SPA_META_HEADER_FLAG_GAP)))) {
         int w = (int)c->pw_format.size.width;
         int h = (int)c->pw_format.size.height;
         int stride = buf->datas[0].chunk->stride;
@@ -335,6 +346,25 @@ static int x11_err_handler(Display *d, XErrorEvent *e) {
     return 0;
 }
 
+static int x11_monitor_rect(LeLinuxCapture *c, int *x, int *y, int *w, int *h) {
+    int count = 0;
+    XRRMonitorInfo *monitors = XRRGetMonitors(c->dpy, c->xid, True, &count);
+    if (!monitors) return 0;
+    int found = 0;
+    for (int i = 0; i < count; i++) {
+        XRRMonitorInfo *m = &monitors[i];
+        if (m->name != c->monitor) continue;
+        *x = m->x;
+        *y = m->y;
+        *w = m->width;
+        *h = m->height;
+        found = *x >= 0 && *y >= 0 && *w > 0 && *h > 0;
+        break;
+    }
+    XRRFreeMonitors(monitors);
+    return found;
+}
+
 static int open_x11(LeLinuxCapture *c, int is_window, const char *target, char *err_buf, size_t err_cap) {
     c->dpy = XOpenDisplay(NULL);
     if (!c->dpy) {
@@ -359,16 +389,18 @@ static int open_x11(LeLinuxCapture *c, int is_window, const char *target, char *
         snprintf(c->info, sizeof(c->info), "linux-x11-window xid=%lu", (unsigned long)c->xid);
     } else {
         c->xid = DefaultRootWindow(c->dpy);
-        int x = 0, y = 0, w = 0, h = 0;
-        if (target && sscanf(target, "%d,%d,%d,%d", &x, &y, &w, &h) == 4 && w > 0 && h > 0) {
-            c->x_off = x; c->y_off = y; c->req_w = w; c->req_h = h;
-        } else {
-            int scr = DefaultScreen(c->dpy);
-            c->x_off = 0; c->y_off = 0;
-            c->req_w = DisplayWidth(c->dpy, scr);
-            c->req_h = DisplayHeight(c->dpy, scr);
+        if (target && *target) {
+            char *end;
+            c->monitor = strtoul(target, &end, 10);
+            XRRSelectInput(c->dpy, c->xid, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+                           RROutputChangeNotifyMask | RRResourceChangeNotifyMask);
+            int x, y, w, h;
+            if (*end || !c->monitor || c->monitor > UINT32_MAX || !x11_monitor_rect(c, &x, &y, &w, &h)) {
+                set_cap_err(err_buf, err_cap, "X11 monitor unavailable");
+                return -1;
+            }
         }
-        snprintf(c->info, sizeof(c->info), "linux-x11-screen %dx%d+%d+%d", c->req_w, c->req_h, c->x_off, c->y_off);
+        snprintf(c->info, sizeof(c->info), "linux-x11-screen monitor=%lu", c->monitor);
     }
     return 0;
 }
@@ -430,7 +462,7 @@ static int capture_x11_frame(
     XErrorHandler prev = XSetErrorHandler(x11_err_handler);
     x11_error_flag = 0;
 
-    int x = c->x_off, y = c->y_off, w = c->req_w, h = c->req_h;
+    int x = 0, y = 0, w, h;
     if (c->backend == CAP_X11_WINDOW) {
         XWindowAttributes attr;
         if (!c->xid || !XGetWindowAttributes(c->dpy, c->xid, &attr) || x11_window_destroyed(c) ||
@@ -444,10 +476,42 @@ static int capture_x11_frame(
             XSetErrorHandler(prev);
             return reason;
         }
-        x = 0; y = 0; w = attr.width; h = attr.height;
+        w = attr.width; h = attr.height;
+    } else if (c->monitor) {
+        // This connection subscribes only to RandR. Discard changes that
+        // precede the geometry query, not those racing the image read.
+        XEvent event;
+        while (XEventsQueued(c->dpy, QueuedAfterReading)) XNextEvent(c->dpy, &event);
+        if (!c->xid || !x11_monitor_rect(c, &x, &y, &w, &h)) {
+            c->xid = None;
+            XSetErrorHandler(prev);
+            set_cap_err(err_buf, err_cap, "X11 monitor unavailable");
+            return -1;
+        }
+    } else {
+        int scr = DefaultScreen(c->dpy);
+        w = DisplayWidth(c->dpy, scr);
+        h = DisplayHeight(c->dpy, scr);
     }
 
     XImage *img = XGetImage(c->dpy, c->xid, x, y, (unsigned int)w, (unsigned int)h, AllPlanes, ZPixmap);
+    if (c->monitor) {
+        // Events catch changes even if the layout was restored. Some servers
+        // do not emit events for logical monitor edits, so recheck the rect too.
+        int nx, ny, nw, nh;
+        if (!x11_monitor_rect(c, &nx, &ny, &nw, &nh)) {
+            c->xid = None;
+            XSetErrorHandler(prev);
+            if (img) XDestroyImage(img);
+            set_cap_err(err_buf, err_cap, "X11 monitor unavailable");
+            return -1;
+        }
+        if (XEventsQueued(c->dpy, QueuedAlready) || nx != x || ny != y || nw != w || nh != h) {
+            XSetErrorHandler(prev);
+            if (img) XDestroyImage(img);
+            return 0;
+        }
+    }
     if (c->backend == CAP_X11_WINDOW && x11_window_destroyed(c)) {
         XSetErrorHandler(prev);
         if (img) XDestroyImage(img);
@@ -504,9 +568,27 @@ static int capture_x11_frame(
     return 1;
 }
 
-static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t err_cap) {
-    c->v4l_fd = open(dev ? dev : "/dev/video0", O_RDWR | O_NONBLOCK);
-    if (c->v4l_fd < 0) return fail_errno(err_buf, err_cap);
+static int open_v4l2(LeLinuxCapture *c, const char *target, char *err_buf, size_t err_cap) {
+    uintmax_t dev, ino, rdev;
+    int offset = 0;
+    if (!target || sscanf(target, "%ju:%ju:%ju:%n", &dev, &ino, &rdev, &offset) != 3 || !offset || !target[offset]) {
+        set_cap_err(err_buf, err_cap, "invalid V4L2 target");
+        return -1;
+    }
+    int fd = open(target + offset, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return fail_errno(err_buf, err_cap);
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        fail_errno(err_buf, err_cap);
+        close(fd);
+        return -1;
+    }
+    if (!S_ISCHR(st.st_mode) || st.st_dev != dev || st.st_ino != ino || st.st_rdev != rdev) {
+        close(fd);
+        set_cap_err(err_buf, err_cap, "V4L2 device changed");
+        return -1;
+    }
+    c->v4l_fd = fd;
     struct v4l2_format fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -576,8 +658,37 @@ static int open_v4l2(LeLinuxCapture *c, const char *dev, char *err_buf, size_t e
     }
     enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (ioctl(c->v4l_fd, VIDIOC_STREAMON, &type) < 0) return fail_errno(err_buf, err_cap);
-    snprintf(c->info, sizeof(c->info), "linux-v4l2 %s %dx%d", dev ? dev : "/dev/video0", c->v4l_w, c->v4l_h);
+    snprintf(c->info, sizeof(c->info), "linux-v4l2 %dx%d", c->v4l_w, c->v4l_h);
     return 0;
+}
+
+static int decode_v4l2_frame(
+    LeLinuxCapture *c, const struct v4l2_buffer *buf,
+    uint8_t **out_data, int *out_w, int *out_h, char *err_buf, size_t err_cap
+) {
+    const struct V4l2Buf *mapped = &c->v4l_bufs[buf->index];
+    if (buf->bytesused > mapped->length) {
+        set_cap_err(err_buf, err_cap, "V4L2 frame exceeds mapped buffer");
+        return -1;
+    }
+    if (!buf->bytesused || (buf->flags & V4L2_BUF_FLAG_ERROR)) return 0;
+    if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
+        return c->converter.mjpeg(c->v4l_mjpeg, mapped->start, buf->bytesused, out_data, out_w, out_h) == 0;
+    }
+
+    uint64_t needed = (uint64_t)c->v4l_stride * (c->v4l_h - 1) + c->v4l_w * 2;
+    if ((c->v4l_w & 1) || c->v4l_stride < c->v4l_w * 2 || needed > mapped->length) {
+        set_cap_err(err_buf, err_cap, "invalid V4L2 YUYV layout");
+        return -1;
+    }
+    if (buf->bytesused < needed) return 0;
+    if (c->converter.yuyv(c->v4l_converter, mapped->start, c->v4l_stride, c->v4l_w, c->v4l_h, out_data) != 0) {
+        set_cap_err(err_buf, err_cap, "V4L2 frame decode failed");
+        return -1;
+    }
+    *out_w = c->v4l_w;
+    *out_h = c->v4l_h;
+    return 1;
 }
 
 static int capture_v4l2_frame(
@@ -603,44 +714,22 @@ static int capture_v4l2_frame(
     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     buf.memory = V4L2_MEMORY_MMAP;
     if (ioctl(c->v4l_fd, VIDIOC_DQBUF, &buf) < 0) {
-        if (errno == EAGAIN) return 0;
+        if (errno == EAGAIN || errno == EINTR) return 0;
         return fail_errno(err_buf, err_cap);
     }
     if (buf.index >= c->v4l_nbufs) {
         set_cap_err(err_buf, err_cap, "invalid V4L2 buffer index");
         return -1;
     }
-    if (!buf.bytesused || buf.bytesused > c->v4l_bufs[buf.index].length || (buf.flags & V4L2_BUF_FLAG_ERROR) ||
-        (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV && ((c->v4l_w & 1) || c->v4l_stride < c->v4l_w * 2 ||
-        (size_t)c->v4l_stride * (c->v4l_h - 1) + c->v4l_w * 2 > buf.bytesused))) {
-        ioctl(c->v4l_fd, VIDIOC_QBUF, &buf);
-        set_cap_err(err_buf, err_cap, "invalid V4L2 frame");
-        return -1;
-    }
-    int res = -1;
-    const uint8_t *raw = (const uint8_t *)c->v4l_bufs[buf.index].start;
-    if (c->v4l_pixfmt == V4L2_PIX_FMT_MJPEG) {
-        if (c->converter.mjpeg(c->v4l_mjpeg, raw, buf.bytesused, out_data, out_w, out_h) == 0) {
-            *out_stride = (*out_w) * 4;
-            *out_pts_us = now_us();
-            res = 1;
-        }
-    } else if (c->v4l_pixfmt == V4L2_PIX_FMT_YUYV) {
-        if (c->converter.yuyv(c->v4l_converter, raw, c->v4l_stride, c->v4l_w, c->v4l_h, out_data) == 0) {
-            *out_w = c->v4l_w;
-            *out_h = c->v4l_h;
-            *out_stride = c->v4l_w * 4;
-            *out_pts_us = now_us();
-            res = 1;
-        }
-    }
+    int res = decode_v4l2_frame(c, &buf, out_data, out_w, out_h, err_buf, err_cap);
     if (ioctl(c->v4l_fd, VIDIOC_QBUF, &buf) < 0) {
         set_cap_err(err_buf, err_cap, strerror(errno));
         *out_data = NULL;
         return -1;
     }
-    if (res < 0) {
-        set_cap_err(err_buf, err_cap, "V4L2 frame decode failed");
+    if (res == 1) {
+        *out_stride = *out_w * 4;
+        *out_pts_us = now_us();
     }
     return res;
 }

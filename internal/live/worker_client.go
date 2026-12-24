@@ -342,6 +342,7 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*F
 	wp := p.worker
 	ctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	watchPermission(ctx, src.closed, stop)
 	cancel := context.AfterFunc(ctx, wp.close)
 	timeout := time.AfterFunc(6*time.Second, func() { stop(context.DeadlineExceeded) })
 	defer func() {
@@ -373,7 +374,7 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*F
 			return wp.exitError(err)
 		}
 		switch kind {
-		case msgYUVFrame:
+		case msgYUVFrame, msgPreviewIdle:
 			if timeout != nil {
 				if !timeout.Stop() {
 					return context.DeadlineExceeded
@@ -383,6 +384,9 @@ func (p *Previewer) Show(ctx context.Context, src Source, one bool, show func(*F
 				} else {
 					timeout = nil
 				}
+			}
+			if kind == msgPreviewIdle {
+				continue
 			}
 			yuv, decodeErr := decodeYUVPayload(payload)
 			if decodeErr != nil {
