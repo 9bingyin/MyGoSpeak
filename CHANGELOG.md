@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0-alpha.12](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.12) - 2026-12-27
+
+### Added
+
+- Click the server name to view live statistics, server details and recent events. Right-click it to open the server menu.
+- Server announcements and welcome messages support Markdown and TeamSpeak BBCode. The overview also shows the server banner.
+
+### Changed
+
+- Click an empty area to clear your selection in the channel tree or stream source picker.
+
+### Fixed
+
+- Fixed member highlighting on hover and Shift selection after clearing a selection.
+- The microphone test now fades out with the rest of the settings panel.
+- Fixed cases where a stream could capture the wrong source or the preview could block clicks.
+- Improved recovery when a shared window pauses or a stream loses audio or video.
+
 ## [0.1.0-alpha.11](https://github.com/9bingyin/MyGoSpeak/releases/tag/v0.1.0-alpha.11) - 2026-12-24
 
 ### Added
