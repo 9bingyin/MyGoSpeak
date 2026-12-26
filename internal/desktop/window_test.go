@@ -814,6 +814,28 @@ func TestWindowPublishesAccountForEachVoiceConnection(t *testing.T) {
 	}
 }
 
+func TestWindowSettingsPanelFadesOnClose(t *testing.T) {
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	w.SetAudioControls(&fakeAudioService{})
+	w.showSettings(settingsTabVoice)
+	flush()
+	tt.Advance(time.Second)
+	button, ok := tt.Find(locales.TestMic())
+	if !ok {
+		t.Fatal("missing microphone test button")
+	}
+	buttonFill := func() uint8 { return tt.Image().RGBAAt(int(button.X+8), int(button.Center().Y)).R }
+	open := buttonFill()
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(quickMotion.Duration / 2)
+	closing := buttonFill()
+	tt.Advance(quickMotion.Duration)
+	closed := buttonFill()
+	if closing <= min(open, closed) || closing >= max(open, closed) {
+		t.Fatalf("settings content did not fade with the backdrop: %d → %d → %d", open, closing, closed)
+	}
+}
+
 func TestWindowSettingsContentAlignment(t *testing.T) {
 	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
 	bounds := func(label string) ui.Rect {

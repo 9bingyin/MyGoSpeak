@@ -115,11 +115,13 @@ func settingsTabTitle(tab string) string {
 func (w *Window) renderSettingsDialog() {
 	ui.DialogBase(w.settings.open, func(backdrop, panel ui.Element) {
 		backdrop.Style(
-			s.Padding(44, 48), controlMotion,
-			s.Enter(s.Background(s.Transparent)), s.Exit(s.Background(s.Transparent)),
+			s.Padding(44, 48),
+			ui.Animate(&ui.Transition{Animation: quickMotion, Opacity: true, ExitEase: ui.EaseInOut}),
+			s.Enter(s.Opacity(0)), s.Exit(s.Opacity(0)),
 			s.Background(s.RGBA(0, 0, 0, 0.55)),
 		)
 		panel.Label(locales.Settings()).Style(
+			s.Direction(s.Horizontal),
 			s.Padding(0),
 			s.Width(s.Fill),
 			s.Height(s.Fill),
@@ -133,10 +135,8 @@ func (w *Window) renderSettingsDialog() {
 			s.Overflow(s.Clip),
 		)
 
-		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), dialogSlide).Children(func() {
-			w.renderSettingsSidebar()
-			w.renderSettingsContent()
-		})
+		w.renderSettingsSidebar()
+		w.renderSettingsContent()
 	})
 }
 
@@ -395,9 +395,6 @@ func (w *Window) micTestDisabledReason() string {
 }
 
 func (w *Window) renderMicMonitor() {
-	if !w.settings.open.Get() {
-		return
-	}
 	reason := w.micTestDisabledReason()
 	active := ui.NewSignal(false)
 	level := ui.NewSignal(-60.0)
