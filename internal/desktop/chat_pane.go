@@ -45,10 +45,10 @@ func (w *Window) workspaceMode() workspaceMode {
 }
 
 func (w *Window) chatOverlayBottom() float32 {
-	if w.workspaceMode() == workspaceConnected {
+	if w.workspaceMode() == workspaceConnected && !w.serverOpen.Get() {
 		return max(72, w.composerHeight.Get()+8)
 	}
-	return 16
+	return livePreviewInset
 }
 
 func (w *Window) renderMainWorkspace() ui.Element {
@@ -68,8 +68,10 @@ func (w *Window) renderMainWorkspace() ui.Element {
 					ui.DynamicOn(func() uint64 { return w.snapshot.Get().SessionGen }, func(uint64) { w.renderConnectingState() })
 				default:
 					w.renderConnectionBanner()
-					w.renderMessageList()
-					w.renderComposer()
+					ui.Show(w.serverOpen, w.renderServerPage, func() {
+						w.renderMessageList()
+						w.renderComposer()
+					})
 					w.renderLiveStage()
 				}
 			})
@@ -79,16 +81,31 @@ func (w *Window) renderMainWorkspace() ui.Element {
 
 func (w *Window) renderUnifiedToolbar() {
 	toolbar := ui.Toolbar(func() {
-		ui.Text(w.chatHeading).
-			TooltipTruncated().
-			Style(
-				s.FontSize(14),
-				s.FontWeight(s.Semibold),
-				s.SingleLine(true),
-				s.MinWidth(0),
+		ui.Show(w.serverOpen, func() {
+			ui.ButtonBase().
+				Label(locales.BackToChat()).
+				Tooltip(locales.BackToChat()).
+				OnClick(func() { w.serverOpen.Set(false) }).
+				Style(
+					s.Width(30), s.Height(30), s.Radius(7), s.NoShrink(true),
+					s.Align(s.Center), s.Justify(s.Center), s.MarginRight(4), controlMotion,
+					s.TextColor(s.Palette.TextMuted),
+					s.Hover(s.Background(colorRowSelectFill), s.TextColor(s.Palette.Text)),
+					s.Pressed(s.Background(colorRowSelectFill), s.TextColor(s.Palette.Text)),
+				).
+				Children(func() {
+					ui.Icon(iconChevronLeft).Style(s.FontSize(16))
+				})
+			ui.Text(locales.ServerInfo()).Style(
+				s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0),
 			)
-
-		ui.Spacer()
+			ui.Spacer()
+		}, func() {
+			ui.Text(w.chatHeading).TooltipTruncated().Style(
+				s.FontSize(14), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0),
+			)
+			ui.Spacer()
+		})
 	}).
 		Label(locales.Toolbar()).
 		Style(
@@ -589,30 +606,34 @@ func (w *Window) renderMessageList() {
 				s.Justify(s.End),
 			)
 
-		ui.Show(func() bool { return !list.AtEnd() }, func() {
-			ui.Button("").
-				Label(locales.JumpToLatest()).
-				MaterialFunc(w.buttonGlass).
-				OnClick(list.ScrollToEnd).
-				Style(
-					s.Position(s.Absolute),
-					s.Bottom(12),
-					s.When(w.showUpdateNotice, s.Bottom(60)),
-					s.Right(20),
-					s.Padding(6, 12),
-					s.Radius(999),
-					s.Background(colorElevatedBg),
-					s.BorderWidth(1),
-					s.BorderColor(colorHairline),
-					s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.14)}),
-				).
-				Children(func() {
-					ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
-						ui.Icon(iconArrowDown).Style(s.FontSize(12))
-						ui.Text(locales.Latest()).Style(s.FontSize(12))
-					})
+		w.renderJumpToLatest(list.AtEnd, list.ScrollToEnd)
+	})
+}
+
+func (w *Window) renderJumpToLatest(atEnd func() bool, scroll func()) {
+	ui.Show(func() bool { return !atEnd() }, func() {
+		ui.Button("").
+			Label(locales.JumpToLatest()).
+			MaterialFunc(w.buttonGlass).
+			OnClick(scroll).
+			Style(
+				s.Position(s.Absolute),
+				s.Bottom(12),
+				s.When(w.showUpdateNotice, s.Bottom(60)),
+				s.Right(20),
+				s.Padding(6, 12),
+				s.Radius(999),
+				s.Background(colorElevatedBg),
+				s.BorderWidth(1),
+				s.BorderColor(colorHairline),
+				s.Shadow(s.BoxShadow{Y: 4, Blur: 14, Color: s.RGBA(0, 0, 0, 0.14)}),
+			).
+			Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(5)).Children(func() {
+					ui.Icon(iconArrowDown).Style(s.FontSize(12))
+					ui.Text(locales.Latest()).Style(s.FontSize(12))
 				})
-		})
+			})
 	})
 }
 

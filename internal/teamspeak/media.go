@@ -213,6 +213,14 @@ func (s *Session) DownloadChannelImage(ctx context.Context, gen uint64, channel 
 	return downloadChannelImage(ctx, cli, channel, path)
 }
 
+func (s *Session) DownloadServerBanner(ctx context.Context, gen, connection uint64, channel ts.ChannelID, path string) ([]byte, error) {
+	cli, err := s.connectedSession(gen, connection)
+	if err != nil {
+		return nil, err
+	}
+	return downloadChannelImage(ctx, cli, channel, path)
+}
+
 func uploadChannelImage(ctx context.Context, cli *tsclient.Client, channel ts.ChannelID, name string, data []byte) error {
 	if cli.ServerCapabilities().HasExtension(ts.ServerExtensionS3) {
 		return s3Files(cli).Upload(ctx, channel, "/"+name, data, s3.UploadOptions{})

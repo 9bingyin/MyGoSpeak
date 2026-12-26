@@ -32,12 +32,9 @@ func (target MemberTarget) matches(member ts.ClientEntry) bool {
 }
 
 func (s *Session) memberClient(target MemberTarget) (*tsclient.Client, error) {
-	cli, err := s.activeConnectedClient(target.Generation)
+	cli, err := s.connectedSession(target.Generation, target.Session)
 	if err != nil {
 		return nil, err
-	}
-	if cli.Session() != target.Session {
-		return nil, ErrStaleSession
 	}
 	member, ok := cli.View().Client(target.ID)
 	if !ok || !target.matches(member) {
@@ -120,6 +117,25 @@ func (s *Session) PacketLoss(ctx context.Context, gen, connection uint64) (incom
 	}
 	info, err := s.selfConnectionInfo(ctx, cli, connection)
 	return info.IncomingLoss, info.OutgoingLoss, err
+}
+
+func (s *Session) connectedSession(gen, connection uint64) (*tsclient.Client, error) {
+	cli, err := s.activeConnectedClient(gen)
+	if err != nil {
+		return nil, err
+	}
+	if cli.Session() != connection {
+		return nil, ErrStaleSession
+	}
+	return cli, nil
+}
+
+func (s *Session) ServerVariables(ctx context.Context, gen, connection uint64) (ts.Properties, error) {
+	cli, err := s.connectedSession(gen, connection)
+	if err != nil {
+		return nil, err
+	}
+	return cli.GetServerVariables(ctx)
 }
 
 func (s *Session) selfConnectionInfo(ctx context.Context, cli *tsclient.Client, session uint64) (ConnectionInfo, error) {

@@ -85,6 +85,7 @@ type SessionService interface {
 	DownloadArtwork(context.Context, uint64, teamspeak.Artwork) ([]byte, error)
 	SendImage(context.Context, uint64, ts.ChannelID, *teamspeak.ImageUpload) error
 	DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error)
+	DownloadServerBanner(context.Context, uint64, uint64, ts.ChannelID, string) ([]byte, error)
 	SetAccount(*teamspeak.AccountProfile, func(bookmarkID, address string) (bool, bool))
 	Streams(uint64, uint64) (*stream.Streams, func(string), error)
 	ForgetConnection(context.Context) error
@@ -96,6 +97,7 @@ type SessionService interface {
 	SetStreamLogCallback(func())
 	RoundTrip() (tsclient.RoundTripEstimate, bool)
 	PacketLoss(ctx context.Context, gen, connection uint64) (incoming, outgoing *float64, err error)
+	ServerVariables(ctx context.Context, gen, connection uint64) (ts.Properties, error)
 	Connect(ctx context.Context, params teamspeak.ConnectParams) error
 	Reconnect(ctx context.Context) error
 	SetClientInfo(info string)
@@ -236,6 +238,8 @@ type Window struct {
 	flushConfig           func()
 	flushState            func()
 
+	serverOpen    *ui.Signal[bool]
+	serverTab     *ui.Signal[int]
 	treeExpanded  *ui.Set[treeNodeKey]
 	treeSelection *ui.Set[treeNodeKey]
 	memberDrag    *ui.Signal[*memberDrag]
@@ -323,6 +327,8 @@ func NewWindow(service SessionService, stores Stores, dispatch func(func())) *Wi
 		storageClearing:    ui.NewSignal(storageKindKey("")),
 		memoryLimitEnabled: ui.NewSignal(memoryDefaults.LimitEnabled),
 		memoryLimitMB:      ui.NewSignal(memoryDefaults.LimitMB),
+		serverOpen:         ui.NewSignal(false),
+		serverTab:          ui.NewSignal(0),
 		treeExpanded:       ui.NewSet[treeNodeKey](),
 		treeSelection:      ui.NewSet[treeNodeKey](),
 		memberDrag:         ui.NewSignal[*memberDrag](nil),
@@ -564,6 +570,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.soundChanges(previous, snap, newConnection)
 	}
 	if newConnection || snap.SelfChannelID != previous.SelfChannelID || snap.Status != ts.StatusConnected {
+		w.serverOpen.Set(false)
 		if w.audio.service != nil {
 			w.audio.service.SetPTT(false, 0)
 		}
@@ -579,6 +586,7 @@ func (w *Window) applySnapshot(snap teamspeak.ServerSnapshot) {
 		w.passwordPrompt.Set(nil)
 	}
 	if newConnection {
+		w.serverTab.Set(0)
 		w.memberPrompt.Set(nil)
 		w.cancelMedia()
 		w.mediaCtx, w.cancelMedia = context.WithCancel(w.ctx)

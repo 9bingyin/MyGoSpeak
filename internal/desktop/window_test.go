@@ -121,6 +121,9 @@ func (f *fakeSessionService) SendImage(ctx context.Context, gen uint64, channel 
 	}
 	return f.SendMessage(ctx, gen, ts.TextMessageTargetChannel, 0, image.Caption)
 }
+func (f *fakeSessionService) DownloadServerBanner(ctx context.Context, gen, _ uint64, channel ts.ChannelID, path string) ([]byte, error) {
+	return f.DownloadChannelImage(ctx, gen, channel, path)
+}
 func (f *fakeSessionService) DownloadChannelImage(context.Context, uint64, ts.ChannelID, string) ([]byte, error) {
 	if f.channelImage == nil {
 		return nil, errors.ErrUnsupported
@@ -159,6 +162,7 @@ type fakeSessionService struct {
 	nextListener uint64
 
 	memberConnection func(context.Context, teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error)
+	serverVariables  func(context.Context, uint64, uint64) (ts.Properties, error)
 	clientInfo       string
 	channelImage     []byte
 	connectCalls     []teamspeak.ConnectParams
@@ -191,6 +195,13 @@ func newFakeSessionService(initial teamspeak.ServerSnapshot) *fakeSessionService
 
 func (f *fakeSessionService) PacketLoss(context.Context, uint64, uint64) (*float64, *float64, error) {
 	return new(0.012), new(0.0), nil
+}
+
+func (f *fakeSessionService) ServerVariables(ctx context.Context, gen, connection uint64) (ts.Properties, error) {
+	if f.serverVariables != nil {
+		return f.serverVariables(ctx, gen, connection)
+	}
+	return nil, nil
 }
 
 func (f *fakeSessionService) RoundTrip() (tsclient.RoundTripEstimate, bool) {
@@ -1150,6 +1161,421 @@ func TestWindowEmptyStateAndConnectFlow(t *testing.T) {
 	}
 	if len(saved) != 1 || saved[0].Name != "My Server" {
 		t.Fatalf("expected bookmark saved, got %+v", saved)
+	}
+}
+
+func TestServerWelcomeLink(t *testing.T) {
+	tt := ui.NewTester(func() {
+		renderServerWelcome("Welcome to TeamSpeak, check [URL]www.teamspeak.com[/URL] for latest information", serverLinkOpener())
+	}, 540, 200)
+	defer tt.Close()
+	link, ok := tt.AccessByRole(ui.RoleLink, "www.teamspeak.com")
+	if !ok || tt.HasText("[URL]") {
+		t.Fatalf("default server welcome: %v", tt.Texts())
+	}
+	tt.ClickAt(link.Bounds.Center())
+	if urls := tt.OpenedURLs(); len(urls) != 1 || urls[0] != "https://www.teamspeak.com" {
+		t.Fatalf("welcome link opened %v", urls)
+	}
+}
+
+func TestServerWelcomeStyleAndBannerURL(t *testing.T) {
+	var st welcomeStyle
+	st.apply("size=+2")
+	st.apply("size=invalid")
+	if got := st.size; got != 21 {
+		t.Fatalf("invalid nested size overwrote outer size: %v", got)
+	}
+	st.apply("/size")
+	st.apply("size=18")
+	if got := st.size; got != 18 {
+		t.Fatalf("numeric size = %v, want 18", got)
+	}
+	st.apply("size=999")
+	if got := st.size; got != 42 {
+		t.Fatalf("clamped max size = %v, want 42", got)
+	}
+	st.apply("color=#1574db")
+	st.apply("color=notacolor")
+	if got := st.color; !got.IsSet() {
+		t.Fatal("invalid nested color cleared outer color")
+	}
+
+	if got := serverBannerURL("https://cdn.example.org/banner.png"); got != "https://cdn.example.org/banner.png" {
+		t.Fatalf("valid https banner rejected: %q", got)
+	}
+	for _, bad := range []string{
+		"http://cdn.example.org/banner.png",
+		"https://localhost/banner.png",
+		"https://127.0.0.1/banner.png",
+		"https://192.168.1.10/banner.png",
+		"https://[::1]/banner.png",
+		"https://[::ffff:127.0.0.1]/banner.png",
+		"https://100.64.0.5/banner.png",
+		"https://169.254.1.1/banner.png",
+		"https://user:pass@cdn.example.org/banner.png",
+	} {
+		if got := serverBannerURL(bad); got != "" {
+			t.Fatalf("unsafe banner URL accepted: %q -> %q", bad, got)
+		}
+	}
+}
+
+type bannerSession struct {
+	*fakeSessionService
+	requests chan string
+}
+
+func (s *bannerSession) DownloadServerBanner(ctx context.Context, gen, connection uint64, channel ts.ChannelID, path string) ([]byte, error) {
+	if gen != 1 || connection != 2 || channel != 9 {
+		return nil, teamspeak.ErrStaleSession
+	}
+	select {
+	case s.requests <- path:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return s.channelImage, nil
+}
+
+func TestServerBannerRefreshAndLink(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{SessionGen: 1, ConnectionID: 2, Status: ts.StatusConnected, SelfChannelID: 7, Address: "voice.example.org"}
+	interval := time.Second
+	mode := ts.BannerModeAdjustKeepAspect
+	snap.View.Server = tsclient.ViewServer{
+		BannerImageURL: "ts3image://a%20b.png?channel=9&path=/images&server=untrusted",
+		BannerURL:      "example.org/banner?token=secret", BannerMode: &mode, BannerInterval: &interval,
+	}
+	svc := &bannerSession{newFakeSessionService(snap), make(chan string, 4)}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	svc.channelImage = buf.Bytes()
+	_, tt, flush := newTestHarness(t, svc, nil)
+	if err := tt.Click(snap.ServerTitle()); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "banner", func() bool { _, ok := tt.Find(locales.ServerWebsite()); return ok })
+	if path := <-svc.requests; path != "/images/a b.png" {
+		t.Fatalf("wrong banner file %q", path)
+	}
+	tt.Advance(50 * time.Second)
+	if len(svc.requests) > 0 {
+		t.Fatal("banner refreshed before the minimum interval")
+	}
+	tt.Advance(11 * time.Second)
+	waitForUI(t, flush, "banner refreshed", func() bool { return len(svc.requests) > 0 })
+	if err := tt.Click(locales.ServerWebsite()); err != nil || !tt.HasText("https://example.org") || tt.HasText("token=") {
+		t.Fatalf("banner link confirmation: %v %v", err, tt.Texts())
+	}
+	if err := tt.Click(locales.OpenExternalLink()); err != nil || !slices.Equal(tt.OpenedURLs(), []string{"https://example.org/banner?token=secret"}) {
+		t.Fatalf("banner link did not preserve its destination: %v", err)
+	}
+}
+
+func TestServerMixedNotice(t *testing.T) {
+	tt := ui.NewTester(func() {
+		renderServerWelcome("[color=red][center]Hello[/center][/color]\n[color=green][url=https://example.org][b]Site[/b][/url] ||secret||[/color]\n\n- First\n- Second", serverLinkOpener())
+	}, 520, 340)
+	defer tt.Close()
+	if !tt.HasText("Hello") || tt.HasText(":::") || tt.HasText("[url") || tt.HasText("secret") || !tt.HasText("Second") {
+		t.Fatal(tt.Texts())
+	}
+	if err := tt.Click(locales.FormatReveal()); err != nil || !tt.HasText("secret") {
+		t.Fatalf("reveal spoiler: %v %v", err, tt.Texts())
+	}
+	if err := tt.Click("Site"); err != nil || !tt.HasText(locales.OpenExternalLinkPrompt()) {
+		t.Fatalf("nested link: %v %v", err, tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	if len(tt.OpenedURLs()) != 0 {
+		t.Fatal("cancelled external link opened")
+	}
+}
+
+func TestServerStyledMarkdown(t *testing.T) {
+	const message = "[color=red]Hello ==hi== H~2~O x^3^[/color]\n\nBefore\n\n`[size=42]`\n\nAfter"
+	tt := ui.NewTester(func() { renderServerWelcome(message, serverLinkOpener()) }, 520, 340)
+	defer tt.Close()
+	before, found := tt.Find("Before")
+	after, ok := tt.Find("After")
+	if !tt.HasText("Hello hi H2O x3") || !tt.HasText("[size=42]") || !found || !ok || after.H != before.H {
+		t.Fatal(tt.Texts(), before, after)
+	}
+}
+
+func TestServerVariablesCancelledOnSwitch(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{SessionGen: 1, ConnectionID: 1, Status: ts.StatusConnected, Address: "voice.example.org"}
+	svc := newFakeSessionService(snap)
+	cancelled := make(chan struct{})
+	svc.serverVariables = func(ctx context.Context, _, connection uint64) (ts.Properties, error) {
+		if connection == 1 {
+			<-ctx.Done()
+			close(cancelled)
+			return nil, ctx.Err()
+		}
+		return ts.Properties{"virtualserver_total_ping": "22"}, nil
+	}
+	w, tt, flush := newTestHarness(t, svc, nil)
+	if err := tt.Click(snap.ServerTitle()); err != nil {
+		t.Fatal(err)
+	}
+	snap.ConnectionID++
+	w.applySnapshot(snap)
+	flush()
+	if err := tt.Click(snap.ServerTitle()); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "new connection stats and previous request cancelled", func() bool {
+		select {
+		case <-cancelled:
+			return tt.HasText("22.0 ms") && !tt.HasText(locales.Retry())
+		default:
+			return false
+		}
+	})
+}
+
+func TestServerVariablesErrorRetryAndHiddenPause(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{
+		SessionGen: 1, ConnectionID: 1, Status: ts.StatusConnected, SelfChannelID: 7,
+		Address: "voice.example.org", ServerUID: "server-uid",
+	}
+	snap.View.Server = tsclient.ViewServer{Name: "Test Server"}
+	var calls sync.Mutex
+	count := 0
+	svc := newFakeSessionService(snap)
+	svc.serverVariables = func(context.Context, uint64, uint64) (ts.Properties, error) {
+		calls.Lock()
+		count++
+		n := count
+		calls.Unlock()
+		if n == 1 {
+			return nil, errors.New("server variables unavailable")
+		}
+		return ts.Properties{
+			"virtualserver_clientsonline":      strconv.Itoa(n + 10),
+			"virtualserver_queryclientsonline": "1",
+			"virtualserver_uptime":             "3660",
+			"virtualserver_total_ping":         "12.0",
+			"virtualserver_client_connections": "9",
+		}, nil
+	}
+	w, tt, flush := newTestHarness(t, svc, nil)
+	tt.Resize(800, 600)
+	w.sidebarWidth.Set(400)
+	flush()
+	if err := tt.Click(snap.ServerTitle()); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "server variables error state", func() bool {
+		return tt.HasText("server variables unavailable") && tt.HasText(locales.Retry())
+	})
+	if err := tt.Click(locales.Retry()); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, flush, "server variables retry recovery", func() bool {
+		return tt.HasText("12.0 ms") && tt.HasText("9")
+	})
+
+	uptime, ok := tt.Find(locales.ServerUptime())
+	loss, found := tt.Find(locales.AvgLoss())
+	if !ok || !found || loss.Y <= uptime.Y || loss.X != uptime.X {
+		t.Fatalf("narrow server stats should use two rows: %v %v", uptime, loss)
+	}
+	if err := tt.Click(locales.ServerEvents()); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText(locales.ServerUsers("11")) {
+		t.Fatal(tt.Texts())
+	}
+	tt.SetWindowHidden(true)
+	flush()
+	calls.Lock()
+	beforeHidden := count
+	calls.Unlock()
+	tt.Advance(teamspeak.ConnectionInfoInterval + time.Second)
+	flush()
+	calls.Lock()
+	afterHidden := count
+	calls.Unlock()
+	if afterHidden != beforeHidden {
+		t.Fatalf("hidden window kept polling ServerVariables: %d -> %d", beforeHidden, afterHidden)
+	}
+
+	tt.SetWindowHidden(false)
+	flush()
+	tt.Advance(teamspeak.ConnectionInfoInterval + time.Second)
+	waitForUI(t, flush, "online count updated on events tab", func() bool {
+		return tt.HasText(locales.ServerUsers("12"))
+	})
+}
+
+func TestServerEventJumpAvoidsUpdateNotice(t *testing.T) {
+	snap := teamspeak.ServerSnapshot{SessionGen: 1, ConnectionID: 1, Status: ts.StatusConnected, Address: "voice.example.org"}
+	for i := range 50 {
+		snap.Messages = append(snap.Messages, teamspeak.ChatMessage{ID: uint64(i + 1), Target: ts.TextMessageTargetServer, Body: strconv.Itoa(i)})
+	}
+	w, tt, flush := newTestHarness(t, newFakeSessionService(snap), nil)
+	for _, label := range []string{snap.ServerTitle(), locales.ServerEvents()} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt.Advance(time.Second)
+	tt.Scroll(ui.Point{X: 700, Y: 420}, 0, -1600)
+	w.updates.phase.Set(updateAvailable)
+	flush()
+	tt.Advance(time.Second)
+	jump, found := tt.Find(locales.JumpToLatest())
+	notice, ok := tt.Find(locales.UpdatesFound())
+	if !found || !ok || jump.Y+jump.H > notice.Y {
+		t.Fatalf("jump button %v obscured by update notice %v", jump, notice)
+	}
+}
+
+func TestWindowServerNavigation(t *testing.T) {
+	encOn := ts.CodecEncryptionModeForcedOn
+	encOff := ts.CodecEncryptionModeForcedOff
+	hostMode := ts.HostMessageNone
+	snap := teamspeak.ServerSnapshot{
+		SessionGen: 1, ConnectionID: 1, Status: ts.StatusConnected, SelfChannelID: 7,
+		Address: "voice.example.org", ServerUID: "server-uid",
+		Messages: []teamspeak.ChatMessage{
+			{ID: 1, Target: ts.TextMessageTargetChannel, ChannelID: 7, Body: "channel message"},
+			{ID: 2, Target: ts.TextMessageTargetServer, SenderName: "Alice", Body: "server message"},
+			{ID: 3, Target: ts.TextMessageTargetServer, Poke: true, Body: "private poke"},
+			{ID: 4, Target: ts.TextMessageTargetClient, Body: "private message"},
+		},
+	}
+	snap.View.Server = tsclient.ViewServer{
+		Name:                "Test Server",
+		CodecEncryptionMode: &encOn,
+		HostMessageMode:     &hostMode,
+		HostMessage:         "disabled notice",
+		WelcomeMessage:      "[center][size=+2][color=#1574db][b]Welcome[/b][/color][/size]\n[url=https://example.org]Server rules[/url][/center]",
+		HostButtonTooltip:   "Community Site",
+		HostButtonURL:       "https://community.example.org",
+		Raw: ts.Properties{
+			"virtualserver_version":  "3.13.7",
+			"virtualserver_platform": "Linux",
+			"virtualserver_created":  "1704067200",
+		},
+	}
+	svc := newFakeSessionService(snap)
+	svc.serverVariables = func(context.Context, uint64, uint64) (ts.Properties, error) {
+		return ts.Properties{
+			"virtualserver_uptime":                         "90061",
+			"virtualserver_total_ping":                     "18.5000",
+			"virtualserver_total_packetloss_total":         "0.0050",
+			"virtualserver_client_connections":             "42",
+			"virtualserver_clientsonline":                  "10",
+			"virtualserver_queryclientsonline":             "1",
+			"virtualserver_needed_identity_security_level": "16",
+			"virtualserver_flag_password":                  "1",
+		}, nil
+	}
+	w, tt, flush := newTestHarness(t, svc, nil)
+	click := func(label string) {
+		t.Helper()
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.composer.InsertText("channel draft")
+	click(snap.ServerTitle())
+	if !tt.HasText("Welcome") || tt.HasText("[color") || tt.HasText("[size") || tt.HasText(locales.ConnectMenu()) || tt.HasText("channel message") {
+		t.Fatalf("server header should open server info: %v", tt.Texts())
+	}
+	if tt.HasText("disabled notice") || !tt.HasText("Linux") || !tt.HasText(locales.ServerEncryptionOn()) {
+		t.Fatalf("missing static server details: %v", tt.Texts())
+	}
+	waitForUI(t, flush, "live server variables", func() bool {
+		return tt.HasText(locales.ServerUsers("9")) && tt.HasText("18.5 ms") && tt.HasText("0.5%") && tt.HasText("42") && tt.HasText("16") && tt.HasText(locales.Enabled())
+	})
+	click(locales.ServerWebsite())
+	if len(tt.OpenedURLs()) != 0 || !tt.HasText("https://community.example.org") {
+		t.Fatal("untrusted website did not prompt before opening")
+	}
+	click(locales.OpenExternalLink())
+	if urls := tt.OpenedURLs(); len(urls) != 1 || urls[0] != "https://community.example.org" {
+		t.Fatalf("website row opened %v", urls)
+	}
+	if tt.HasText(locales.Secure()) || tt.HasText(locales.Insecure()) {
+		t.Fatalf("ordinary encrypted server should remain unbadged: %v", tt.Texts())
+	}
+	snap.View.Server.CodecEncryptionMode = &encOff
+	snap.View.Revision++
+	svc.publish(snap)
+	flush()
+	if !tt.HasText(locales.Insecure()) {
+		t.Fatalf("unencrypted server should show warning badge: %v", tt.Texts())
+	}
+	beforeUID, ok := tt.Find(locales.UniqueId())
+	if !ok {
+		t.Fatal("missing unique id row")
+	}
+	copyAddress := locales.Copy() + " " + locales.ServerAddress()
+	copyUID := locales.Copy() + " " + locales.UniqueId()
+	if err := tt.Hover(copyAddress); err != nil {
+		t.Fatal(err)
+	}
+	if afterUID, ok := tt.Find(locales.UniqueId()); !ok || afterUID != beforeUID {
+		t.Fatalf("hover shifted adjacent row: %+v -> %+v", beforeUID, afterUID)
+	}
+	click(locales.ServerAddress())
+	if got := tt.Clipboard(); got != "" {
+		t.Fatalf("clicking address label should not copy: %q", got)
+	}
+	click(copyAddress)
+	if got := tt.Clipboard(); got != "voice.example.org" {
+		t.Fatalf("clicking address copy button copied %q", got)
+	}
+	if err := tt.Focus(copyUID); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	if got := tt.Clipboard(); got != "server-uid" {
+		t.Fatalf("keyboard activating unique id copy button copied %q", got)
+	}
+	click("Server rules")
+	click(locales.OpenExternalLink())
+	if urls := tt.OpenedURLs(); len(urls) != 2 || urls[1] != "https://example.org" {
+		t.Fatalf("welcome link opened %v", urls)
+	}
+	click(locales.ServerEvents())
+	if !tt.HasText("server message") || tt.HasText("private") || tt.HasText("channel message") {
+		t.Fatalf("unexpected server events: %v", tt.Texts())
+	}
+	snap.Messages = append(snap.Messages, teamspeak.ChatMessage{ID: 5, Target: ts.TextMessageTargetServer, System: true, Body: "new event"})
+	svc.publish(snap)
+	flush()
+	if !tt.HasText("new event") {
+		t.Fatal("missing live server event")
+	}
+	click(locales.BackToChat())
+	if !tt.HasText("channel message") || tt.HasText("server message") || w.composer.Text().String() != "channel draft" {
+		t.Fatal("returning to the channel lost its messages or draft")
+	}
+	if err := tt.RightClick(snap.ServerTitle()); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText(locales.ConnectMenu()) || w.serverOpen.Peek() {
+		t.Fatal("right-click should open only the server menu")
+	}
+	tt.Key(0, ui.KeyEscape)
+	click(locales.SwitchServer())
+	if !tt.HasText(locales.ConnectMenu()) || w.serverOpen.Peek() {
+		t.Fatal("server switcher should open only the server menu")
+	}
+	tt.Key(0, ui.KeyEscape)
+	click(snap.ServerTitle())
+	snap.SelfChannelID++
+	svc.publish(snap)
+	flush()
+	if _, ok := tt.Find(locales.SendMessage()); !ok {
+		t.Fatal("joining a channel did not return to chat")
 	}
 }
 

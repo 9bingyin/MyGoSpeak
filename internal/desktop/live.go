@@ -236,6 +236,19 @@ func showLivePicture(d *liveDisplay, local bool, empty string) *ui.Signal[int] {
 	return height
 }
 
+const (
+	livePreviewHeight = 180
+	livePreviewInset  = 16
+)
+
+func (l *liveController) collapse() {
+	if session := l.current.Peek(); session != nil {
+		session.statsOpen.Set(false)
+	}
+	l.fullscreen.Set(false)
+	l.expanded.Set(false)
+}
+
 func (w *Window) renderLiveStage() {
 	ui.DynamicOn(w.live.current.Get, func(session *liveSession) {
 		if session == nil {
@@ -246,7 +259,6 @@ func (w *Window) renderLiveStage() {
 		}
 		expanded := w.live.expanded
 		fullscreen := w.live.fullscreen
-		collapse := func() { session.statsOpen.Set(false); fullscreen.Set(false); expanded.Set(false) }
 		ui.Watch(fullscreen.Get, func(full, _ bool) {
 			if !full {
 				return
@@ -265,7 +277,7 @@ func (w *Window) renderLiveStage() {
 			} else if fullscreen.Peek() {
 				fullscreen.Set(false)
 			} else {
-				collapse()
+				w.live.collapse()
 			}
 		})
 		c := ui.Current()
@@ -294,7 +306,7 @@ func (w *Window) renderLiveStage() {
 			wake()
 			return false
 		}).Style(
-			s.Position(s.Absolute), s.Right(16), s.Bottom(w.chatOverlayBottom), s.Width(320), s.Height(180),
+			s.Position(s.Absolute), s.Right(livePreviewInset), s.Bottom(w.chatOverlayBottom), s.Width(320), s.Height(livePreviewHeight),
 			s.Overflow(s.Clip), s.Radius(12), s.Background(s.RGB(0, 0, 0)), s.Align(s.Center), s.Justify(s.Center),
 			s.When(expanded, s.Right(0), s.Bottom(0), s.Width(s.Fill), s.Height(s.Fill), s.Radius(0)),
 		)
@@ -328,7 +340,7 @@ func (w *Window) renderLiveStage() {
 				}).Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill))
 			ui.Show(visible, func() {
 				ui.DynamicOn(expanded.Get, func(large bool) {
-					w.renderLiveHeader(session, large, height, collapse)
+					w.renderLiveHeader(session, large, height)
 					w.renderLiveControls(session, large, mic, dragging, menuOpen)
 				})
 			})
@@ -434,7 +446,7 @@ func (w *Window) renderPublishTitle(session *liveSession, available ui.Reader[ui
 	})
 }
 
-func (w *Window) renderLiveHeader(session *liveSession, large bool, height *ui.Signal[int], collapse func()) {
+func (w *Window) renderLiveHeader(session *liveSession, large bool, height *ui.Signal[int]) {
 	header := ui.Themed(ui.DarkTheme()).Style(
 		s.Direction(s.Horizontal), s.Background(s.Transparent),
 		s.Position(s.Absolute), s.Top(0), s.Left(0), s.Width(s.Fill), s.Padding(8, 12, 24),
@@ -448,7 +460,7 @@ func (w *Window) renderLiveHeader(session *liveSession, large bool, height *ui.S
 	}
 	header.Children(func() {
 		if large {
-			viewerButton(locales.BackToChat(), iconChevronLeft, collapse)
+			viewerButton(ternaryString(w.serverOpen.Peek(), locales.Back(), locales.BackToChat()), iconChevronLeft, w.live.collapse)
 		}
 		if session.publishing {
 			main := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Basis(0), s.Align(s.Center), s.Gap(liveTitleGap))

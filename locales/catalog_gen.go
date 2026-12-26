@@ -742,6 +742,30 @@ func (msgs Messages) Authenticating() string {
 	return Catalog.Format(msgs.locale, "authenticating", nil)
 }
 
+// AvgLoss says "平均丢包"
+// in the language the app shows.
+func AvgLoss() string {
+	return Catalog.Say("avgLoss", nil)
+}
+
+// AvgLoss says "平均丢包"
+// in the language of msgs.
+func (msgs Messages) AvgLoss() string {
+	return Catalog.Format(msgs.locale, "avgLoss", nil)
+}
+
+// AvgPing says "平均延迟"
+// in the language the app shows.
+func AvgPing() string {
+	return Catalog.Say("avgPing", nil)
+}
+
+// AvgPing says "平均延迟"
+// in the language of msgs.
+func (msgs Messages) AvgPing() string {
+	return Catalog.Format(msgs.locale, "avgPing", nil)
+}
+
 // Automatic says "自动选择"
 // in the language the app shows.
 func Automatic() string {
@@ -2036,6 +2060,30 @@ func ConnectToShare() string {
 // in the language of msgs.
 func (msgs Messages) ConnectToShare() string {
 	return Catalog.Format(msgs.locale, "connectToShare", nil)
+}
+
+// Copied says "已复制"
+// in the language the app shows.
+func Copied() string {
+	return Catalog.Say("copied", nil)
+}
+
+// Copied says "已复制"
+// in the language of msgs.
+func (msgs Messages) Copied() string {
+	return Catalog.Format(msgs.locale, "copied", nil)
+}
+
+// Copy says "复制"
+// in the language the app shows.
+func Copy() string {
+	return Catalog.Say("copy", nil)
+}
+
+// Copy says "复制"
+// in the language of msgs.
+func (msgs Messages) Copy() string {
+	return Catalog.Format(msgs.locale, "copy", nil)
 }
 
 // CopyIP says "复制 IP 地址"
@@ -3694,6 +3742,18 @@ func (msgs Messages) Home() string {
 	return Catalog.Format(msgs.locale, "home", nil)
 }
 
+// HostMessage says "主机消息"
+// in the language the app shows.
+func HostMessage() string {
+	return Catalog.Say("hostMessage", nil)
+}
+
+// HostMessage says "主机消息"
+// in the language of msgs.
+func (msgs Messages) HostMessage() string {
+	return Catalog.Format(msgs.locale, "hostMessage", nil)
+}
+
 // Identity says "身份"
 // in the language the app shows.
 func Identity() string {
@@ -4520,6 +4580,18 @@ func LiveStage() string {
 // in the language of msgs.
 func (msgs Messages) LiveStage() string {
 	return Catalog.Format(msgs.locale, "liveStage", nil)
+}
+
+// LoadProxyBanner says "通过代理加载来自 {origin} 的横幅"
+// in the language the app shows.
+func LoadProxyBanner(origin string) string {
+	return Catalog.Say("loadProxyBanner", map[string]any{"origin": origin})
+}
+
+// LoadProxyBanner says "通过代理加载来自 {origin} 的横幅"
+// in the language of msgs.
+func (msgs Messages) LoadProxyBanner(origin string) string {
+	return Catalog.Format(msgs.locale, "loadProxyBanner", map[string]any{"origin": origin})
 }
 
 // LoadingConnection says "正在读取连接信息…"
@@ -6238,6 +6310,18 @@ func (msgs Messages) NoPreviousConnection() string {
 	return Catalog.Format(msgs.locale, "noPreviousConnection", nil)
 }
 
+// NoServerEvents says "暂无服务器事件"
+// in the language the app shows.
+func NoServerEvents() string {
+	return Catalog.Say("noServerEvents", nil)
+}
+
+// NoServerEvents says "暂无服务器事件"
+// in the language of msgs.
+func (msgs Messages) NoServerEvents() string {
+	return Catalog.Format(msgs.locale, "noServerEvents", nil)
+}
+
 // NoServerId says "无法获取服务器标识"
 // in the language the app shows.
 func NoServerId() string {
@@ -6850,18 +6934,6 @@ func (msgs Messages) NotifyWhisper() string {
 	return Catalog.Format(msgs.locale, "notifyWhisper", nil)
 }
 
-// NotOnServer says "未连接服务器"
-// in the language the app shows.
-func NotOnServer() string {
-	return Catalog.Say("notOnServer", nil)
-}
-
-// NotOnServer says "未连接服务器"
-// in the language of msgs.
-func (msgs Messages) NotOnServer() string {
-	return Catalog.Format(msgs.locale, "notOnServer", nil)
-}
-
 // NoVideoDecoder says "未找到可用的 {codec} 视频解码器"
 // in the language the app shows.
 func NoVideoDecoder(codec string) string {
@@ -6992,6 +7064,30 @@ func OpenAccountFailed() string {
 // in the language of msgs.
 func (msgs Messages) OpenAccountFailed() string {
 	return Catalog.Format(msgs.locale, "openAccountFailed", nil)
+}
+
+// OpenExternalLink says "在浏览器中打开"
+// in the language the app shows.
+func OpenExternalLink() string {
+	return Catalog.Say("openExternalLink", nil)
+}
+
+// OpenExternalLink says "在浏览器中打开"
+// in the language of msgs.
+func (msgs Messages) OpenExternalLink() string {
+	return Catalog.Format(msgs.locale, "openExternalLink", nil)
+}
+
+// OpenExternalLinkPrompt says "打开外部链接？"
+// in the language the app shows.
+func OpenExternalLinkPrompt() string {
+	return Catalog.Say("openExternalLinkPrompt", nil)
+}
+
+// OpenExternalLinkPrompt says "打开外部链接？"
+// in the language of msgs.
+func (msgs Messages) OpenExternalLinkPrompt() string {
+	return Catalog.Format(msgs.locale, "openExternalLinkPrompt", nil)
 }
 
 // OpenProfileFailed says "无法打开本地资料"
@@ -7136,6 +7232,18 @@ func Password() string {
 // in the language of msgs.
 func (msgs Messages) Password() string {
 	return Catalog.Format(msgs.locale, "password", nil)
+}
+
+// PasswordProtected says "密码保护"
+// in the language the app shows.
+func PasswordProtected() string {
+	return Catalog.Say("passwordProtected", nil)
+}
+
+// PasswordProtected says "密码保护"
+// in the language of msgs.
+func (msgs Messages) PasswordProtected() string {
+	return Catalog.Format(msgs.locale, "passwordProtected", nil)
 }
 
 // PeakResident says "峰值工作集"
@@ -8002,6 +8110,30 @@ func (msgs Messages) RequestFrom(name string) string {
 	return Catalog.Format(msgs.locale, "requestFrom", map[string]any{"name": name})
 }
 
+// RequiredSecurityLevel says "最低安全级别"
+// in the language the app shows.
+func RequiredSecurityLevel() string {
+	return Catalog.Say("requiredSecurityLevel", nil)
+}
+
+// RequiredSecurityLevel says "最低安全级别"
+// in the language of msgs.
+func (msgs Messages) RequiredSecurityLevel() string {
+	return Catalog.Format(msgs.locale, "requiredSecurityLevel", nil)
+}
+
+// ReservedSlots says "保留席位"
+// in the language the app shows.
+func ReservedSlots() string {
+	return Catalog.Say("reservedSlots", nil)
+}
+
+// ReservedSlots says "保留席位"
+// in the language of msgs.
+func (msgs Messages) ReservedSlots() string {
+	return Catalog.Format(msgs.locale, "reservedSlots", nil)
+}
+
 // Reset says "重置"
 // in the language the app shows.
 func Reset() string {
@@ -8096,6 +8228,18 @@ func RestoreWindow() string {
 // in the language of msgs.
 func (msgs Messages) RestoreWindow() string {
 	return Catalog.Format(msgs.locale, "restoreWindow", nil)
+}
+
+// RetryBanner says "重新加载横幅"
+// in the language the app shows.
+func RetryBanner() string {
+	return Catalog.Say("retryBanner", nil)
+}
+
+// RetryBanner says "重新加载横幅"
+// in the language of msgs.
+func (msgs Messages) RetryBanner() string {
+	return Catalog.Format(msgs.locale, "retryBanner", nil)
 }
 
 // Retry says "重试"
@@ -8938,6 +9082,102 @@ func (msgs Messages) ServerAddress() string {
 	return Catalog.Format(msgs.locale, "serverAddress", nil)
 }
 
+// ServerChannels says "{count, plural, other {# 个频道}}"
+// in the language the app shows.
+func ServerChannels(count int) string {
+	return Catalog.Say("serverChannels", map[string]any{"count": count})
+}
+
+// ServerChannels says "{count, plural, other {# 个频道}}"
+// in the language of msgs.
+func (msgs Messages) ServerChannels(count int) string {
+	return Catalog.Format(msgs.locale, "serverChannels", map[string]any{"count": count})
+}
+
+// ServerConnections says "累计连接"
+// in the language the app shows.
+func ServerConnections() string {
+	return Catalog.Say("serverConnections", nil)
+}
+
+// ServerConnections says "累计连接"
+// in the language of msgs.
+func (msgs Messages) ServerConnections() string {
+	return Catalog.Format(msgs.locale, "serverConnections", nil)
+}
+
+// ServerCreated says "创建时间"
+// in the language the app shows.
+func ServerCreated() string {
+	return Catalog.Say("serverCreated", nil)
+}
+
+// ServerCreated says "创建时间"
+// in the language of msgs.
+func (msgs Messages) ServerCreated() string {
+	return Catalog.Format(msgs.locale, "serverCreated", nil)
+}
+
+// ServerEncryption says "语音加密"
+// in the language the app shows.
+func ServerEncryption() string {
+	return Catalog.Say("serverEncryption", nil)
+}
+
+// ServerEncryption says "语音加密"
+// in the language of msgs.
+func (msgs Messages) ServerEncryption() string {
+	return Catalog.Format(msgs.locale, "serverEncryption", nil)
+}
+
+// ServerEncryptionOff says "强制关闭"
+// in the language the app shows.
+func ServerEncryptionOff() string {
+	return Catalog.Say("serverEncryptionOff", nil)
+}
+
+// ServerEncryptionOff says "强制关闭"
+// in the language of msgs.
+func (msgs Messages) ServerEncryptionOff() string {
+	return Catalog.Format(msgs.locale, "serverEncryptionOff", nil)
+}
+
+// ServerEncryptionOn says "全局开启"
+// in the language the app shows.
+func ServerEncryptionOn() string {
+	return Catalog.Say("serverEncryptionOn", nil)
+}
+
+// ServerEncryptionOn says "全局开启"
+// in the language of msgs.
+func (msgs Messages) ServerEncryptionOn() string {
+	return Catalog.Format(msgs.locale, "serverEncryptionOn", nil)
+}
+
+// ServerEncryptionPerChannel says "按频道设置"
+// in the language the app shows.
+func ServerEncryptionPerChannel() string {
+	return Catalog.Say("serverEncryptionPerChannel", nil)
+}
+
+// ServerEncryptionPerChannel says "按频道设置"
+// in the language of msgs.
+func (msgs Messages) ServerEncryptionPerChannel() string {
+	return Catalog.Format(msgs.locale, "serverEncryptionPerChannel", nil)
+}
+
+// ServerEvents says "最近事件"
+// in the language the app shows.
+func ServerEvents() string {
+	return Catalog.Say("serverEvents", nil)
+}
+
+// ServerEvents says "最近事件"
+// in the language of msgs.
+func (msgs Messages) ServerEvents() string {
+	return Catalog.Format(msgs.locale, "serverEvents", nil)
+}
+
 // ServerGroup says "服务器组：{name}"
 // in the language the app shows.
 func ServerGroup(name string) string {
@@ -8950,6 +9190,18 @@ func (msgs Messages) ServerGroup(name string) string {
 	return Catalog.Format(msgs.locale, "serverGroup", map[string]any{"name": name})
 }
 
+// ServerInfo says "服务器信息"
+// in the language the app shows.
+func ServerInfo() string {
+	return Catalog.Say("serverInfo", nil)
+}
+
+// ServerInfo says "服务器信息"
+// in the language of msgs.
+func (msgs Messages) ServerInfo() string {
+	return Catalog.Format(msgs.locale, "serverInfo", nil)
+}
+
 // ServerPassword says "服务器密码"
 // in the language the app shows.
 func ServerPassword() string {
@@ -8960,6 +9212,54 @@ func ServerPassword() string {
 // in the language of msgs.
 func (msgs Messages) ServerPassword() string {
 	return Catalog.Format(msgs.locale, "serverPassword", nil)
+}
+
+// ServerUptime says "运行时间"
+// in the language the app shows.
+func ServerUptime() string {
+	return Catalog.Say("serverUptime", nil)
+}
+
+// ServerUptime says "运行时间"
+// in the language of msgs.
+func (msgs Messages) ServerUptime() string {
+	return Catalog.Format(msgs.locale, "serverUptime", nil)
+}
+
+// ServerUsers says "{users} 在线"
+// in the language the app shows.
+func ServerUsers(users string) string {
+	return Catalog.Say("serverUsers", map[string]any{"users": users})
+}
+
+// ServerUsers says "{users} 在线"
+// in the language of msgs.
+func (msgs Messages) ServerUsers(users string) string {
+	return Catalog.Format(msgs.locale, "serverUsers", map[string]any{"users": users})
+}
+
+// ServerWebsite says "服务器网站"
+// in the language the app shows.
+func ServerWebsite() string {
+	return Catalog.Say("serverWebsite", nil)
+}
+
+// ServerWebsite says "服务器网站"
+// in the language of msgs.
+func (msgs Messages) ServerWebsite() string {
+	return Catalog.Format(msgs.locale, "serverWebsite", nil)
+}
+
+// ServerWelcome says "欢迎消息"
+// in the language the app shows.
+func ServerWelcome() string {
+	return Catalog.Say("serverWelcome", nil)
+}
+
+// ServerWelcome says "欢迎消息"
+// in the language of msgs.
+func (msgs Messages) ServerWelcome() string {
+	return Catalog.Format(msgs.locale, "serverWelcome", nil)
 }
 
 // SessionChanged says "会话已变更"
@@ -11300,6 +11600,54 @@ func UploadCode(code int) string {
 // in the language of msgs.
 func (msgs Messages) UploadCode(code int) string {
 	return Catalog.Format(msgs.locale, "uploadCode", map[string]any{"code": code})
+}
+
+// UptimeDays says "{days, number}天 {hours, number}小时"
+// in the language the app shows.
+func UptimeDays(days int, hours int) string {
+	return Catalog.Say("uptimeDays", map[string]any{"days": days, "hours": hours})
+}
+
+// UptimeDays says "{days, number}天 {hours, number}小时"
+// in the language of msgs.
+func (msgs Messages) UptimeDays(days int, hours int) string {
+	return Catalog.Format(msgs.locale, "uptimeDays", map[string]any{"days": days, "hours": hours})
+}
+
+// UptimeHours says "{hours, number}小时 {minutes, number}分"
+// in the language the app shows.
+func UptimeHours(hours int, minutes int) string {
+	return Catalog.Say("uptimeHours", map[string]any{"hours": hours, "minutes": minutes})
+}
+
+// UptimeHours says "{hours, number}小时 {minutes, number}分"
+// in the language of msgs.
+func (msgs Messages) UptimeHours(hours int, minutes int) string {
+	return Catalog.Format(msgs.locale, "uptimeHours", map[string]any{"hours": hours, "minutes": minutes})
+}
+
+// UptimeMinutes says "{minutes, number}分 {seconds, number}秒"
+// in the language the app shows.
+func UptimeMinutes(minutes int, seconds int) string {
+	return Catalog.Say("uptimeMinutes", map[string]any{"minutes": minutes, "seconds": seconds})
+}
+
+// UptimeMinutes says "{minutes, number}分 {seconds, number}秒"
+// in the language of msgs.
+func (msgs Messages) UptimeMinutes(minutes int, seconds int) string {
+	return Catalog.Format(msgs.locale, "uptimeMinutes", map[string]any{"minutes": minutes, "seconds": seconds})
+}
+
+// UptimeSeconds says "{seconds, number}秒"
+// in the language the app shows.
+func UptimeSeconds(seconds int) string {
+	return Catalog.Say("uptimeSeconds", map[string]any{"seconds": seconds})
+}
+
+// UptimeSeconds says "{seconds, number}秒"
+// in the language of msgs.
+func (msgs Messages) UptimeSeconds(seconds int) string {
+	return Catalog.Format(msgs.locale, "uptimeSeconds", map[string]any{"seconds": seconds})
 }
 
 // UseAcceleration says "使用硬件加速"

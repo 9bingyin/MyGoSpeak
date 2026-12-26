@@ -44,12 +44,11 @@ func openChatLink(target string) {
 
 var channelPicture = regexp.MustCompile(`(?i)\[img\]\s*ts3image://([^?\[\]]+)\?([^\[\]]+)\s*\[/img\]`)
 
-func channelImagePath(name, query string, channel ts.ChannelID) string {
-	params, err := url.ParseQuery(query)
-	if err != nil || channel == 0 || params.Get("channel") != strconv.FormatUint(uint64(channel), 10) {
+func channelImagePath(name string, params url.Values, channel ts.ChannelID) string {
+	if channel == 0 || params.Get("channel") != strconv.FormatUint(uint64(channel), 10) {
 		return ""
 	}
-	name, err = url.PathUnescape(name)
+	name, err := url.PathUnescape(name)
 	folder := params.Get("path")
 	if err != nil || name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00\r\n") || strings.ContainsAny(folder, "\\\x00\r\n") {
 		return ""
@@ -91,12 +90,16 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 	// Only bare channel attachments trigger downloads, never examples in code.
 	text, restore := protectChatLiterals(text)
 	for _, m := range channelPicture.FindAllStringSubmatchIndex(text, -1) {
-		name := channelImagePath(text[m[2]:m[3]], text[m[4]:m[5]], channel)
+		params, err := url.ParseQuery(text[m[4]:m[5]])
+		if err != nil {
+			continue
+		}
+		name := channelImagePath(text[m[2]:m[3]], params, channel)
 		if name == "" {
 			continue
 		}
 		gen := w.snapshot.Peek().SessionGen
-		renderChatMarkdown(strings.TrimSpace(text[:m[0]]), restore)
+		renderMessageMarkdown(strings.TrimSpace(text[:m[0]]), restore, openChatLink)
 		cacheKey := fmt.Sprintf("ch:%d:%d:%s", gen, channel, name)
 		w.renderChatImage(cacheKey, path.Base(name), func(ctx context.Context) ([]byte, error) {
 			return w.service.DownloadChannelImage(ctx, gen, channel, name)
@@ -104,7 +107,7 @@ func (w *Window) renderChatBody(text string, channel ts.ChannelID) {
 		text = text[m[1]:]
 		break
 	}
-	renderChatMarkdown(strings.TrimSpace(text), restore)
+	renderMessageMarkdown(strings.TrimSpace(text), restore, openChatLink)
 }
 
 func decodeThumbnail(data []byte, side int) (*ui.Bitmap, string, image.Point, error) {

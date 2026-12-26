@@ -106,7 +106,7 @@ var (
 	chatFence   = regexp.MustCompile(`(?m)^:::(details|center|right|left|justify)(?:[ \t]+([^\n]*))?\n((?s:.*?))\n:::[ \t]*$`)
 	chatSpoiler = regexp.MustCompile(`\|\|([^\n]+?)\|\|`)
 	chatBBCode  = regexp.MustCompile(`(?is)\[code\](.*?)\[/code\]`)
-	chatBBLink  = regexp.MustCompile(`(?i)\[url(?:=([^\]\s]+))?\]([^\[\n]+)\[/url\]`)
+	chatBBLink  = regexp.MustCompile(`(?i)\[url(?:=([^\]\s]+))?\]([^\n]+?)\[/url\]`)
 	chatBBTag   = regexp.MustCompile(`(?i)\[(/?)(b|i|s|u|strike|spoiler|quote|list|\*|center|left|right|hr)(?:=[^\]\n]*)?\]`)
 	chatInline  = regexp.MustCompile(`\\.|\+\+([^\n]+?)\+\+|==([^\n]+?)==|\^([^\s^]+)\^|~~|~([^~\s]+)~`)
 )
@@ -218,9 +218,9 @@ func chatDialect(text string) string {
 			return "\n- "
 		case "left", "right", "center":
 			if closing {
-				return "\n:::"
+				return "\n:::\n"
 			}
-			return ":::" + tag + "\n"
+			return "\n:::" + tag + "\n"
 		}
 		return ""
 	})
@@ -255,13 +255,24 @@ func renderChatText(text string) {
 		return
 	}
 	protected, restore := protectChatLiterals(text)
-	renderChatMarkdown(protected, restore)
+	renderMessageMarkdown(protected, restore, openChatLink)
 }
 
-func renderChatMarkdown(protected string, restore func(string) string) {
+func renderMessageMarkdown(protected string, restore func(string) string, openLink func(string)) {
 	source := chatDialect(protected)
-	show := func(body string, align s.Alignment) {
-		if body == "" {
+	styled := welcomeTag.MatchString(source)
+	var style welcomeStyle
+	last := 0
+	styleAt := func(start int) welcomeStyle {
+		if styled {
+			style.scan(source[last:start], nil)
+			last = start
+		}
+		return style
+	}
+	show := func(start, end int, align s.Alignment, initial welcomeStyle) {
+		body := strings.TrimSpace(source[start:end])
+		if body == "" || styled && strings.TrimSpace(welcomeTag.ReplaceAllString(body, "")) == "" {
 			return
 		}
 		revealed := ui.NewSet[int]()
@@ -274,7 +285,7 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 				}
 				return "[" + locales.FormatReveal() + "](reveal:" + strconv.Itoa(id) + ")"
 			})
-			markdown.View(restore(md), &markdown.Options{
+			opts := &markdown.Options{
 				Extensions: chatExtensions, PreserveLineBreaks: true, WrapCode: true,
 				Theme: &markdown.Theme{FontSize: 13, LineHeight: 1.45, BlockSpacing: 0.32},
 				OnLink: func(dest string) bool {
@@ -283,11 +294,15 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 							revealed.Add(i)
 						}
 					} else {
-						openChatLink(dest)
+						openLink(dest)
 					}
 					return true
 				},
-			}).Style(s.Width(s.Fill), s.TextAlign(align))
+			}
+			if styled {
+				opts.Block = styledBlocks(initial, align, opts.OnLink)
+			}
+			markdown.View(restore(md), opts).Style(s.Width(s.Fill), s.TextAlign(align))
 		}
 		if chatSpoiler.MatchString(body) {
 			ui.Dynamic(view)
@@ -297,8 +312,9 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 	}
 	cursor := 0
 	for _, m := range chatFence.FindAllStringSubmatchIndex(source, -1) {
-		show(source[cursor:m[0]], s.Start)
-		kind, body := source[m[2]:m[3]], source[m[6]:m[7]]
+		show(cursor, m[0], s.Start, styleAt(cursor))
+		initial := styleAt(m[6])
+		kind := source[m[2]:m[3]]
 		switch kind {
 		case "details":
 			title := locales.FormatDetails()
@@ -310,15 +326,15 @@ func renderChatMarkdown(protected string, restore func(string) string) {
 				ui.Icon(iconChevronRight).Style(s.FontSize(13), chevronMotion, s.When(open, s.Rotate(90)))
 				ui.Text(title).Style(s.FontWeight(s.Semibold), s.FontSize(13))
 			})
-			ui.Show(open, func() { show(body, s.Start) })
+			ui.Show(open, func() { show(m[6], m[7], s.Start, initial) })
 		case "center":
-			show(body, s.Center)
+			show(m[6], m[7], s.Center, initial)
 		case "right":
-			show(body, s.End)
+			show(m[6], m[7], s.End, initial)
 		default:
-			show(body, s.Start)
+			show(m[6], m[7], s.Start, initial)
 		}
 		cursor = m[1]
 	}
-	show(source[cursor:], s.Start)
+	show(cursor, len(source), s.Start, styleAt(cursor))
 }

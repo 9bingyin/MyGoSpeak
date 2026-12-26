@@ -169,14 +169,26 @@ func pollConnection[T any](media context.Context, interval time.Duration, fetch 
 		defer stop()
 		return fetch(ctx)
 	})
-	ui.WatchFunc(sample.Get, func(_, _ T) {
+	refreshVisible(media, sample, interval)
+	return sample
+}
+
+func refreshVisible[T any](media context.Context, sample *ui.Async[T], interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	hidden := ui.Current().WindowHidden()
+	ui.Effect(func() {
+		if hidden.Get() || sample.Err() != nil {
+			return
+		}
+		sample.Get()
 		ui.OnCleanup(ui.Current().After(interval, func() {
 			if media.Err() == nil {
 				ui.Refresh(sample)
 			}
 		}))
-	}, nil)
-	return sample
+	})
 }
 
 func (w *Window) renderVoicePacketLoss() {

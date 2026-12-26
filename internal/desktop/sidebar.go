@@ -33,7 +33,7 @@ func (w *Window) renderSidebar() ui.Element {
 			w.renderBrandHeader()
 			w.renderDisconnectedSidebarBody()
 		}, func() {
-			w.renderServerSwitcherHeader()
+			w.renderServerHeader()
 			w.renderTreeBody()
 		})
 
@@ -217,111 +217,114 @@ func (w *Window) renderSidebarBookmarkRow(bm storage.Bookmark) {
 	})
 }
 
-func (w *Window) renderServerSwitcherHeader() {
-	serverTitle := func() string {
-		if title := w.snapshot.Get().ServerTitle(); title != "" {
-			return title
-		}
-		return locales.NotOnServer()
-	}
-
+func (w *Window) renderServerHeader() {
+	title := func() string { return w.snapshot.Get().ServerTitle() }
 	ui.Row().Style(
-		s.Width(s.Fill),
-		s.Height(TopBarHeight),
-		s.NoShrink(true),
-		s.Padding(0, 10),
-		s.Align(s.Center),
-		s.BorderWidth(0, 0, 1, 0),
-		s.BorderColor(colorHairline),
+		s.Width(s.Fill), s.Height(TopBarHeight), s.NoShrink(true),
+		s.Padding(0, 10), s.Align(s.Center), s.Gap(4),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(colorHairline),
 	).Children(func() {
-		switcher := ui.ButtonBase().
-			Label(locales.SwitchServer()).
+		ui.ButtonBase().
+			Label(title).
+			AccessSelected(w.serverOpen).
 			MaterialFunc(w.buttonGlass).
-			Tooltip(serverTitle).
+			Disabled(func() bool {
+				snap := w.snapshot.Get()
+				return snap.Status != ts.StatusConnected || snap.Reconnecting
+			}).
+			OnClick(func() {
+				w.live.collapse()
+				w.serverOpen.Set(true)
+			}).
+			ContextMenu(w.serverMenu).
 			Style(
-				s.Width(s.Fill),
-				s.Height(34),
-				s.Padding(0, 8),
-				s.Radius(7),
-				s.When(w.glassEnabled, s.Radius(17)),
-				s.Align(s.Center),
-				s.Gap(8),
+				s.Grow(1), s.MinWidth(0), s.Height(34), s.Padding(0, 8), s.Gap(8),
+				s.Radius(8), s.When(w.glassEnabled, s.Radius(17)),
+				s.Align(s.Center), controlMotion,
 				s.Hover(s.Background(colorRowSelectFill)),
 				s.Pressed(s.Background(colorRowSelectFill)),
-			)
-
-		switcher.Children(func() {
-			ui.DynamicOn(func() ts.IconID { return w.serverView.Get().Server.IconID }, func(id ts.IconID) { w.renderIcon(id, iconDefaultServer, locales.Server(), 19) })
-			ui.Text(serverTitle).
-				TooltipTruncated().
-				Style(
-					s.FontSize(13),
-					s.FontWeight(s.Semibold),
-					s.SingleLine(true),
-					s.Grow(1),
+				s.When(w.serverOpen, s.Background(colorActiveChannelFill), s.Hover(s.Background(colorActiveChannelFill))),
+			).
+			Children(func() {
+				ui.DynamicOn(func() ts.IconID { return w.serverView.Get().Server.IconID }, func(id ts.IconID) {
+					w.renderIcon(id, iconDefaultServer, locales.Server(), 20)
+				})
+				ui.Text(title).TooltipTruncated().Style(
+					s.FontSize(13), s.FontWeight(s.Semibold), s.SingleLine(true), s.MinWidth(0), s.Grow(1),
 				)
-
-			ui.Icon(iconChevronsUpDown).Style(
-				s.FontSize(13),
-				s.TextColor(s.Palette.TextMuted),
-				s.NoShrink(true),
-			)
-		})
-
-		switcher.PopoverMenuButton(func(m *ui.Menu) {
-			m.MaxWidth(280)
-			snap := w.snapshot.Peek()
-			bookmarks := w.profile.Peek().Bookmarks
-			curBM := w.findBookmark(bookmarks, snap.BookmarkID)
-			connected := snap.Status == ts.StatusConnected
-			connecting := snap.Status == ts.StatusConnecting || snap.Reconnecting
-			hasTarget := snap.HasLastConnect || curBM != nil
-
-			if len(bookmarks) > 0 {
-				for i := range bookmarks {
-					bm := bookmarks[i]
-					active := snap.BookmarkID != "" && snap.BookmarkID == bm.ID
-					m.Item(bookmarkDisplayName(bm)).
-						ID("bm-" + bm.ID).
-						Subtitle(bm.Address).
-						Radio(active).
-						OnClick(func() { w.connectBookmark(bm) })
-				}
-				m.Separator()
-			}
-
-			m.Item(locales.ConnectMenu()).OnClick(func() {
-				w.openConnectDialog(nil)
 			})
-			if hasTarget && !connecting {
-				m.Item(locales.Reconnect()).OnClick(func() {
-					if bm := w.currentBookmark(); bm != nil {
-						w.connectBookmark(*bm)
-					} else {
-						w.reconnect()
-					}
-				})
-			}
-			if connected || connecting {
-				m.Item(locales.Disconnect()).Danger().OnClick(func() {
-					w.disconnect()
-				})
-			}
 
-			if curBM != nil {
-				bmCopy := *curBM
-				m.Separator()
-				m.Item(locales.EditCurrent()).OnClick(func() {
-					w.openConnectDialog(&bmCopy)
-				})
-				m.Item(locales.DeleteCurrent()).Danger().OnClick(func() {
-					w.requestDeleteBookmark(bmCopy)
-				})
-			}
-		}, ui.PopoverMenuButtonOptions{
-			Panel: s.Of(dropdownMotion, popoverSurface, s.Padding(5)),
-		})
+		ui.ButtonBase().
+			Label(locales.SwitchServer()).
+			Tooltip(locales.SwitchServer()).
+			MaterialFunc(w.buttonGlass).
+			PopoverMenuButton(w.serverMenu, ui.PopoverMenuButtonOptions{
+				Panel: s.Of(dropdownMotion, popoverSurface, s.Padding(5)),
+			}).
+			Style(
+				s.Width(30), s.Height(30), s.NoShrink(true),
+				s.Radius(7), s.When(w.glassEnabled, s.Radius(15)),
+				s.Align(s.Center), s.Justify(s.Center), controlMotion,
+				s.TextColor(s.Palette.TextMuted),
+				s.Hover(s.Background(colorRowSelectFill), s.TextColor(s.Palette.Text)),
+				s.Pressed(s.Background(colorRowSelectFill), s.TextColor(s.Palette.Text)),
+			).
+			Children(func() {
+				ui.Icon(iconChevronsUpDown).Style(s.FontSize(14))
+			})
 	})
+}
+
+func (w *Window) serverMenu(m *ui.Menu) {
+	m.MaxWidth(280)
+	snap := w.snapshot.Peek()
+	bookmarks := w.profile.Peek().Bookmarks
+	curBM := w.findBookmark(bookmarks, snap.BookmarkID)
+	connected := snap.Status == ts.StatusConnected
+	connecting := snap.Status == ts.StatusConnecting || snap.Reconnecting
+	hasTarget := snap.HasLastConnect || curBM != nil
+
+	if len(bookmarks) > 0 {
+		for i := range bookmarks {
+			bm := bookmarks[i]
+			active := snap.BookmarkID != "" && snap.BookmarkID == bm.ID
+			m.Item(bookmarkDisplayName(bm)).
+				ID("bm-" + bm.ID).
+				Subtitle(bm.Address).
+				Radio(active).
+				OnClick(func() { w.connectBookmark(bm) })
+		}
+		m.Separator()
+	}
+
+	m.Item(locales.ConnectMenu()).OnClick(func() {
+		w.openConnectDialog(nil)
+	})
+	if hasTarget && !connecting {
+		m.Item(locales.Reconnect()).OnClick(func() {
+			if bm := w.currentBookmark(); bm != nil {
+				w.connectBookmark(*bm)
+			} else {
+				w.reconnect()
+			}
+		})
+	}
+	if connected || connecting {
+		m.Item(locales.Disconnect()).Danger().OnClick(func() {
+			w.disconnect()
+		})
+	}
+
+	if curBM != nil {
+		bmCopy := *curBM
+		m.Separator()
+		m.Item(locales.EditCurrent()).OnClick(func() {
+			w.openConnectDialog(&bmCopy)
+		})
+		m.Item(locales.DeleteCurrent()).Danger().OnClick(func() {
+			w.requestDeleteBookmark(bmCopy)
+		})
+	}
 }
 
 func (w *Window) renderTreeBody() {
@@ -363,7 +366,10 @@ func (w *Window) renderTreeBody() {
 					if item.kind != treeNodeChannel {
 						return
 					}
-					if ch, ok := w.snapshot.Peek().View.Channel(item.channelID); ok {
+					snap := w.snapshot.Peek()
+					if item.channelID == snap.SelfChannelID {
+						w.serverOpen.Set(false)
+					} else if ch, ok := snap.View.Channel(item.channelID); ok {
 						w.requestJoinChannel(ch)
 					}
 				}).
@@ -414,11 +420,17 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 	}, nil)
 	memberCount := ui.NewMemo(func() int { return len(w.serverView.Get().ClientsIn(channelID)) })
 
+	r.Element().OnClick(func() {
+		if w.snapshot.Peek().SelfChannelID == channelID {
+			w.serverOpen.Set(false)
+		}
+	})
 	row := treeContentRow(r).Style(
 		s.Height(32), s.Padding(0, 4, 0, 9), s.Radius(8), s.Gap(9),
 		s.Background(s.Palette.SurfaceHover),
 		s.When(w.glassEnabled, s.Background(colorRowSelectFill), s.Radius(16)),
-		s.When(isCurrent, s.Background(colorActiveChannelFill)),
+		s.When(func() bool { return isCurrent() && !w.serverOpen.Get() }, s.Background(colorActiveChannelFill)),
+		s.When(func() bool { return isCurrent() && w.serverOpen.Get() }, s.TextColor(s.Palette.Accent)),
 		s.When(r.Selected, s.BorderColor(s.Palette.BorderStrong)),
 		s.Hover(s.Background(s.Palette.SurfacePressed)),
 	)
