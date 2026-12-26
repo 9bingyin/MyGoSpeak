@@ -395,11 +395,12 @@ const (
 )
 
 func treeContentRow(r ui.TreeRow) ui.Element {
+	indent := float32(r.Depth()) * 10
+	r.Element().HitTest(func(x, _ float32, bounds ui.Rect) bool { return x >= bounds.X+indent })
 	return ui.Row().Style(
-		s.MarginLeft(float32(r.Depth())*10), s.Grow(1), s.MinWidth(0),
+		s.MarginLeft(indent), s.Grow(1), s.MinWidth(0),
 		s.Align(s.Center),
 		s.BorderWidth(treeRowBorder), s.BorderColor(s.Transparent),
-		s.When(r.Selected, s.BorderColor(s.Palette.BorderStrong)),
 	)
 }
 
@@ -418,6 +419,7 @@ func (w *Window) renderChannelRow(channelID ts.ChannelID, r ui.TreeRow) {
 		s.Background(s.Palette.SurfaceHover),
 		s.When(w.glassEnabled, s.Background(colorRowSelectFill), s.Radius(16)),
 		s.When(isCurrent, s.Background(colorActiveChannelFill)),
+		s.When(r.Selected, s.BorderColor(s.Palette.BorderStrong)),
 		s.Hover(s.Background(s.Palette.SurfacePressed)),
 	)
 
@@ -477,13 +479,16 @@ var memberRowStyle = s.Of(
 )
 
 func (w *Window) renderMemberRow(item treeNodeKey, r ui.TreeRow) {
+	r.Element().Group()
 	ui.Row().Style(
 		s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
 		s.When(func() bool { return r.Selected() && w.memberDrag.Get() != nil }, s.Opacity(0.42)),
 	).Children(func() {
 		row := treeContentRow(r).Style(
-			memberRowStyle, s.Hover(s.Background(colorRowHoverSoft)),
-			s.When(r.Selected, s.Background(colorActiveChannelFill)),
+			memberRowStyle,
+			s.GroupHover(s.Background(colorRowHoverSoft)),
+			s.GroupPressed(s.Background(s.LightDark(s.Palette.Text.Alpha(0.10), s.Palette.Text.Alpha(0.13)))),
+			s.When(r.Selected, s.GroupHover(), s.Background(colorRowSelectFill), s.BorderColor(s.Palette.Accent.Alpha(0.45))),
 		)
 		w.memberMenu(row, item.clientID)
 		row.Children(func() {

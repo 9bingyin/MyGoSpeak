@@ -39,6 +39,25 @@ func TestChangeStreamKeepsSession(t *testing.T) {
 	}
 }
 
+func TestSourcePickerClearsOnBlankClick(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses the Wayland system picker card")
+	}
+	t.Setenv("WAYLAND_DISPLAY", "wayland-test")
+	w, tt, flush := newTestHarness(t, newFakeSessionService(teamspeak.ServerSnapshot{}), nil)
+	p := newSourcePicker(false, live.Settings{}.Normalized())
+	cfg := &live.Config{Source: live.Source{Kind: stream.SourceWindow, Name: "Window"}}
+	p.editing = &liveSession{config: ui.NewSignal(cfg)}
+	p.selected.Set(&cfg.Source)
+	w.live.picker.Set(p)
+	waitForUI(t, flush, "source card", func() bool { _, ok := tt.Find(locales.SystemPicker()); return ok })
+	card, _ := tt.Find(locales.SystemPicker())
+	tt.ClickAt(ui.Point{X: card.Center().X + card.W, Y: card.Center().Y})
+	if p.selected.Peek() != nil || !tt.HasExactText(locales.PreviewHint()) {
+		t.Fatal("clicking the empty grid cell kept the source preview")
+	}
+}
+
 func TestChangeStreamPreservesAudioMix(t *testing.T) {
 	initial := live.AudioMix{IDs: []string{"selected"}, Gains: []float64{linearGain(-7)}, Volume: linearGain(-3)}
 	var getMix func() (live.AudioMix, error)

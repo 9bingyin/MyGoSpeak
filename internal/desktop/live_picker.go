@@ -123,7 +123,7 @@ func (w *Window) renderSourcePicker(p *sourcePicker, panel ui.Element) {
 	})
 	ui.Show(p.configure, func() { w.renderBroadcastSettings(p) }, func() {
 		ui.Segmented(p.tab, locales.Applications(), locales.Screen(), locales.Camera()).OnChange(p.clear)
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.ScrollView().OnClick(p.clear).Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
 			ui.DynamicOn(p.tab.Get, func(tab int) {
 				w.renderSources(p, []stream.Source{stream.SourceWindow, stream.SourceScreen, stream.SourceCamera}[tab])
 			})

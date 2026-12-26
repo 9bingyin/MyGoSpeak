@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"image/color"
 	"testing"
 	"time"
 
@@ -28,6 +29,46 @@ func TestMoveMembersFailure(t *testing.T) {
 		w.requestChannelMove(ts.Channel{ID: 20}, []teamspeak.MemberTarget{{ID: 2, UID: "Alice", FromChannel: 10}})
 		want := locales.ErrorDetail(locales.MoveMembersFailed(), cause.Error())
 		waitForUI(t, flush, want, func() bool { return tt.HasExactText(want) })
+	}
+}
+
+func TestMemberRowSelectionSurvivesHover(t *testing.T) {
+	for _, dark := range []bool{false, true} {
+		w := NewWindow(newFakeSessionService(teamspeak.ServerSnapshot{}), Stores{}, nil)
+		defer w.Close()
+		member := treeNodeKey{treeNodeMember, 10, 1, "Alice"}
+		tt := ui.NewTesterWith(func() {
+			tree := ui.TreeBase([]treeNodeKey{member}, func(k treeNodeKey) treeNodeKey { return k }, w.treeChildren, w.renderMemberRow).
+				Style(s.Width(240), s.Height(s.Fill))
+			w.bindMemberDrag(tree)
+			tree.SelectionColor(s.Transparent)
+		}, 320, 100, ui.TesterOptions{Dark: dark})
+		defer tt.Close()
+		inside, outside := ui.Point{X: 160, Y: memberRowHeight / 2}, ui.Point{X: 160, Y: 80}
+		pixel := func() color.RGBA {
+			return tt.Image().RGBAAt(int(inside.X), int(inside.Y))
+		}
+		tt.MoveTo(outside)
+		idle := pixel()
+		tt.MoveTo(inside)
+		hover := pixel()
+		tt.Press(inside, 0)
+		pressed := pixel()
+		tt.Release(inside)
+		clicked := pixel()
+		tt.MoveTo(outside)
+		selected := pixel()
+		tt.MoveTo(inside)
+		if again := pixel(); clicked != selected || again != selected {
+			t.Fatalf("dark=%v: selected background changed on hover: %x → %x → %x", dark, clicked, selected, again)
+		}
+		if hover == idle || selected == hover || pressed == selected {
+			t.Fatalf("dark=%v: indistinct member states: idle=%x hover=%x pressed=%x selected=%x", dark, idle, hover, pressed, selected)
+		}
+		tt.ClickAt(ui.Point{X: 280, Y: 50})
+		if w.treeSelection.PeekLen() != 0 || pixel() != idle {
+			t.Fatalf("dark=%v: clicking outside the tree left the member highlighted", dark)
+		}
 	}
 }
 
@@ -72,7 +113,7 @@ func TestMemberDrag(t *testing.T) {
 			ch := ts.Channel{ID: k.channelID, Name: names[k.channelID], HasPassword: k.channelID == 30}
 			w.bindChannelDrop(row, func() ts.Channel { return ch })
 			row.Children(func() { ui.Text(ch.Name) })
-		}).Expanded(w.treeExpanded).Style(s.Width(s.Fill), s.Height(s.Fill))
+		}).Expanded(w.treeExpanded).Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(8, 12), s.Gap(treeRowGap))
 		w.bindMemberDrag(tree)
 		w.renderChannelPasswordModal()
 	}, 640, 480)
@@ -132,6 +173,44 @@ func TestMemberDrag(t *testing.T) {
 	}
 	tt.Drag(at("Carol"), at("Games"))
 	expect(20, "", 2, 4)
+	tt.ClickAt(p)
+	if w.treeSelection.PeekLen() != 0 {
+		t.Fatal("clicking the empty tree background kept the multi-selection")
+	}
+	alice, _ := tt.Find("Alice")
+	for _, blank := range []ui.Point{
+		{X: alice.X + 4, Y: alice.Center().Y},
+		{X: alice.Center().X, Y: alice.Y + alice.H + treeRowGap/2},
+	} {
+		click("Carol", 0)
+		tt.ClickAt(blank)
+		if keys := w.treeSelection.PeekKeys(); len(keys) != 0 {
+			t.Fatalf("clicking blank space at %v selected %v", blank, keys)
+		}
+	}
+	click("Alice", 0)
+	tt.ClickAt(p)
+	tt.Key(ui.Shift, ui.KeyDown)
+	if keys := w.treeSelection.PeekKeys(); len(keys) != 0 {
+		t.Fatalf("Shift+Down extended a cleared selection: %v", keys)
+	}
+	click("Carol", ui.Shift)
+	if w.treeSelection.PeekLen() != 1 || !w.treeSelection.PeekHas(members[10][3]) {
+		t.Fatalf("Shift-click reused the cleared anchor: %v", w.treeSelection.PeekKeys())
+	}
+	tt.Key(ui.Shift, ui.KeyUp)
+	tt.Drag(at("Carol"), at("Games"))
+	expect(20, "", 3, 4)
+	click("Games", 0)
+	tt.Key(0, ui.KeySpace)
+	if !w.treeSelection.PeekHas(channels[1]) {
+		t.Fatal("Space was treated as a click on the tree background")
+	}
+	tt.ClickAt(p)
+	tt.Key(0, ui.KeyDown)
+	if !w.treeSelection.PeekHas(channels[0]) {
+		t.Fatal("keyboard navigation resumed from the cleared channel")
+	}
 	click("Alice", 0)
 	click("Carol", ui.Cmd)
 	click("Dave", ui.Cmd|ui.Shift)

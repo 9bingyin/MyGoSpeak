@@ -28,7 +28,43 @@ type channelMove struct {
 
 func (w *Window) bindMemberDrag(tree *ui.TreeElement[treeNodeKey, treeNodeKey]) {
 	selection := w.treeSelection
-	tree.SelectMany(selection).OnChange(func() {
+	cursor := ui.NewSignal(treeNodeKey{})
+	clearSelection := func() {
+		selection.Clear()
+		cursor.Set(treeNodeKey{})
+	}
+	tree.OnPressOutside(clearSelection).OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress && ev.Button == 0 {
+			clearSelection()
+		}
+	})
+	// MyGo keeps its Shift anchor after the set and cursor are cleared.
+	// Let the first Shift-click establish a new anchor as a single click.
+	startingRange := false
+	tree.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Kind == ui.InputPointerDown && ev.Button == 0 && ev.Mods&ui.Shift != 0 && selection.PeekLen() == 0 {
+			startingRange = true
+			cursor.Set(treeNodeKey{})
+			tree.SelectMany(nil)
+		}
+	}).OnPressInside(func() {
+		if !startingRange {
+			return
+		}
+		startingRange = false
+		tree.SelectMany(selection)
+		if key := cursor.Peek(); key.kind != treeNodeNone {
+			selection.Add(key)
+		}
+	})
+	tree.OnKey(func(ev ui.KeyEvent) bool {
+		switch ev.Key {
+		case ui.KeyUp, ui.KeyDown, ui.KeyHome, ui.KeyEnd, ui.KeyPageUp, ui.KeyPageDown:
+			return ev.Mods == ui.Shift && selection.PeekLen() == 0
+		}
+		return false
+	})
+	tree.Select(cursor).SelectMany(selection).OnChange(func() {
 		if selection.PeekLen() < 2 {
 			return
 		}
