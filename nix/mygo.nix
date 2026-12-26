@@ -14,7 +14,7 @@ buildGoModule {
   inherit version;
   src = fetchurl {
     url = "https://proxy.golang.org/github.com/egoist/mygo/@v/${version}.zip";
-    hash = "sha256-wYeYGqHyvI+rQh/43MiBwGrXgW9sXQ0mt5naEOoCsUs=";
+    hash = "sha256-XbO5z0loZyNmvUHFjclVLy85us+5ZZLRLDr3+0cROsw=";
   };
   sourceRoot = "github.com/egoist/mygo@${version}";
   nativeBuildInputs = [ unzip ];

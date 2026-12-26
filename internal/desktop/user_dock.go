@@ -777,7 +777,7 @@ func (w *Window) renderQuickAudioPopover(panel ui.Element, cfg dockAudioControlC
 			sub.MaterialFunc(w.panelGlass).Style(
 				submenuMotion, popoverSurface, s.Width(306), s.MaxHeight(320), s.Padding(6),
 			)
-			renderDeviceOptions(sel, cfg.device, 306)
+			renderDeviceOptions(sel, cfg.device)
 		}, ui.Placement{Side: ui.SideRight, Align: s.Start, Offset: 10})
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(5, 4), s.Background(colorHairline))

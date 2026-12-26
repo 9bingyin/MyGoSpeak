@@ -271,95 +271,74 @@ func (w *Window) renderMemberPrompt() {
 }
 
 func (w *Window) renderMemberConnection(target teamspeak.MemberTarget) {
-	ctx, cancel := context.WithCancel(w.mediaCtx)
-	ui.OnCleanup(cancel)
-	sample := ui.NewSignal[*teamspeak.ConnectionInfo](nil)
-	var series [3]metricHistory
-	loadErr := ui.NewSignal("")
-	go func() {
-		for ctx.Err() == nil {
-			info, err := w.service.MemberConnection(ctx, target)
-			w.dispatch(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				if err != nil {
-					loadErr.Set(errorText(err))
-					sample.Set(nil)
-					return
-				}
-
-				if info.IncomingLoss != nil {
-					series[0].add(*info.IncomingLoss)
-				}
-				if info.OutgoingLoss != nil {
-					series[1].add(*info.OutgoingLoss)
-				}
-				if info.Ping > 0 {
-					series[2].add(info.Ping.Seconds())
-				}
-				loadErr.Set("")
-				sample.Set(&info)
-			})
-			if err != nil {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-		}
-	}()
 	ui.Column().Style(s.Width(s.Fill), s.Padding(8, 10), s.Gap(10)).Children(func() {
-		ui.Show(func() bool { return sample.Get() != nil }, func() {
-			metric := func(index int, label string, value func() string) {
-				ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-					metricRow(label, value)
-					graph := series[index].chart(12, 1)
-					ui.Effect(func() { sample.Get(); graph.Repaint() })
-				})
-			}
-			metric(0, locales.PacketLossIn(), func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
-			metric(1, locales.PacketLossOut(), func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
-			metric(2, "Ping", func() string { return memberPing(*sample.Get()) })
-			ui.Divider()
-			metricRow(locales.IdleTime(), func() string { return memberTime(sample.Get().IdleTime) })
-			metricRow(locales.ConnectedTime(), func() string { return memberTime(sample.Get().ConnectedTime) })
-			metricRow(locales.Received(), func() string { return memberBytes(sample.Get().Received) })
-			metricRow(locales.Sent(), func() string { return memberBytes(sample.Get().Sent) })
-			ui.DynamicOn(func() string {
-				if ip := sample.Get().IP; ip != nil {
-					return *ip
-				}
-				return ""
-			}, func(ip string) {
-				if ip == "" {
-					return
-				}
-				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-					ui.Text(locales.IpAddress()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
-					ui.Text(ip).Selectable().TooltipTruncated().Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(12))
-					ui.ButtonBase().Label(locales.CopyIP()).OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
-				})
-			})
+		ui.Errored(func(err error, _ func()) {
+			ui.Text(errorText(err)).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}, func() {
-			ui.Show(func() bool { return loadErr.Get() != "" }, func() {
-				ui.Text(loadErr).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
-			}, func() {
-				ui.Column().Role(ui.RoleStatus).Label(locales.LoadingConnection()).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-					for _, w := range []float32{96, 96, 44} {
-						ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
-							skeletonMetricRow(w, 48)
-							skeleton(s.Width(s.Fill), s.Height(12), s.Radius(3))
-						})
-					}
-					ui.Divider()
-					for _, w := range []float32{64, 68, 52, 52} {
-						skeletonMetricRow(w, 58)
-					}
-				})
+			sample := pollConnection(w.mediaCtx, 2*time.Second, func(ctx context.Context) (teamspeak.ConnectionInfo, error) {
+				return w.service.MemberConnection(ctx, target)
 			})
+			ui.Loading(memberConnectionSkeleton, func() { renderConnectionMetrics(sample) })
+		})
+	})
+}
+
+func memberConnectionSkeleton() {
+	ui.Column().Role(ui.RoleStatus).Label(locales.LoadingConnection()).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+		for _, w := range []float32{96, 96, 44} {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+				skeletonMetricRow(w, 48)
+				skeleton(s.Width(s.Fill), s.Height(12), s.Radius(3))
+			})
+		}
+		ui.Divider()
+		for _, w := range []float32{64, 68, 52, 52} {
+			skeletonMetricRow(w, 58)
+		}
+	})
+}
+
+func renderConnectionMetrics(sample *ui.Async[teamspeak.ConnectionInfo]) {
+	var series [3]metricHistory
+	ui.WatchFunc(sample.Get, func(info, _ teamspeak.ConnectionInfo) {
+		if info.IncomingLoss != nil {
+			series[0].add(*info.IncomingLoss)
+		}
+		if info.OutgoingLoss != nil {
+			series[1].add(*info.OutgoingLoss)
+		}
+		if info.Ping > 0 {
+			series[2].add(info.Ping.Seconds())
+		}
+	}, nil)
+	metric := func(index int, label string, value func() string) {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
+			metricRow(label, value)
+			graph := series[index].chart(12, 1)
+			ui.Effect(func() { sample.Get(); graph.Repaint() })
+		})
+	}
+	metric(0, locales.PacketLossIn(), func() string { return formatPacketLoss(sample.Get().IncomingLoss) })
+	metric(1, locales.PacketLossOut(), func() string { return formatPacketLoss(sample.Get().OutgoingLoss) })
+	metric(2, "Ping", func() string { return memberPing(sample.Get()) })
+	ui.Divider()
+	metricRow(locales.IdleTime(), func() string { return memberTime(sample.Get().IdleTime) })
+	metricRow(locales.ConnectedTime(), func() string { return memberTime(sample.Get().ConnectedTime) })
+	metricRow(locales.Received(), func() string { return memberBytes(sample.Get().Received) })
+	metricRow(locales.Sent(), func() string { return memberBytes(sample.Get().Sent) })
+	ui.DynamicOn(func() string {
+		if ip := sample.Get().IP; ip != nil {
+			return *ip
+		}
+		return ""
+	}, func(ip string) {
+		if ip == "" {
+			return
+		}
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+			ui.Text(locales.IpAddress()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text(ip).Selectable().TooltipTruncated().Style(s.Grow(1), s.MinWidth(0), s.SingleLine(true), s.FontSize(12))
+			ui.ButtonBase().Label(locales.CopyIP()).OnClick(func() { ui.Current().WriteClipboard(ip) }).Children(func() { ui.Icon(iconCopy).Style(s.FontSize(15), s.TextColor(s.Palette.Accent)) })
 		})
 	})
 }

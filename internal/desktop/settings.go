@@ -445,9 +445,9 @@ func (w *Window) applyClientInfo() {
 	w.service.SetClientInfo(AppName + " " + cmp.Or(mygo.App.Version(), "dev"))
 }
 
-type deviceOption struct {
-	id    string
-	label string
+type menuOptions struct {
+	ids    []string
+	labels map[string]string
 }
 
 type deviceSelector struct {
@@ -466,13 +466,7 @@ func newDeviceSelector() deviceSelector {
 
 func (d deviceSelector) activeName() string {
 	id := d.selectedID.Get()
-	items := deviceMenuItems(d.devices.Get(), id)
-	for _, item := range items {
-		if item.id == id {
-			return item.label
-		}
-	}
-	return items[0].label
+	return deviceMenuItems(d.devices.Get(), id).labels[id]
 }
 
 func defaultDeviceMenuLabel(devices []audioengine.Device) string {
@@ -484,12 +478,10 @@ func defaultDeviceMenuLabel(devices []audioengine.Device) string {
 	return locales.SystemDefault()
 }
 
-func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOption {
+func deviceMenuItems(devices []audioengine.Device, selectedID string) menuOptions {
 	defaultLabel := defaultDeviceMenuLabel(devices)
-	items := make([]deviceOption, 1, len(devices)+2)
-	items[0].label = defaultLabel
+	items := menuOptions{ids: []string{""}, labels: map[string]string{"": defaultLabel}}
 	usedLabels := map[string]bool{defaultLabel: true}
-	foundSelected := selectedID == ""
 	for _, dev := range devices {
 		base := strings.TrimSpace(dev.Name)
 		if base == "" {
@@ -500,16 +492,12 @@ func deviceMenuItems(devices []audioengine.Device, selectedID string) []deviceOp
 			label = fmt.Sprintf("%s #%d", base, suffix)
 		}
 		usedLabels[label] = true
-		items = append(items, deviceOption{id: dev.ID, label: label})
-		if dev.ID == selectedID {
-			foundSelected = true
-		}
+		items.ids = append(items.ids, dev.ID)
+		items.labels[dev.ID] = label
 	}
-	if !foundSelected {
-		items = append(items, deviceOption{
-			id:    selectedID,
-			label: locales.DeviceUnavailable(selectedID),
-		})
+	if _, ok := items.labels[selectedID]; !ok {
+		items.ids = append(items.ids, selectedID)
+		items.labels[selectedID] = locales.DeviceUnavailable(selectedID)
 	}
 	return items
 }
@@ -589,35 +577,29 @@ func (w *Window) renderDeviceSelect(label string, device deviceSelector) {
 			s.MaxHeight(260),
 		)
 
-		renderDeviceOptions(sel, device, 248)
+		renderDeviceOptions(sel, device)
 	})
 }
 
-func renderDeviceOptions(sel *ui.SelectParts[string], device deviceSelector, maxHeight float32) {
-	ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(maxHeight)).Children(func() {
-		ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Align(s.Stretch)).Children(func() {
-			ui.Dynamic(func() {
-				items := deviceMenuItems(device.devices.Get(), device.selectedID.Get())
-				for _, opt := range items {
-					sel.Item(opt.id).
-						Label(opt.label).
-						Style(
-							s.Width(s.Fill),
-							s.Padding(8, 10),
-							s.Radius(6),
-							s.Align(s.Center),
-							s.Gap(8),
-							s.Hover(s.Background(colorElevatedHover)),
-							s.Focused(s.Background(colorElevatedHover)),
-							s.Checked(s.Background(colorActiveChannelFill)),
-						).
-						Children(func() {
-							ui.Text(opt.label).TooltipTruncated().Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
-						})
-				}
-			})
+func renderDeviceOptions(sel *ui.SelectParts[string], device deviceSelector) {
+	menu := ui.NewMemoFunc(func() menuOptions {
+		return deviceMenuItems(device.devices.Get(), device.selectedID.Get())
+	}, nil)
+	label := func(id string) string { return menu.Get().labels[id] }
+	sel.Items(func() []string { return menu.Get().ids }, func(id string, item ui.Element) {
+		item.Style(
+			s.Width(s.Fill),
+			s.Padding(8, 10),
+			s.Radius(6),
+			s.Align(s.Center),
+			s.Gap(8),
+			s.Hover(s.Background(colorElevatedHover)),
+			s.Focused(s.Background(colorElevatedHover)),
+			s.Checked(s.Background(colorActiveChannelFill)),
+		).Children(func() {
+			ui.Text(func() string { return label(id) }).TooltipTruncated().Style(s.FontSize(13), s.SingleLine(true), s.Grow(1))
 		})
-	})
+	}).ItemLabel(label).Style(s.Gap(2))
 }
 
 func renderSettingsSwitchRow(title, desc string, sig *ui.Signal[bool], a11yLabel string, onChange func()) ui.Element {

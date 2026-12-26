@@ -367,20 +367,28 @@ func (w *Window) identitySelect(selected *ui.Signal[string], followDefault bool)
 		ui.Icon(iconChevronDown).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true), chevronMotion, s.When(sel.Open, s.Rotate(180)))
 	})
 	sel.Popup(func(panel ui.Element) {
-		panel.MaterialFunc(w.panelGlass).Style(dropdownMotion, popoverSurface, s.Radius(8), s.Padding(5))
-		ui.ScrollView().Style(s.Width(s.Fill), s.MaxHeight(240)).Children(func() {
-			option := func(id, name string) {
-				sel.Item(id).Label(name).Style(s.Width(s.Fill), s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover)), s.Checked(s.Background(colorActiveChannelFill))).Children(func() { ui.Text(name).Style(s.SingleLine(true)) })
-			}
+		panel.MaterialFunc(w.panelGlass).Style(dropdownMotion, popoverSurface, s.Radius(8), s.Padding(5), s.MaxHeight(250))
+		menu := ui.NewMemoFunc(func() menuOptions {
+			identities := w.profile.Get().Identities
+			items := menuOptions{ids: make([]string, 0, len(identities)+1), labels: make(map[string]string, len(identities)+1)}
 			if followDefault {
-				option("", locales.UseDefaultIdentity())
+				items.ids = append(items.ids, "")
+				items.labels[""] = locales.UseDefaultIdentity()
 			}
-			ui.Dynamic(func() {
-				for _, i := range w.profile.Get().Identities {
-					option(i.ID, i.Name)
+			for _, i := range identities {
+				if _, exists := items.labels[i.ID]; !exists {
+					items.ids = append(items.ids, i.ID)
+					items.labels[i.ID] = i.Name
 				}
+			}
+			return items
+		}, nil)
+		name := func(id string) string { return menu.Get().labels[id] }
+		sel.Items(func() []string { return menu.Get().ids }, func(id string, item ui.Element) {
+			item.Style(s.Width(s.Fill), s.Padding(8), s.Radius(6), s.Hover(s.Background(colorElevatedHover)), s.Checked(s.Background(colorActiveChannelFill))).Children(func() {
+				ui.Text(func() string { return name(id) }).Style(s.SingleLine(true))
 			})
-		})
+		}).ItemLabel(name)
 	})
 }
 

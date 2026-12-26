@@ -161,39 +161,43 @@ func formatPacketLoss(ratio *float64) string {
 	return fmt.Sprintf("%.1f%%", *ratio*100)
 }
 
+func pollConnection[T any](media context.Context, interval time.Duration, fetch func(context.Context) (T, error)) *ui.Async[T] {
+	sample := ui.NewAsync(nil, func(owner context.Context, _ struct{}) (T, error) {
+		ctx, cancel := context.WithCancel(media)
+		defer cancel()
+		stop := context.AfterFunc(owner, cancel)
+		defer stop()
+		return fetch(ctx)
+	})
+	ui.WatchFunc(sample.Get, func(_, _ T) {
+		ui.OnCleanup(ui.Current().After(interval, func() {
+			if media.Err() == nil {
+				ui.Refresh(sample)
+			}
+		}))
+	}, nil)
+	return sample
+}
+
 func (w *Window) renderVoicePacketLoss() {
 	snap := w.snapshot.Peek()
 	gen, connection := snap.SessionGen, snap.ConnectionID
-	ctx, cancel := context.WithCancel(w.mediaCtx)
-	ui.OnCleanup(cancel)
-	in, out := ui.NewSignal("—"), ui.NewSignal("—")
-	status := ui.NewSignal("")
-	go func() {
-		for ctx.Err() == nil {
-			incoming, outgoing, err := w.service.PacketLoss(ctx, gen, connection)
-			w.dispatch(func() {
-				if ctx.Err() != nil {
-					return
-				}
-				in.Set(formatPacketLoss(incoming))
-				out.Set(formatPacketLoss(outgoing))
-				if err != nil {
-					status.Set(errorText(err))
-				}
-			})
-			if err != nil {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(teamspeak.ConnectionInfoInterval):
-			}
-		}
-	}()
-	ui.Column().Tooltip(status.Get).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
-		metricRow(locales.LossIn(), in.Get)
-		metricRow(locales.LossOut(), out.Get)
+	type loss struct{ in, out *float64 }
+	rows := func(status string, read func() loss) {
+		ui.Column().Tooltip(status).Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
+			metricRow(locales.LossIn(), func() string { return formatPacketLoss(read().in) })
+			metricRow(locales.LossOut(), func() string { return formatPacketLoss(read().out) })
+		})
+	}
+	empty := func() loss { return loss{} }
+	ui.Errored(func(err error, _ func()) {
+		rows(errorText(err), empty)
+	}, func() {
+		sample := pollConnection(w.mediaCtx, teamspeak.ConnectionInfoInterval, func(ctx context.Context) (loss, error) {
+			in, out, err := w.service.PacketLoss(ctx, gen, connection)
+			return loss{in, out}, err
+		})
+		ui.Loading(func() { rows("", empty) }, func() { rows("", sample.Get) })
 	})
 }
 

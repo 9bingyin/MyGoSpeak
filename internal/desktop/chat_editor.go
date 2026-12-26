@@ -82,7 +82,7 @@ func (w *Window) renderFormatToolbar(focus func()) func() {
 	linkOpen := ui.NewSignal(false)
 	preview := ui.NewSignal(false)
 	openLink := func() { linkOpen.Set(true) }
-	format := ui.NewMemoFunc(doc.Formatting, func(a, b richtext.Formatting) bool { return a == b })
+	format := ui.NewMemo(doc.Formatting)
 	run := func(fn func()) func() { return func() { fn(); focus() } }
 	var link ui.Element
 	ui.Toolbar(func() {

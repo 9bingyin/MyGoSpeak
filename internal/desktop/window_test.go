@@ -1714,6 +1714,31 @@ func TestWindowAudioSettingsModalTogglesDSP(t *testing.T) {
 	}
 }
 
+func TestIdentitySelectNavigatesOffscreenIDsAndDefault(t *testing.T) {
+	var profile storage.Profile
+	for i := range 80 {
+		profile.Identities = append(profile.Identities, storage.Identity{ID: strconv.Itoa(i), Name: "身份 " + strconv.Itoa(i)})
+	}
+	w := &Window{profile: ui.NewSignalFunc(profile, storage.Profile.Equal), glassEnabled: func() bool { return false }}
+	selected := ui.NewSignal("")
+	tt := ui.NewTester(func() { ui.Row().Children(func() { w.identitySelect(selected, true) }) }, 360, 320)
+	defer tt.Close()
+	tt.Frame()
+	for _, step := range []struct {
+		key ui.Key
+		id  string
+	}{{ui.KeyEnd, "79"}, {ui.KeyHome, ""}} {
+		if err := tt.Click(locales.SelectIdentity()); err != nil {
+			t.Fatal(err)
+		}
+		tt.Key(0, step.key)
+		tt.Key(0, ui.KeyEnter)
+		if got := selected.Peek(); got != step.id {
+			t.Fatalf("selected identity %q, want %q", got, step.id)
+		}
+	}
+}
+
 func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 	svc := newFakeSessionService(teamspeak.ServerSnapshot{Status: ts.StatusConnected, Nickname: "Bingyin"})
 	audioSvc := &fakeAudioService{
@@ -1759,7 +1784,7 @@ func TestWindowDeviceSelectBindsExactIDAcrossDuplicateNames(t *testing.T) {
 	}
 
 	items := deviceMenuItems(audioSvc.inputs, "missing-mic")
-	if !slices.ContainsFunc(items, func(item deviceOption) bool { return item.id == "missing-mic" }) {
+	if !slices.Contains(items.ids, "missing-mic") || items.labels["missing-mic"] != locales.DeviceUnavailable("missing-mic") {
 		t.Fatalf("expected offline device ID missing-mic preserved in deviceMenuItems, got %+v", items)
 	}
 }
@@ -2893,6 +2918,43 @@ func TestStreamUploadHistoryClearsWhenEmpty(t *testing.T) {
 	if !bytes.Equal(empty, tt.Image().Pix) {
 		t.Fatal("upload history remained after the last viewer left")
 	}
+}
+
+func TestMemberConnectionRefreshAndClose(t *testing.T) {
+	requests := make(chan context.Context, 1)
+	replies := make(chan error, 1)
+	svc := &fakeSessionService{memberConnection: func(ctx context.Context, _ teamspeak.MemberTarget) (teamspeak.ConnectionInfo, error) {
+		requests <- ctx
+		select {
+		case <-ctx.Done():
+			return teamspeak.ConnectionInfo{}, ctx.Err()
+		case err := <-replies:
+			var info teamspeak.ConnectionInfo
+			info.Ping = 12 * time.Millisecond
+			return info, err
+		}
+	}}
+	w := &Window{service: svc, mediaCtx: t.Context()}
+	open := ui.NewSignal(true)
+	tt := ui.NewTester(func() { ui.Show(open, func() { w.renderMemberConnection(teamspeak.MemberTarget{}) }) }, 350, 420)
+	defer tt.Close()
+	tt.Frame()
+	replies <- nil
+	waitForUI(t, tt.Frame, "first ping", func() bool { return tt.HasExactText("12.0 ± 0.0 ms") })
+	<-requests
+	tt.Advance(2 * time.Second)
+	replies <- errors.New("connection lost")
+	waitForUI(t, tt.Frame, "refresh error", func() bool { return tt.HasExactText("connection lost") })
+	<-requests
+	open.Set(false)
+	tt.Frame()
+	open.Set(true)
+	tt.Frame()
+	waitForUI(t, tt.Frame, "pending connection request", func() bool { return len(requests) > 0 })
+	pending := <-requests
+	open.Set(false)
+	tt.Frame()
+	waitForUI(t, tt.Frame, "request cancellation on close", func() bool { return pending.Err() != nil })
 }
 
 func TestStreamServerLinkRetry(t *testing.T) {
