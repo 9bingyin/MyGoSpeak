@@ -2,7 +2,7 @@ module mygospeak
 
 go 1.27.4
 
-replace github.com/honeybbq/teamspeak-go => github.com/9bingyin/teamspeak-go v0.0.0-20261226125734-ec82fab2c7d5
+replace github.com/honeybbq/teamspeak-go => github.com/9bingyin/teamspeak-go v0.0.0-20261226141810-879554fc21e0
 
 require (
 	github.com/ebitengine/purego v0.11.1

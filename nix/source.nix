@@ -39,6 +39,6 @@ in
     (buildGoModule {
       name = "mygospeak";
       inherit src;
-      vendorHash = "sha256-+8CRJdO3zTLzyyQUFzrO8ykxOrRfBAlj1c5Szi7i83I=";
+      vendorHash = "sha256-RkrKc3lalLWDctladPLcDvkr24rTJ5HqTBagmMR3ocs=";
     }).goModules;
 }
